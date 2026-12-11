@@ -193,7 +193,7 @@ function resolveOverriddenCap(capPath, overridePath, inboxDir, evidenceRoot) {
     overrideText,
     now: at,
     refExists: defaultRefExists,
-    // 조각 B: 근거 뿌리 -- 플래그가 없으면 null(strict · 올림 무시). 이 호출은
+    // 조각 B: 근거 뿌리 -- 플래그가 없으면 null(strict · 올림 «내림 포함» 전부 무시 · 3R 판정 1822 §3-2). 이 호출은
     // 항상 null 또는 값을 넘긴다(undefined = 옛 거동 길은 운영 경로에 없다).
     evidenceRoot: evidenceRoot ?? null,
   });

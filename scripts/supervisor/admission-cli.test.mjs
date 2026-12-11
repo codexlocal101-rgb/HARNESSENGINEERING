@@ -1730,8 +1730,9 @@ test("HYK-474 2R admit (child process): control -- the real 보내는함 file st
 // ===========================================================================
 // HYK-474 조각 B (판정 0220 §2 · 1320 §2) -- `--cap-override-root <통역 뿌리>`.
 // 뿌리 인자가 없으면 올림은 «무시»(저장소 값 · CAP_SOURCE override=ROOT_UNSET) · 뿌리가
-// 있어도 근거가 뿌리 밖 · role ≠ ORCH · 접두/스트림 모양이면 무시. 내림은 뿌리 없이도
-// 조각 A 규칙으로 먹는다(브레이크는 인자 하나가 빠졌다고 사라지지 않는다).
+// 있어도 근거가 뿌리 밖 · role ≠ ORCH · 접두/스트림 모양이면 무시. 3R(판정 1822 §3-2):
+// 뿌리 없으면 내림도 무시 -- 관계없는 파일 하나로 입장이 멈추는 길을 남기지 않는다
+// (브레이크는 배달기 경로 세 플래그로 늘 쓸 수 있다).
 // 위 «올림이 먹는» 6칸이 뿌리 인자를 입력으로 받는다는 것이 «뿌리 없이는 안 먹는다»의
 // 반대면이다. 기대 줄은 전부 이 시험 안의 리터럴 · 자식 프로세스는 실제 시계를 읽으므로
 // 덮어쓰기 파일 시각은 writeOverrideFile(실행 시점 -1h/+5h)이 심는다.
@@ -1819,19 +1820,22 @@ test("HYK-474 B admit (child process): written_by.role = 'orch' (not exactly ORC
   }
 });
 
-test("HYK-474 B admit: a LOWERING (value 1) WITHOUT the root still applies -- cap=1, the 2nd admit is BLOCKED (the brake does not vanish with the argument)", () => {
+test("HYK-474 3R admit (owner ruling 1822 §3-2; the 2R cell asserted the opposite): a LOWERING (value 1) WITHOUT the root is IGNORED -- ROOT_UNSET, cap stays 2, the 2nd admit PASSES and only the 3rd is blocked (a stray file cannot stop admission)", () => {
   const room = overrideRoom();
   try {
     const { text, expires } = writeOverrideFile(room, { global_hard_cap: 1 });
     const first = admitWith(room, "r1", overrideFlags(room));
     assert.equal(first.exit, 0);
     assert.deepEqual(first.lines, [
-      `CAP_SOURCE source=override applied=1 repo=2 ceiling=3 override=APPLIED expires=${expires} ext=1 sha=${sha8Of(text)}`,
-      "CAP_ADMITTED reservation=r1 active_before=0 cap=1",
+      `CAP_SOURCE source=repo applied=2 repo=2 ceiling=3 override=ROOT_UNSET expires=${expires} ext=1 sha=${sha8Of(text)}`,
+      "CAP_SOURCE detail: lowering the cap (or keeping it) also needs an evidence root argument (none given -- ignored)",
+      "CAP_ADMITTED reservation=r1 active_before=0 cap=2",
     ]);
     const second = admitWith(room, "r2", overrideFlags(room));
-    assert.equal(second.exit, 3);
-    assert.equal(second.lines[1], "CAP_BLOCKED active=1 cap=1");
+    assert.equal(second.exit, 0);
+    const third = admitWith(room, "r3", overrideFlags(room));
+    assert.equal(third.exit, 3);
+    assert.equal(third.lines.at(-1), "CAP_BLOCKED active=2 cap=2");
   } finally {
     rmSync(room.dir, { recursive: true, force: true });
   }
@@ -1865,6 +1869,126 @@ test("HYK-474 B admit (child process): reason_ref written as \\\\?\\<real outbox
       process.platform === "win32" ? "REF_UNSAFE_PATH" : "UNRECORDED";
     assert.ok(third.lines[0].includes(` override=${status} `), third.lines[0]);
     assert.equal(third.lines[1], "CAP_BLOCKED active=2 cap=2");
+  } finally {
+    rmSync(room.dir, { recursive: true, force: true });
+  }
+});
+
+// ===========================================================================
+// HYK-474 조각 B 3R (검토 1R P1-1 · 판정 1822 §3-1 · §3-2) -- 실제 CLI 자식 프로세스에서
+// 파일 «신원» 두 층을 지키는 칸 + 뿌리 없는 내림 무시.
+//
+// 입력 = 글자 접기로만 같은 «쌍둥이 뿌리»(KELVIN SIGN U+212A 는 toLowerCase 로 'k' 와
+// 같다 · NTFS 는 서로 다른 폴더로 둔다). 신원 층(M2 · M2b)을 지운 판은 이 입력에서 올림
+// 3 을 적용한다(검토 1R 의 C31 · C49) -- 아래 두 칸이 그 판을 빨강으로 만든다.
+//
+// ⚠️ 정직 한계 -- 변이를 «가르는 곳은 Windows 뿐»이다: Linux 의 foldPath 는 소문자로
+// 접지 않아 쌍둥이를 문자열 층이 먼저 거부한다(칸은 값 REF_OUTSIDE_ROOT 만 단언 · 신원
+// 층 변이는 못 가른다). 리눅스에서 «문자열은 같고 신원만 다른» 입력은 단일 마운트로는
+// 못 만든다(어댑터 시험 3R 절 주석). 하드 링크는 못 가린다 · ORCH 는 보내는함에 쓸 수 있다.
+// ===========================================================================
+import { statSync, realpathSync, symlinkSync } from "node:fs";
+
+const kelvinFold = (p) => p.replace(/\\/g, "/").toLowerCase();
+
+// room.dir 아래: rootk/<이름>(진짜 뿌리) · rootK/<이름>/보내는함/ruling.md(쌍둥이).
+// mode "file": 근거 = 쌍둥이 파일 · mode "junction": 진짜 뿌리의 보내는함 = 쌍둥이 보내는함
+// 으로 가는 정션 · 근거 = 진짜 뿌리 경로로 연다.  -> {root, ref}
+function makeKelvinTwinRoot(room, mode) {
+  const realTop = join(room.dir, "rootk");
+  const twinTop = join(room.dir, "rootK");
+  const name = mode === "file" ? "통역" : "통역J";
+  const root = join(realTop, name);
+  const twinOutbox = join(twinTop, name, "보내는함");
+  mkdirSync(root, { recursive: true });
+  mkdirSync(twinOutbox, { recursive: true });
+  const twinFile = join(twinOutbox, "ruling.md");
+  writeFileSync(twinFile, "쌍둥이\n");
+  const a = statSync(realTop, { bigint: true });
+  const b = statSync(twinTop, { bigint: true });
+  assert.ok(
+    a.dev !== b.dev || a.ino !== b.ino,
+    "the twin must be a DIFFERENT folder (this filesystem folds U+212A -- the cell cannot isolate the identity layer here)",
+  );
+  if (mode === "file") {
+    mkdirSync(join(root, "보내는함"));
+    writeFileSync(join(root, "보내는함", "ruling.md"), "진짜\n");
+    if (process.platform === "win32") {
+      assert.ok(
+        kelvinFold(realpathSync.native(twinFile)).startsWith(
+          `${kelvinFold(realpathSync.native(join(root, "보내는함")))}/`,
+        ),
+        "Windows precondition: the twin path must PASS the case-folded string layer (else this cell does not isolate the identity layer)",
+      );
+    }
+    return { root, ref: twinFile };
+  }
+  symlinkSync(
+    twinOutbox,
+    join(root, "보내는함"),
+    process.platform === "win32" ? "junction" : "dir",
+  );
+  if (process.platform === "win32") {
+    const folderReal = realpathSync.native(join(root, "보내는함"));
+    assert.equal(
+      kelvinFold(folderReal.slice(0, folderReal.lastIndexOf("\\"))),
+      kelvinFold(realpathSync.native(root)),
+      "Windows precondition: the junction target's parent must PASS the case-folded string layer (else this cell does not isolate the identity layer)",
+    );
+  }
+  return { root, ref: join(root, "보내는함", "ruling.md") };
+}
+
+const OUTSIDE_ROOT_DETAIL =
+  "CAP_SOURCE detail: reason_ref is not a real file under the evidence root's 보내는함 folder (links and case are resolved first)";
+
+for (const [mode, layer] of [
+  ["file", "M2 · chainReachesFolder (parent-chain file identity)"],
+  [
+    "junction",
+    "M2b · genuineRootFolder (the 보내는함 folder's parent identity = the root's)",
+  ],
+]) {
+  test(`HYK-474 3R admit (child process) [mutation ${layer} -- discriminates on WINDOWS ONLY; Linux: value cell only]: KELVIN-twin root ${mode === "file" ? "file" : "junction"} as the raise evidence -> REF_OUTSIDE_ROOT, 3rd admit BLOCKED at cap 2`, async () => {
+    const room = overrideRoom();
+    try {
+      const x = makeKelvinTwinRoot(room, mode);
+      const { text, expires } = writeOverrideFile(room, { reason_ref: x.ref });
+      const { first, second, third } = await admitTwiceThenThird(room, [
+        ...overrideFlags(room),
+        "--cap-override-root",
+        x.root,
+      ]);
+      assert.equal(first.code, 0);
+      assert.equal(second.code, 0);
+      assert.equal(third.code, 3, third.lines.join("|"));
+      assert.deepEqual(third.lines, [
+        `CAP_SOURCE source=repo applied=2 repo=2 ceiling=3 override=REF_OUTSIDE_ROOT expires=${expires} ext=1 sha=${sha8Of(text)}`,
+        "CAP_BLOCKED active=2 cap=2",
+      ]);
+      assert.deepEqual(third.errLines, [OUTSIDE_ROOT_DETAIL]);
+    } finally {
+      rmSync(room.dir, { recursive: true, force: true });
+    }
+  });
+}
+
+test("HYK-474 3R admit (child process) (owner ruling 1822 §3-2): value 0 + an UNRELATED existing file + NO --cap-override-root is ignored -- the 1st admit passes at cap 2 (review probe L1 stopped every admission for up to 12h)", async () => {
+  const room = overrideRoom();
+  try {
+    const { text, expires } = writeOverrideFile(room, {
+      global_hard_cap: 0,
+      reason_ref: room.capPath, // 통역과 무관한 아무 실존 파일
+    });
+    const first = await runChildAdmit(room, "r1", overrideFlags(room));
+    assert.equal(first.code, 0, first.lines.join("|"));
+    assert.deepEqual(first.lines, [
+      `CAP_SOURCE source=repo applied=2 repo=2 ceiling=3 override=ROOT_UNSET expires=${expires} ext=1 sha=${sha8Of(text)}`,
+      "CAP_ADMITTED reservation=r1 active_before=0 cap=2",
+    ]);
+    assert.deepEqual(first.errLines, [
+      "CAP_SOURCE detail: lowering the cap (or keeping it) also needs an evidence root argument (none given -- ignored)",
+    ]);
   } finally {
     rmSync(room.dir, { recursive: true, force: true });
   }

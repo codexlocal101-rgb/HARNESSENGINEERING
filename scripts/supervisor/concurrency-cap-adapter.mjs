@@ -432,12 +432,13 @@ function checkReason(doc, repo, refExists) {
 //      없다 · fail-closed).
 //   2. reason_ref 에 `\\?\` `\\.\` `\??\` 접두 · 명명 파이프 · 드라이브 문자 말고
 //      `:`(대체 스트림) · NUL 이 있으면 거부(뿌리 인자와 무관 -- 내림에도 건다).
-//   3. «올림»(값 > 저장소 값): 뿌리 인자가 null 이면 무조건 무시(ROOT_UNSET) --
-//      뿌리 없이 올림이 통하는 길 0. 뿌리가 있으면 reason_ref 가 `<뿌리>/보내는함/`
-//      아래의 «실재 파일»이어야 한다.
-//      «내림 · 같은 값»: 뿌리가 있으면 `<뿌리>/보내는함/` 또는 `<뿌리>/받는함/` 아래.
-//      뿌리가 null 이면 조각 A 규칙(실존 일반 파일 · 점 칸 없음)만 -- 내림은 동시
-//      실행을 «줄이는» 쪽이라 뿌리 없다고 무시하면 브레이크가 사라진다(근거: 결과 파일).
+//   3. 뿌리 인자가 null 이면 «올림 · 내림 · 같은 값 모두» 무조건 무시(ROOT_UNSET ·
+//      판정 1822 §3-2) -- 뿌리 없이 덮어쓰기가 통하는 길 0(관계없는 파일 하나로 최대
+//      12시간 전면 정지가 되는 길을 남기지 않는다 · 브레이크는 배달기 경로 세 플래그로
+//      늘 쓸 수 있다). role(1) · 접두(2) 검사는 뿌리와 무관하게 그 앞에서 그대로 건다.
+//      뿌리가 있으면: «올림»(값 > 저장소 값)은 reason_ref 가 `<뿌리>/보내는함/` 아래의
+//      «실재 파일»이어야 하고, «내림 · 같은 값»은 `<뿌리>/보내는함/` 또는
+//      `<뿌리>/받는함/` 아래여야 한다.
 //
 // «아래」 판정 = 문자열이 아니라 운영체제 파일 신원(판정 1247 §3): reason_ref 를
 // 받은 그대로 stat(bigint) 한 신원과, 그 파일의 «실제 부모 사슬»(realpath 로 링크를
@@ -580,12 +581,15 @@ function checkEvidence(doc, repo, evidenceRoot) {
   }
   const raising = doc.global_hard_cap > repo.cap;
   if (evidenceRoot === null) {
-    return raising
-      ? verdict(
-          CAP_OVERRIDE_STATUS.ROOT_UNSET,
-          "raising the cap needs an evidence root argument (none given -- ignored)",
-        )
-      : null;
+    // 판정 1822 §3-2: 뿌리 인자가 없으면 «내림도» 무시한다(올림과 같은 코드) -- 관계없는
+    // 파일 하나로 최대 override_max_hours 의 전면 정지가 되는 길을 남기지 않는다.
+    // 브레이크는 배달기 경로(세 플래그)로 늘 쓸 수 있다. role · 접두 검사는 위에서 그대로.
+    return verdict(
+      CAP_OVERRIDE_STATUS.ROOT_UNSET,
+      raising
+        ? "raising the cap needs an evidence root argument (none given -- ignored)"
+        : "lowering the cap (or keeping it) also needs an evidence root argument (none given -- ignored)",
+    );
   }
   const folders = raising ? [OUTBOX_SEGMENT] : [OUTBOX_SEGMENT, INBOX_SEGMENT];
   const checked = verifyRefUnderRoot(doc.reason_ref, evidenceRoot, folders);

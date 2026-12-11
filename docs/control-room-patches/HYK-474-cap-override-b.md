@@ -47,7 +47,7 @@ $admissionOut = & node $admissionCliPath admit --ledger $admissionLedgerPath --l
 ## 3. 새 인자 · 등록
 
 - `--cap-override-path` · `--inbox-dir` · `--cap-override-root` 는 `dispatch-arg-contract-registry.mjs` 의 `admission-cli-admit` 에 **인식용(`recognitionOnlyFlags`)** 으로 등재된다(필수 선언 아님). 이유 = 필수(`hard:false`)로 넣으면 코어가 `hard` 를 보지 않고 전부 필수로 대조해 오늘의 실물 사본 스냅숏 시험 6칸이 `MISSING_ARGS` 로 바뀐다 — 그 단언은 이 조각이 못 바꾼다(결과 파일 근거). 필수화는 이 패치 적용 상신(조각 D) 뒤 별도 판정으로 미룬다.
-- 이 문서 · after 사본은 `control-room-patch-canonical-sync.mjs` 의 지문 복사본 목록 · 언급 래칫 기준선에 12-09 사본과 같은 꼴로 등록된다(after 사본에도 좌석 증명 래퍼 함수 본문이 들어가기 때문이다 · 이 문서는 그 함수 이름 글자를 쓰지 않는다 · 지문 정본 무변).
+- 이 문서 · after 사본은 `control-room-patch-canonical-sync.mjs` 의 **언급 래칫 기준선(`MENTION_BASELINE`)에 `role: "reference"` 1항목**으로만 등록된다 — **지문 «복사본(copy)» 목록은 늘리지 않았다**(늘리면 기존 «정확히 N개» 단언이 바뀐다 · 3R 에서 문면을 실제 diff 에 맞췄다). after 사본에도 좌석 증명 래퍼 함수 본문이 들어가지만 편집 두 곳이 래퍼 «밖»이라 지문 `64e900c5` 는 불변이고, 그 불변은 `control-room-patch-apply-hyk474b-collect.test.mjs`(**13칸**)의 wrapper fingerprint 칸이 직접 잰다(이 문서는 그 함수 이름 글자를 쓰지 않는다 · 지문 정본 무변).
 
 ## 4. 적용 순서 · 되돌림
 
@@ -63,6 +63,6 @@ $admissionOut = & node $admissionCliPath admit --ledger $admissionLedgerPath --l
 - ⓑ ⭐**stderr 병합 위험(〔직접〕 2026-12-11 이 기계 실측)**: 배달기는 `$ErrorActionPreference = "Stop"` 인 채 `admit … 2>&1` 로 부른다. **Windows PowerShell 5.1 은 네이티브 명령이 stderr 에 한 줄이라도 쓰면 `2>&1` 에서 종료 오류로 던진다**(`powershell.exe` 5.1.26100 에서 `& node -e "console.error(2)" 2>&1` → THROWS · PowerShell 7 은 통과). 조각 A 의 CLI 는 덮어쓰기 상태가 `APPLIED`/`ABSENT` 가 아니면 사유 한 줄을 **stderr** 로 낸다(`CAP_SOURCE detail: …`). 따라서 **5.1 로 도는 배달기에서는 «덮어쓰기 파일이 있고 무시되는 상태»(예: EXPIRED · ROOT_UNSET · ROLE_NOT_ORCH)가 배달을 종료 오류로 멈출 수 있다** — 막는 방향(fail-closed)이긴 하지만 의도된 «저장소 값으로 계속»이 아니다. 라이브 배달기가 5.1 인지 7 인지는 **못 쟀다**. 조각 D 적용 상신 때 두 길 중 정한다: ① `admit` 호출 앞뒤로 `$ErrorActionPreference` 를 잠시 `Continue` ② CLI 사유 줄을 stdout 으로 옮기는 별도 조각(조각 A 문면 변경 = 책임자 몫). **이 패치는 둘 다 하지 않았다.**
 - ⓒ ⭐**덮어쓰기 파일 · 근거 문서 · 받는함 통지는 전부 ORCH 가 쓸 수 있다** — 위조 방지가 아니다. `written_by.role = ORCH` 도 ORCH 가 적는 글자다. ORCH 가 손댈 수 없는 앵커는 저장소 두 키(`override_ceiling` · `override_max_hours`)뿐이다.
 - ⓓ ⭐**하드 링크는 못 가린다**(판정 0620 §3-1). 근거 검사는 «열린 경로의 위치»를 운영체제 파일 신원으로 보므로 보내는함 안에 만든 하드 링크는 안으로 본다. 시험이 이 한계를 «받아들인다»로 값 고정했다.
-- ⓔ **뿌리 인자가 없으면 올림은 전부 무시된다.** 이 패치가 뿌리를 `Split-Path -Parent $JudgeInboxDir` 로 얻으므로, 배달기의 `$JudgeInboxDir` 가 다른 곳을 가리키게 바뀌면 올림이 «조용히 안 먹는다»(ROOT_UNSET 이 아니라 REF_OUTSIDE_ROOT). 이 한계는 CAP_SOURCE 줄이 `override=` 상태로 보여 준다.
+- ⓔ **뿌리 인자가 없으면 올림 · 내림 · 같은 값 «전부» 무시된다**(판정 1822 §3-2 · 3R — 2R 판은 내림을 뿌리 없이도 받았다. 관계없는 파일 하나로 최대 12시간 전면 정지가 되는 길을 남기지 않는다 · role · 접두 검사는 내림에도 그대로). 브레이크는 이 패치의 세 플래그를 같이 넘기는 배달기 경로로 늘 쓸 수 있다. 이 패치가 뿌리를 `Split-Path -Parent $JudgeInboxDir` 로 얻으므로, 배달기의 `$JudgeInboxDir` 가 다른 곳을 가리키게 바뀌면 올림이 «조용히 안 먹는다»(ROOT_UNSET 이 아니라 REF_OUTSIDE_ROOT). 이 한계는 CAP_SOURCE 줄이 `override=` 상태로 보여 준다.
 - ⓕ 관제실 `통역` 폴더의 `보내는함`/`받는함` 이 **링크(정션)** 이면 «진짜 폴더가 아니다»로 근거가 무시된다(fail-closed). 라이브 통역 폴더가 링크인지 **못 쟀다**(읽기만 · 이 라운드가 열지 않았다).
 - ⓖ 덮어쓰기 근거 표기 중 `\\.\` 접두는 조각 A 의 «`.` 칸 거부»가 먼저 막아 상태 이름이 `REF_UNSAFE_PATH` 가 아니라 `UNRECORDED` 로 보인다(무시되는 점은 같다).

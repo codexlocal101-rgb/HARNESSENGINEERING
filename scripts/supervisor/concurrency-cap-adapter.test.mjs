@@ -909,8 +909,8 @@ test("HYK-474 2R ref: a clean absolute path with a leading root / UNC prefix is 
 //
 // `evidenceRoot` 가 undefined 면 위 조각 A 거동 그대로(순수 함수 옛 거동 -- 칸
 // 전부 무변), null · 문자열이면 strict: ① 올림 근거는 `<뿌리>/보내는함/` 아래 실재
-// 파일 ② 내림 근거는 `<뿌리>/보내는함/` 또는 `<뿌리>/받는함/` 아래(뿌리 null 이면 조각
-// A 규칙만) ③ written_by.role 정확히 "ORCH" ④ `\\?\` `\\.\` `\??\` 접두 · 명명
+// 파일 ② 내림 근거는 `<뿌리>/보내는함/` 또는 `<뿌리>/받는함/` 아래(뿌리 null 이면 내림도
+// 무시 -- 3R · 판정 1822 §3-2) ③ written_by.role 정확히 "ORCH" ④ `\\?\` `\\.\` `\??\` 접두 · 명명
 // 파이프 · `:`(대체 스트림) 거부. «아래»는 문자열이 아니라 파일 신원(stat bigint
 // dev+ino)과 realpath 부모 사슬로 본다(판정 1247 §3).
 //
@@ -1048,11 +1048,11 @@ test("HYK-474 B evidence: argument ABSENT (undefined) keeps the slice-A behaviou
   });
 });
 
-test("HYK-474 B evidence: NO ROOT but a LOWERING (or equal value) keeps the slice-A rule -- APPLIED (a brake must not vanish with the missing argument)", () => {
+test("HYK-474 3R evidence: NO ROOT -> a LOWERING (or equal value) is ignored too -- ROOT_UNSET, repo value (owner ruling 1822 §3-2; 2R cell asserted APPLIED); role / shape checks stay as they were (§3-3)", () => {
   withEvidenceTree((t) => {
-    assert.equal(resolveStrict(t.inFile, 1, null).applied, 1);
-    assert.equal(resolveStrict(t.outFile, 2, null).status, "APPLIED");
-    // ...그래도 모양 거부는 뿌리와 무관하게 건다.
+    assertIgnored(resolveStrict(t.inFile, 1, null), "ROOT_UNSET");
+    assertIgnored(resolveStrict(t.outFile, 2, null), "ROOT_UNSET");
+    // ...모양 거부는 뿌리와 무관하게 먼저 건다(뿌리 없는 내림에도 그대로).
     assertIgnored(
       resolveShape(`\\\\?\\${t.inFile}`, 1, null),
       "REF_UNSAFE_PATH",
@@ -1135,7 +1135,7 @@ test("HYK-474 B evidence: the root's 보내는함 itself being a link to somewhe
   });
 });
 
-test("HYK-474 B evidence: a FILE symbolic link inside 보내는함 pointing at a file outside the root -> REF_OUTSIDE_ROOT", () => {
+test("HYK-474 B evidence: a FILE symbolic link inside 보내는함 pointing at a file outside the root -> REF_OUTSIDE_ROOT [environment: Windows needs the symlink-creation privilege (Developer Mode or an elevated account) -- without it symlinkSync throws EPERM and this cell is RED on purpose, not skipped; Linux needs nothing]", () => {
   withEvidenceTree((t) => {
     const link = join(t.outbox, "pointer.md");
     symlinkSync(t.outsideFile, link, "file");
@@ -1200,7 +1200,7 @@ test("HYK-474 B evidence: CASE -- a differently-cased root or ref path is the sa
   });
 });
 
-test("HYK-474 B evidence: 8.3 SHORT NAMES -- a short-name alias of a file under the root is inside (APPLIED), of a file outside is outside; non-Windows has no short names (a made-up ~1 path does not exist -> UNRECORDED)", () => {
+test("HYK-474 B evidence: 8.3 SHORT NAMES -- a short-name alias of a file under the root is inside (APPLIED), of a file outside is outside; non-Windows has no short names (a made-up ~1 path does not exist -> UNRECORDED) [environment: on Windows the temp volume must generate 8.3 names (NTFS default; OFF on Dev Drive / ReFS or after `fsutil 8dot3name set`) -- where it is off the notEqual below fails and this cell is RED on purpose, not skipped]", () => {
   const base = mkdtempSyncB(join(tmpdir(), "cap-ev-short-"));
   try {
     const root = join(base, "evidence-root-long-name");
@@ -1231,7 +1231,7 @@ test("HYK-474 B evidence: 8.3 SHORT NAMES -- a short-name alias of a file under 
       assert.notEqual(
         shortRoot.toLowerCase(),
         root.toLowerCase(),
-        "this volume must generate 8.3 names for the cell to mean anything",
+        "this volume must generate 8.3 names for the cell to mean anything (Windows volume with 8.3 generation required; Dev Drive / ReFS / `fsutil 8dot3name set` turn it off)",
       );
       const shortInside = `${shortRoot}\\보내는함\\${shortFile}`;
       assert.equal(defaultRefExists(shortInside), true);
@@ -1420,5 +1420,150 @@ test("HYK-474 B evidence: a root-less raise never gets past the verdict ORDER --
       }),
       "EXPIRED",
     );
+  });
+});
+
+// ===========================================================================
+// HYK-474 조각 B 3R (검토 1R P1-1 · 판정 1822 §3-1 · §3-2) -- 파일 «신원» 두 층을
+// 지키는 칸 + 뿌리 없는 내림 무시.
+//
+// 두 층 = ① `chainReachesFolder`(근거 파일의 «실제 부모 사슬»이 `<뿌리>/<폴더>` 와
+// 같은 파일 신원(dev+ino)에 닿는가) ② `genuineRootFolder` 안의 «폴더 부모 신원 = 뿌리
+// 신원» 검사. 문자열 층(realpath 문자열 접기 비교)과 겹치므로 «둘 다 지워도» 2R 의
+// 칸 전부가 초록이었다(검토 1R). 아래 두 칸은 «문자열 층은 통과시키고 신원 층만
+// 거부하는» 입력을 만든다 = 글자 접기로만 같은 «쌍둥이 뿌리»(KELVIN SIGN U+212A 는
+// toLowerCase 로 'k' 와 같다 · NTFS 는 서로 다른 폴더로 둔다).
+//
+// ⚠️ 정직 한계 -- 변이를 «가르는 곳은 Windows 뿐»이다:
+//  * Windows(NTFS · foldPath 가 소문자로 접는다): 쌍둥이 경로가 문자열 층을 통과하므로
+//    신원 층을 지우면(M2 · M2b) 칸이 빨강이 된다. 칸이 «실제로 문자열 층을 통과시키는가»는
+//    칸 안에서 값으로 확인한다(그 확인이 깨지면 칸이 비어 있다는 뜻이라 빨강).
+//  * Linux(foldPath 는 소문자로 접지 않는다): 쌍둥이는 문자열 층이 먼저 거부한다 -- 칸은
+//    값(REF_OUTSIDE_ROOT)을 단언하지만 신원 층 변이를 가르지 못한다. 리눅스에서 «문자열은
+//    같고 신원만 다른» 입력은 한 프로세스 안의 단일 마운트로는 만들 수 없다(realpath 가
+//    정규 문자열을 돌려주므로 문자열이 같으면 같은 폴더다 · 바인드 마운트 · 대소문자 구분
+//    폴더 속성은 권한 · 기능이 필요해 안 만들었다 · 〔추론〕 실제 리눅스 실행 0).
+// =========================================================================
+import { statSync as statSyncK, realpathSync as realpathSyncK } from "node:fs";
+import { sep as pathSepK } from "node:path";
+
+const foldWin = (p) => p.replace(/\\/g, "/").toLowerCase();
+
+// <base>/rootk/<이름>(진짜 뿌리) + <base>/root\u212A/<이름>/보내는함/ruling.md(쌍둥이).
+// mode "file": 진짜 뿌리에도 진짜 보내는함 + 파일 · 근거 = 쌍둥이 파일.
+// mode "junction": 진짜 뿌리의 `보내는함` 이 쌍둥이 `보내는함` 으로 가는 정션 · 근거 =
+//   진짜 뿌리 경로(`<뿌리>/보내는함/ruling.md`)로 열린다.
+function makeKelvinTwin(base, mode) {
+  const realTop = join(base, "rootk");
+  const twinTop = join(base, "root\u212A");
+  const name = mode === "file" ? "통역" : "통역J";
+  const root = join(realTop, name);
+  const twinOutbox = join(twinTop, name, "보내는함");
+  mkdirSyncB(root, { recursive: true });
+  mkdirSyncB(twinOutbox, { recursive: true });
+  const twinFile = join(twinOutbox, "ruling.md");
+  writeFileSyncB(twinFile, "쌍둥이\n");
+  const a = statSyncK(realTop, { bigint: true });
+  const b = statSyncK(twinTop, { bigint: true });
+  assert.ok(
+    a.dev !== b.dev || a.ino !== b.ino,
+    "the twin must be a DIFFERENT folder from the real root's parent (this filesystem folds U+212A -- the cell cannot isolate the identity layer here)",
+  );
+  const out = { root, twinFile, ref: twinFile, realFile: null };
+  if (mode === "file") {
+    const outbox = join(root, "보내는함");
+    mkdirSyncB(outbox);
+    out.realFile = join(outbox, "ruling.md");
+    writeFileSyncB(out.realFile, "진짜\n");
+    if (process.platform === "win32") {
+      assert.ok(
+        foldWin(realpathSyncK.native(twinFile)).startsWith(
+          `${foldWin(realpathSyncK.native(outbox))}/`,
+        ),
+        "Windows precondition: the twin path must PASS the case-folded string layer (else this cell does not isolate the identity layer)",
+      );
+    }
+  } else {
+    linkDir(twinOutbox, join(root, "보내는함"));
+    out.ref = join(root, "보내는함", "ruling.md");
+    if (process.platform === "win32") {
+      const folderReal = realpathSyncK.native(join(root, "보내는함"));
+      assert.equal(
+        foldWin(folderReal.slice(0, folderReal.lastIndexOf(pathSepK))),
+        foldWin(realpathSyncK.native(root)),
+        "Windows precondition: the junction target's parent must PASS the case-folded string layer (else this cell does not isolate the identity layer)",
+      );
+    }
+  }
+  return out;
+}
+
+function withKelvinTwin(mode, fn) {
+  const base = mkdtempSyncB(join(tmpdir(), "cap-ev-"));
+  try {
+    return fn(makeKelvinTwin(base, mode));
+  } finally {
+    rmSyncB(base, { recursive: true, force: true });
+  }
+}
+
+test("HYK-474 3R evidence [mutation M2 · chainReachesFolder identity -- discriminates on WINDOWS ONLY; on Linux the string layer rejects first, value cell only]: a KELVIN-SIGN twin root's 보내는함 file is OUTSIDE the real root -> REF_OUTSIDE_ROOT (raise and lowering), the real file is APPLIED", () => {
+  withKelvinTwin("file", (x) => {
+    assertIgnored(resolveStrict(x.twinFile, 3, x.root), "REF_OUTSIDE_ROOT");
+    assertIgnored(resolveStrict(x.twinFile, 1, x.root), "REF_OUTSIDE_ROOT");
+    // 통제: 같은 뿌리의 진짜 파일은 통한다(트리가 멀쩡하다는 값).
+    assert.equal(resolveStrict(x.realFile, 3, x.root).status, "APPLIED");
+    assert.equal(resolveStrict(x.realFile, 1, x.root).applied, 1);
+  });
+});
+
+test("HYK-474 3R evidence [mutation M2b · genuineRootFolder parent identity -- discriminates on WINDOWS ONLY; on Linux the string layer rejects first, value cell only]: the real root's 보내는함 being a JUNCTION to a KELVIN-twin root's 보내는함 -> REF_OUTSIDE_ROOT (raise and lowering)", () => {
+  withKelvinTwin("junction", (x) => {
+    assert.equal(
+      defaultRefExists(x.ref),
+      true,
+      "the evidence really opens through the junction",
+    );
+    assertIgnored(resolveStrict(x.ref, 3, x.root), "REF_OUTSIDE_ROOT");
+    assertIgnored(resolveStrict(x.ref, 1, x.root), "REF_OUTSIDE_ROOT");
+  });
+});
+
+test("HYK-474 3R evidence (owner ruling 1822 §3-2): NO ROOT -> a LOWERING of ANY value / ANY existing file is ignored (review probes L1: value 0 + an unrelated existing file; L3: value 1 + a repo-like file) -- ROOT_UNSET with the lowering detail, repo value 2, source repo; every no-root form", () => {
+  withEvidenceTree((t) => {
+    for (const noRoot of [null, "", "   ", 7, {}, false]) {
+      for (const [ref, value] of [
+        [t.outsideFile, 0], // L1: 통역과 무관한 아무 실존 파일 + 값 0(전면 정지가 될 값)
+        [t.inFile, 1], // 뿌리 아래 받는함 파일이라도 뿌리 인자가 없으면 무시
+        [t.outFile, 2], // 같은 값
+        [t.otherFile, 1], // L3 모양: 다른 뿌리의 실존 파일
+      ]) {
+        const r = resolveStrict(ref, value, noRoot);
+        assertIgnored(r, "ROOT_UNSET");
+        assert.equal(
+          r.detail,
+          "lowering the cap (or keeping it) also needs an evidence root argument (none given -- ignored)",
+        );
+      }
+    }
+    // 뿌리가 있으면 같은 근거가 통한다(통제) -- 뿌리 인자 «하나만» 달라서 갈리는 칸이다.
+    assert.equal(resolveStrict(t.inFile, 1, t.root).applied, 1);
+    assert.equal(resolveStrict(t.outFile, 2, t.root).status, "APPLIED");
+  });
+});
+
+test("HYK-474 3R evidence (owner ruling 1822 §3-3): the role and shape checks still run on a root-less LOWERING, BEFORE the root test -- ROLE_NOT_ORCH / REF_UNSAFE_PATH, not ROOT_UNSET", () => {
+  withEvidenceTree((t) => {
+    assertIgnored(
+      resolveStrict(t.inFile, 1, null, {
+        written_by: { role: "PM", label: "x", seat: "y" },
+      }),
+      "ROLE_NOT_ORCH",
+    );
+    assertIgnored(
+      resolveShape(`\\\\?\\${t.inFile}`, 1, null),
+      "REF_UNSAFE_PATH",
+    );
+    assertIgnored(resolveShape(`${t.inFile}:evil`, 1, null), "REF_UNSAFE_PATH");
   });
 });

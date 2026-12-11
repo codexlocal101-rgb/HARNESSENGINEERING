@@ -375,7 +375,7 @@ test("HYK-474 check CLI: without any flag the child process prints the old one-l
 // ===========================================================================
 // HYK-474 조각 B (판정 0220 §2 · 1320 §2) -- `--override-root`(함수 인자 overrideRoot).
 // 뿌리 인자가 없으면 올림은 무시(ROOT_UNSET) · 뿌리 밖 근거 · role ≠ ORCH 도 무시 ·
-// 내림은 뿌리 없이도 조각 A 규칙으로 먹는다. 위 «올림이 먹는» 두 칸(함수 · 자식
+// 3R(판정 1822 §3-2): 뿌리 없으면 내림도 무시. 위 «올림이 먹는» 두 칸(함수 · 자식
 // 프로세스)이 뿌리 인자를 입력으로 받는 쪽이다. 기대 줄은 전부 이 시험의 리터럴.
 // 정직 한계: 배달기가 이 인자를 넘기는지는 이 시험 밖(조각 D) · 하드 링크는 못 가린다.
 // ===========================================================================
@@ -436,7 +436,7 @@ test("HYK-474 B check: written_by.role = ' ORCH' (leading space) with a valid ro
   });
 });
 
-test("HYK-474 B check: a LOWERING (value 1) WITHOUT overrideRoot still applies -> override=APPLIED applied=1", () => {
+test("HYK-474 3R check (owner ruling 1822 §3-2; the 2R cell asserted the opposite): a LOWERING (value 1) WITHOUT overrideRoot is IGNORED -> override=ROOT_UNSET applied=2 with the lowering detail", () => {
   withSyntheticRoom(POLICY_CAP_BODY, ({ ref, capPath, overridePath }) => {
     writeFileSync(
       overridePath,
@@ -450,7 +450,7 @@ test("HYK-474 B check: a LOWERING (value 1) WITHOUT overrideRoot still applies -
     });
     assert.equal(
       r.output,
-      `concurrency-cap-check: file=${capPath} global_hard_cap=2 ceiling=3 override=APPLIED applied=1 expires=2026-12-11 04:00:00 KST ext=2 reason_ref=${ref}`,
+      `concurrency-cap-check: file=${capPath} global_hard_cap=2 ceiling=3 override=ROOT_UNSET applied=2 expires=2026-12-11 04:00:00 KST ext=2 reason_ref=${ref} detail=lowering the cap (or keeping it) also needs an evidence root argument (none given -- ignored)`,
     );
   });
 });
@@ -475,5 +475,143 @@ test("HYK-474 B check CLI: `--override-path` WITHOUT `--override-root` as a chil
     const line = stdout.trim();
     assert.ok(line.includes(" ceiling=3 override=ROOT_UNSET applied=2 "), line);
     assert.ok(!line.includes("override=APPLIED"), line);
+  });
+});
+
+// ===========================================================================
+// HYK-474 조각 B 3R (검토 1R P1-1 · 판정 1822 §3-1 · §3-2) -- 실제 CLI 자식 프로세스에서
+// 파일 «신원» 두 층을 지키는 칸 + 뿌리 없는 내림 무시. 입력 = 글자 접기로만 같은
+// «쌍둥이 뿌리»(KELVIN SIGN U+212A 는 toLowerCase 로 'k' 와 같고 NTFS 는 다른 폴더로 둔다).
+// 신원 층(M2 · M2b)을 지운 판은 이 입력에서 올림 3 을 적용한다(검토 1R 의 C31 · C49).
+//
+// ⚠️ 정직 한계 -- 변이를 «가르는 곳은 Windows 뿐»이다: Linux 의 foldPath 는 소문자로
+// 접지 않아 쌍둥이를 문자열 층이 먼저 거부한다(칸은 값 REF_OUTSIDE_ROOT 만 단언).
+// 리눅스에서 «문자열은 같고 신원만 다른» 입력은 단일 마운트로는 못 만든다(어댑터 시험의
+// 3R 절 주석). 하드 링크는 못 가린다 · ORCH 는 보내는함에 쓸 수 있다.
+// ===========================================================================
+import { statSync, realpathSync, symlinkSync } from "node:fs";
+
+const kelvinFold = (p) => p.replace(/\\/g, "/").toLowerCase();
+
+// dir 아래: rootk/<이름>(진짜 뿌리) · rootK/<이름>/보내는함/ruling.md(쌍둥이). -> {root, ref}
+function makeKelvinTwinRoot(dir, mode) {
+  const realTop = join(dir, "rootk");
+  const twinTop = join(dir, "rootK");
+  const name = mode === "file" ? "통역K" : "통역J";
+  const root = join(realTop, name);
+  const twinOutbox = join(twinTop, name, "보내는함");
+  mkdirSync(root, { recursive: true });
+  mkdirSync(twinOutbox, { recursive: true });
+  const twinFile = join(twinOutbox, "ruling.md");
+  writeFileSync(twinFile, "쌍둥이\n", "utf8");
+  const a = statSync(realTop, { bigint: true });
+  const b = statSync(twinTop, { bigint: true });
+  assert.ok(
+    a.dev !== b.dev || a.ino !== b.ino,
+    "the twin must be a DIFFERENT folder (this filesystem folds U+212A -- the cell cannot isolate the identity layer here)",
+  );
+  if (mode === "file") {
+    mkdirSync(join(root, "보내는함"));
+    writeFileSync(join(root, "보내는함", "ruling.md"), "진짜\n", "utf8");
+    if (process.platform === "win32") {
+      assert.ok(
+        kelvinFold(realpathSync.native(twinFile)).startsWith(
+          `${kelvinFold(realpathSync.native(join(root, "보내는함")))}/`,
+        ),
+        "Windows precondition: the twin path must PASS the case-folded string layer (else this cell does not isolate the identity layer)",
+      );
+    }
+    return { root, ref: twinFile };
+  }
+  symlinkSync(
+    twinOutbox,
+    join(root, "보내는함"),
+    process.platform === "win32" ? "junction" : "dir",
+  );
+  if (process.platform === "win32") {
+    const folderReal = realpathSync.native(join(root, "보내는함"));
+    assert.equal(
+      kelvinFold(folderReal.slice(0, folderReal.lastIndexOf("\\"))),
+      kelvinFold(realpathSync.native(root)),
+      "Windows precondition: the junction target's parent must PASS the case-folded string layer (else this cell does not isolate the identity layer)",
+    );
+  }
+  return { root, ref: join(root, "보내는함", "ruling.md") };
+}
+
+for (const [mode, layer] of [
+  ["file", "M2 · chainReachesFolder (parent-chain file identity)"],
+  [
+    "junction",
+    "M2b · genuineRootFolder (the 보내는함 folder's parent identity = the root's)",
+  ],
+]) {
+  test(`HYK-474 3R check CLI (child process) [mutation ${layer} -- discriminates on WINDOWS ONLY; Linux: value cell only]: KELVIN-twin root ${mode === "file" ? "file" : "junction"} as the raise evidence -> override=REF_OUTSIDE_ROOT applied=2`, () => {
+    withSyntheticRoom(POLICY_CAP_BODY, ({ dir, overridePath }) => {
+      const x = makeKelvinTwinRoot(dir, mode);
+      const nowMs = Date.now();
+      writeFileSync(
+        overridePath,
+        overrideBody(x.ref, {
+          written_at: kstStamp(nowMs - 3600 * 1000),
+          expires_at: kstStamp(nowMs + 5 * 3600 * 1000),
+        }),
+        "utf8",
+      );
+      const scriptPath = join(__dirname, "concurrency-cap-check.mjs");
+      const stdout = execFileSync(
+        process.execPath,
+        [
+          scriptPath,
+          "--override-path",
+          overridePath,
+          "--override-root",
+          x.root,
+        ],
+        { encoding: "utf8" },
+      );
+      const line = stdout.trim();
+      assert.ok(
+        line.includes(" ceiling=3 override=REF_OUTSIDE_ROOT applied=2 "),
+        line,
+      );
+      assert.ok(!line.includes("override=APPLIED"), line);
+      assert.ok(
+        line.endsWith(
+          " detail=reason_ref is not a real file under the evidence root's 보내는함 folder (links and case are resolved first)",
+        ),
+        line,
+      );
+    });
+  });
+}
+
+test("HYK-474 3R check CLI (child process) (owner ruling 1822 §3-2): value 0 + an UNRELATED existing file + NO `--override-root` is ignored -> override=ROOT_UNSET applied=2 (the stray-file full stop is closed)", () => {
+  withSyntheticRoom(POLICY_CAP_BODY, ({ capPath, overridePath }) => {
+    const nowMs = Date.now();
+    writeFileSync(
+      overridePath,
+      overrideBody(capPath, {
+        global_hard_cap: 0,
+        written_at: kstStamp(nowMs - 3600 * 1000),
+        expires_at: kstStamp(nowMs + 5 * 3600 * 1000),
+      }),
+      "utf8",
+    );
+    const scriptPath = join(__dirname, "concurrency-cap-check.mjs");
+    const stdout = execFileSync(
+      process.execPath,
+      [scriptPath, "--override-path", overridePath],
+      { encoding: "utf8" },
+    );
+    const line = stdout.trim();
+    assert.ok(line.includes(" ceiling=3 override=ROOT_UNSET applied=2 "), line);
+    assert.ok(!line.includes("override=APPLIED"), line);
+    assert.ok(
+      line.endsWith(
+        " detail=lowering the cap (or keeping it) also needs an evidence root argument (none given -- ignored)",
+      ),
+      line,
+    );
   });
 });
