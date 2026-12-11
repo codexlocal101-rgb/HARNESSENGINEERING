@@ -1173,8 +1173,13 @@ test("HYK-474 B evidence: root missing / a plain file / unresolvable -> the rais
 
 test("HYK-474 B evidence: CASE -- a differently-cased root or ref path is the same folder on Windows (APPLIED); on a case-sensitive FS the cased ref does not exist (UNRECORDED)", () => {
   withEvidenceTree((t) => {
+    // 고정 낱말(cap-ev-)의 대소문자를 뒤집는다 -- mkdtemp 의 무작위 꼬리가 우연히 같은
+    // 대소문자로 나오는 경우(리눅스에서 약 4%)에 «뒤집은 경로 = 원래 경로» 가 되지 않게 한다.
     const upperRef = t.outFile.toUpperCase();
-    const lowerRoot = t.root.toLowerCase();
+    const lowerRoot =
+      process.platform === "win32"
+        ? t.root.toLowerCase()
+        : t.root.replace("cap-ev-", "CAP-EV-");
     if (process.platform === "win32") {
       const a = resolveStrict(upperRef, 3, t.root);
       assert.equal(a.status, "APPLIED", a.detail);
