@@ -1004,6 +1004,13 @@ function assertIgnored(r, status, applied = 2) {
   assert.equal(r.source, "repo");
 }
 
+// 4R(검토 2R P1-1): 장치 접두(`\\?\`) 입력은 «고정 문자열»이다 -- 실제 임시 경로를 붙이지
+// 않는다. 실제 경로를 붙이면 리눅스에서 `\\?\/tmp/..` 가 되어 조각 A 의 빈 칸 규칙이 먼저
+// UNRECORDED 를 낸다(Windows 에서만 REF_UNSAFE_PATH). 이 고정 문자열은 두 플랫폼 모두
+// 접두 규칙(isUnsafeRefPath · 파일시스템을 보지 않는 문자열 판정)이 REF_UNSAFE_PATH 로 받는다
+// -- 아래 UNSAFE_REFS 첫 줄(`\\?\D:\...` · 값 1 · 값 3 · 뿌리 있음 · 없음)과 같은 모양.
+const DEVICE_PREFIX_INBOX_REF = "\\\\?\\D:\\통역\\받는함\\note.md";
+
 test("HYK-474 B evidence: control -- real 보내는함 file raises to 3, real 받는함 / 보내는함 files lower to 1 under the given root (APPLIED)", () => {
   withEvidenceTree((t) => {
     const up = resolveStrict(t.outFile, 3, t.root);
@@ -1054,7 +1061,7 @@ test("HYK-474 3R evidence: NO ROOT -> a LOWERING (or equal value) is ignored too
     assertIgnored(resolveStrict(t.outFile, 2, null), "ROOT_UNSET");
     // ...모양 거부는 뿌리와 무관하게 먼저 건다(뿌리 없는 내림에도 그대로).
     assertIgnored(
-      resolveShape(`\\\\?\\${t.inFile}`, 1, null),
+      resolveShape(DEVICE_PREFIX_INBOX_REF, 1, null),
       "REF_UNSAFE_PATH",
     );
     // ...그리고 ORCH 가 아니면 내림도 무시.
@@ -1561,9 +1568,293 @@ test("HYK-474 3R evidence (owner ruling 1822 §3-3): the role and shape checks s
       "ROLE_NOT_ORCH",
     );
     assertIgnored(
-      resolveShape(`\\\\?\\${t.inFile}`, 1, null),
+      resolveShape(DEVICE_PREFIX_INBOX_REF, 1, null),
       "REF_UNSAFE_PATH",
     );
     assertIgnored(resolveShape(`${t.inFile}:evil`, 1, null), "REF_UNSAFE_PATH");
+  });
+});
+
+// ===========================================================================
+// HYK-474 조각 B 4R (검토 2R P1-2 · 판정 2157 §1) -- 폴더 «이름» 층을 지키는 칸.
+//
+// `genuineRootFolder` 의 «realpath 의 마지막 칸 이름 = 보내는함(또는 받는함)» 검사
+// (어댑터 `foldPath(path.basename(real)) !== foldPath(folder)`). 이 층은 «뿌리의 보내는함
+// 이 링크로 같은 뿌리의 다른 폴더를 가리키는» 길을 막는 유일한 층이다 -- 그 링크는 부모
+// 신원 · 부모 문자열이 둘 다 뿌리와 같아서 신원 층(M2b)도 문자열 부모 층도 못 본다.
+// 아래 칸은 입력이 «이름만 틀리고 나머지는 전부 통과하는» 모양이라는 것을 칸 안에서 값으로
+// 확인한다(그 확인이 깨지면 칸이 비어 있다는 뜻이라 빨강).
+//
+// 리눅스에서도 같다: 디렉터리 심볼릭(권한 불필요)의 realpath 마지막 칸이 `받는함` · `기타`
+// 이고 부모는 뿌리 그대로라서 «이름 층만» 거부한다 -- Windows 정션과 같은 판정이다. 대소문자 ·
+// 8.3 · 장치 접두 같은 Windows 표기에 기대지 않는다.
+// ⚠️ 정직 한계: 하드 링크는 못 가린다 · ORCH 는 보내는함에도 쓸 수 있다(위 3R 절과 같다).
+// ===========================================================================
+import { basename as basenameN } from "node:path";
+
+// 링크 폴더 `<root>/<linkName>` 가 «이름 말고는 전부 진짜»인 모양인지 값으로 확인한다:
+// realpath 의 마지막 칸 = 기대 이름 · 그 부모 = 뿌리(문자열 · 파일 신원 둘 다).
+function assertOnlyTheNameDiffers(root, linkName, targetName) {
+  const real = realpathSyncK.native(join(root, linkName));
+  assert.equal(basenameN(real), targetName, "the link resolves to the target");
+  assert.notEqual(targetName, linkName);
+  assert.equal(
+    foldWin(dirname(real)),
+    foldWin(realpathSyncK.native(root)),
+    "the link target's parent PASSES the string layer (so only the NAME layer is left)",
+  );
+  const a = statSyncK(dirname(real), { bigint: true });
+  const b = statSyncK(root, { bigint: true });
+  assert.ok(
+    a.dev === b.dev && a.ino === b.ino,
+    "the link target's parent PASSES the identity layer (so only the NAME layer is left)",
+  );
+}
+
+test("HYK-474 4R evidence [mutation M7 · genuineRootFolder folder NAME check -- discriminates on Windows AND Linux]: the root's 보내는함 being a link to the SAME root's 받는함 (C50) or to another folder of the same root (C51) is not a genuine outbox -> the RAISE is REF_OUTSIDE_ROOT", () => {
+  withEvidenceTree((t) => {
+    // C50: 보내는함 -> 같은 뿌리의 받는함.  근거 = <뿌리>/보내는함/note.md (실물은 받는함 파일)
+    const rootA = join(t.base, "통역A");
+    mkdirSyncB(join(rootA, "받는함"), { recursive: true });
+    writeFileSyncB(join(rootA, "받는함", "note.md"), "받는함 파일\n");
+    linkDir(join(rootA, "받는함"), join(rootA, "보내는함"));
+    const refA = join(rootA, "보내는함", "note.md");
+    assert.equal(defaultRefExists(refA), true, "the evidence really opens");
+    assertOnlyTheNameDiffers(rootA, "보내는함", "받는함");
+    assertIgnored(resolveStrict(refA, 3, rootA), "REF_OUTSIDE_ROOT");
+    // 같은 근거라도 «내림»은 통한다 -- 실물이 진짜 받는함 아래이기 때문(설계 · 이 경로가
+    // 올림만 막는 것이 이름 층이다).
+    const lowered = resolveStrict(refA, 1, rootA);
+    assert.equal(lowered.status, "APPLIED", lowered.detail);
+    assert.equal(lowered.applied, 1);
+
+    // C51: 보내는함 -> 같은 뿌리의 다른 폴더(기타).
+    const rootB = join(t.base, "통역B");
+    mkdirSyncB(join(rootB, "기타"), { recursive: true });
+    writeFileSyncB(join(rootB, "기타", "note.md"), "기타 파일\n");
+    linkDir(join(rootB, "기타"), join(rootB, "보내는함"));
+    const refB = join(rootB, "보내는함", "note.md");
+    assert.equal(defaultRefExists(refB), true);
+    assertOnlyTheNameDiffers(rootB, "보내는함", "기타");
+    assertIgnored(resolveStrict(refB, 3, rootB), "REF_OUTSIDE_ROOT");
+    // 받는함 도 없으니 내림도 근거가 어느 «진짜 폴더» 아래에도 없다.
+    assertIgnored(resolveStrict(refB, 1, rootB), "REF_OUTSIDE_ROOT");
+  });
+});
+
+test("HYK-474 4R evidence [mutation M7 · folder NAME check, the 받는함 side]: the root's 받는함 being a link to another folder of the same root (C53) is not a genuine inbox -> the LOWERING through it is REF_OUTSIDE_ROOT; the real 보내는함 file of the same root still lowers (control)", () => {
+  withEvidenceTree((t) => {
+    const root = join(t.base, "통역C");
+    mkdirSyncB(join(root, "보내는함"), { recursive: true });
+    mkdirSyncB(join(root, "기타"), { recursive: true });
+    writeFileSyncB(join(root, "보내는함", "ruling.md"), "진짜 보내는함\n");
+    writeFileSyncB(join(root, "기타", "note.md"), "기타 파일\n");
+    linkDir(join(root, "기타"), join(root, "받는함"));
+    const ref = join(root, "받는함", "note.md");
+    assert.equal(defaultRefExists(ref), true);
+    assertOnlyTheNameDiffers(root, "받는함", "기타");
+    assertIgnored(resolveStrict(ref, 1, root), "REF_OUTSIDE_ROOT");
+    assertIgnored(resolveStrict(ref, 2, root), "REF_OUTSIDE_ROOT");
+    // 통제: 같은 뿌리의 진짜 보내는함 파일은 내림도 올림도 통한다.
+    const real = join(root, "보내는함", "ruling.md");
+    assert.equal(resolveStrict(real, 1, root).applied, 1);
+    assert.equal(resolveStrict(real, 3, root).status, "APPLIED");
+  });
+});
+
+test("HYK-474 4R evidence (review 2R P2-b, probe C52): the root's 받는함 being a link to the root's REAL 보내는함 -> a LOWERING opened through the 받는함 path is APPLIED (the file really sits under the genuine outbox), a RAISE through it is UNRECORDED (slice-A: no 보내는함 folder in the path text)", () => {
+  withEvidenceTree((t) => {
+    const root = join(t.base, "통역D");
+    mkdirSyncB(join(root, "보내는함"), { recursive: true });
+    writeFileSyncB(join(root, "보내는함", "ruling.md"), "진짜 보내는함\n");
+    linkDir(join(root, "보내는함"), join(root, "받는함"));
+    const ref = join(root, "받는함", "ruling.md");
+    assert.equal(defaultRefExists(ref), true);
+    const lowered = resolveStrict(ref, 1, root);
+    assert.equal(lowered.status, "APPLIED", lowered.detail);
+    assert.equal(lowered.applied, 1);
+    assertIgnored(resolveStrict(ref, 3, root), "UNRECORDED");
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 4R 층별 변이 표(판정 2157 §1-2)에서 «살아남은» 변이를 잡는 칸 -- 아래 다섯 칸은 전부
+// 플랫폼 무관(리눅스 · Windows 같은 입력 · 같은 기대값)이다.
+// ---------------------------------------------------------------------------
+
+test("HYK-474 4R evidence [mutation M4 · verifyRefUnderRoot regular-file check]: a DIRECTORY inside 보내는함 is not a regular file -> REF_OUTSIDE_ROOT even when refExists says yes (direct call and through resolve)", () => {
+  withEvidenceTree((t) => {
+    const sub = join(t.outbox, "하위");
+    mkdirSyncB(sub);
+    const direct = verifyRefUnderRoot(sub, t.root, ["보내는함"]);
+    assert.equal(direct.ok, false);
+    assert.equal(direct.status, "REF_OUTSIDE_ROOT");
+    assert.equal(direct.detail, "reason_ref is not a regular file");
+    // resolveShape 의 refExists 는 늘 true -- 일반 파일 판정은 verifyRefUnderRoot 가 한다.
+    const r = resolveShape(sub, 3, t.root);
+    assertIgnored(r, "REF_OUTSIDE_ROOT");
+    assert.equal(r.detail, "reason_ref is not a regular file");
+  });
+});
+
+test("HYK-474 4R evidence [mutation M5 · verifyRefUnderRoot root-is-a-folder check]: an evidence root that is a plain FILE says so (detail text), not the generic outside text", () => {
+  withEvidenceTree((t) => {
+    const direct = verifyRefUnderRoot(t.outFile, t.outFile, ["보내는함"]);
+    assert.equal(direct.ok, false);
+    assert.equal(direct.status, "REF_OUTSIDE_ROOT");
+    assert.equal(direct.detail, "evidence root is not a folder");
+    const r = resolveStrict(t.outFile, 3, t.outFile);
+    assertIgnored(r, "REF_OUTSIDE_ROOT");
+    assert.equal(r.detail, "evidence root is not a folder");
+  });
+});
+
+test("HYK-474 4R evidence [mutation M40 · isUnderOutbox excludes the LAST segment]: a FILE literally named 보내는함 (no extension) inside 받는함 does not make a raise valid -> UNRECORDED (slice-A outbox rule), with a fake refExists and with the real file", () => {
+  withEvidenceTree((t) => {
+    const named = "/data/통역/받는함/보내는함";
+    const pure = resolveWith(overrideText({ reason_ref: named }), {
+      refExists: (p) => p === named,
+    });
+    assert.equal(pure.status, "UNRECORDED");
+    assert.equal(pure.applied, 2);
+    const fake = join(t.inbox, "보내는함");
+    writeFileSyncB(fake, "이름만 보내는함인 파일\n");
+    assert.equal(defaultRefExists(fake), true);
+    assertIgnored(resolveStrict(fake, 3, t.root), "UNRECORDED");
+  });
+});
+
+test("HYK-474 4R evidence [mutation M38 · defaultRefExists absolute-path shape]: a RELATIVE reason_ref is never an existing reference even when it resolves from the current directory (the answer must not depend on where the process runs)", () => {
+  withEvidenceTree((t) => {
+    const here = process.cwd();
+    try {
+      process.chdir(t.root);
+      const rel = "보내는함/ruling.md";
+      assert.equal(
+        statSyncK(rel).isFile(),
+        true,
+        "precondition: the relative path really resolves from this directory",
+      );
+      assert.equal(defaultRefExists(rel), false);
+      assert.equal(defaultRefExists(`./${rel}`), false);
+      assertIgnored(resolveStrict(rel, 3, t.root), "UNRECORDED");
+    } finally {
+      process.chdir(here);
+    }
+    assert.equal(defaultRefExists(t.outFile), true);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// 파일 신원을 못 쓰는 파일시스템(ino 0 -- FAT · exFAT · 일부 네트워크 공유)과 «볼륨이 다르고
+// inode 번호만 겹치는» 두 볼륨은 이 기계 · CI 에서 만들 수 없다. 어댑터는 그 둘을 위한 층을
+// 가진다(신원 불가 -> 문자열 층만 · dev 비교). `fs.statSync` 를 시험 동안만 바꿔(결과의
+// ino · dev 만 덮어쓴다 · syncBuiltinESMExports 로 어댑터의 ESM 바인딩에 반영 · finally 로
+// 복원) 그 두 환경을 «합성»한다. 합성이라는 한계는 칸 이름에 적는다 -- 실제 FAT · 두 볼륨
+// 실행이 아니다(〔못쟀다〕).
+// ---------------------------------------------------------------------------
+import fsNs from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+
+function withStatFake(fake, fn) {
+  const real = fsNs.statSync;
+  fsNs.statSync = (...args) => {
+    const st = real(...args);
+    if (args[1] && args[1].bigint) fake(st, String(args[0]));
+    return st;
+  };
+  syncBuiltinESMExports();
+  try {
+    return fn();
+  } finally {
+    fsNs.statSync = real;
+    syncBuiltinESMExports();
+  }
+}
+
+test("HYK-474 4R evidence [mutations M44 · M3 · M9 · prefix-without-slash -- SYNTHESIZED identity-less filesystem (ino 0) via a stat fake; not a real FAT]: with no file identity the real files still pass and the STRING layers alone reject an outside file, a link to an outside same-named folder, and a prefix-only sibling folder", () => {
+  withEvidenceTree((t) => {
+    // 입력(실제 파일 · 실제 링크)은 가짜 «밖에서» 먼저 만든다 -- 가짜는 stat 결과만 바꾼다.
+    const linkRoot = join(t.base, "통역3");
+    mkdirSyncB(linkRoot);
+    linkDir(t.outsideOut, join(linkRoot, "보내는함"));
+    const refLink = join(linkRoot, "보내는함", "ruling.md");
+    const sibling = join(t.root, "받는함X");
+    mkdirSyncB(sibling);
+    writeFileSyncB(join(sibling, "note.md"), "접두만 같은 형제\n");
+    const siblingRef = join(sibling, "note.md");
+    const realIno = statSyncK(t.outFile, { bigint: true }).ino;
+    assert.notEqual(
+      realIno,
+      0n,
+      "precondition: this filesystem has real inode numbers",
+    );
+    withStatFake(
+      (st) => {
+        st.ino = 0n;
+      },
+      () => {
+        assert.equal(
+          statSyncK(t.outFile, { bigint: true }).ino,
+          0n,
+          "the fake is active (ino 0 = identity unavailable)",
+        );
+        // 통제(M44): 신원을 못 쓰면 문자열 층만 남고 진짜 파일은 통한다.
+        assert.equal(resolveStrict(t.outFile, 3, t.root).status, "APPLIED");
+        assert.equal(resolveStrict(t.inFile, 1, t.root).applied, 1);
+        // M3: 뿌리 밖 파일 -- 문자열 «아래» 층이 막는다.
+        assertIgnored(
+          resolveStrict(t.outsideFile, 3, t.root),
+          "REF_OUTSIDE_ROOT",
+        );
+        assertIgnored(
+          resolveStrict(t.otherFile, 3, t.root),
+          "REF_OUTSIDE_ROOT",
+        );
+        // M9: 뿌리의 보내는함 이 밖의 «이름이 같은» 폴더로 가는 링크 -- 부모 문자열 층이 막는다.
+        assertIgnored(resolveStrict(refLink, 3, linkRoot), "REF_OUTSIDE_ROOT");
+        // 접두만 같은 형제 폴더(받는함X) -- «/» 로 끝나는 비교가 막는다.
+        assertIgnored(resolveStrict(siblingRef, 1, t.root), "REF_OUTSIDE_ROOT");
+      },
+    );
+    assert.equal(
+      statSyncK(t.outFile, { bigint: true }).ino,
+      realIno,
+      "the fake is gone",
+    );
+    // 가짜를 벗기면 같은 입력이 같은 판정이다(신원 층이 켜진 정상 거동).
+    assertIgnored(resolveStrict(refLink, 3, linkRoot), "REF_OUTSIDE_ROOT");
+    assertIgnored(resolveStrict(siblingRef, 1, t.root), "REF_OUTSIDE_ROOT");
+  });
+});
+
+test("HYK-474 4R evidence [mutation M12 · sameIdentity compares dev as well as ino -- discriminates on WINDOWS ONLY (the KELVIN twin passes the case-folded string layer there); SYNTHESIZED 'two volumes with colliding inode numbers' via a stat fake]: a twin folder with the SAME inode number on ANOTHER volume is not the real folder -> REF_OUTSIDE_ROOT; on Linux the string layer rejects the twin first (value cell)", () => {
+  withKelvinTwin("file", (x) => {
+    const hash = (s) => {
+      let h = 7n;
+      for (const ch of s)
+        h = (h * 131n + BigInt(ch.codePointAt(0))) % 0xffffffffn;
+      return h + 1n;
+    };
+    withStatFake(
+      (st, p) => {
+        let real;
+        try {
+          real = realpathSyncK.native(p);
+        } catch {
+          return;
+        }
+        // inode 번호 = «대소문자를 접은» 실제 경로의 해시(쌍둥이와 진짜가 같은 번호) ·
+        // 볼륨 번호 = 쌍둥이 쪽(K 가 U+212A)이면 2 아니면 1.
+        st.ino = hash(foldWin(real));
+        st.dev = real.includes("rootK") ? 2n : 1n;
+      },
+      () => {
+        assertIgnored(resolveStrict(x.twinFile, 3, x.root), "REF_OUTSIDE_ROOT");
+        assertIgnored(resolveStrict(x.twinFile, 1, x.root), "REF_OUTSIDE_ROOT");
+        // 통제: 진짜 파일은 같은 가짜 아래에서도 통한다.
+        assert.equal(resolveStrict(x.realFile, 3, x.root).status, "APPLIED");
+      },
+    );
   });
 });

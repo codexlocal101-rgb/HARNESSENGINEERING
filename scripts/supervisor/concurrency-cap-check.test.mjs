@@ -615,3 +615,88 @@ test("HYK-474 3R check CLI (child process) (owner ruling 1822 §3-2): value 0 + 
     );
   });
 });
+
+// ===========================================================================
+// HYK-474 조각 B 4R (검토 2R P1-2 · 판정 2157 §1) -- 실제 CLI 자식 프로세스에서 폴더 «이름»
+// 층을 지키는 칸. 어댑터 `genuineRootFolder` 의 «realpath 마지막 칸 이름 = 보내는함» 검사
+// (변이 M7)는 «뿌리의 보내는함 이 같은 뿌리의 다른 폴더로 가는 링크»를 막는 유일한 층이다
+// (부모 신원 · 부모 문자열은 둘 다 뿌리와 같다). 검토 입력 C50 = 같은 뿌리의 받는함으로
+// 가는 링크 · C51 = 같은 뿌리의 다른 폴더(기타)로 가는 링크. 그 검사만 지운 판은 이 입력에서
+// 올림 3 을 적용한다(검토 2R 탐침) -- 아래 칸이 그 판을 빨강으로 만든다.
+// 디렉터리 심볼릭(리눅스 · 권한 불필요) / 정션(Windows) 둘 다 같은 판정이다.
+// ⚠️ 정직 한계: 하드 링크는 못 가린다 · ORCH 는 보내는함에도 쓸 수 있다.
+// ===========================================================================
+import { basename as basenameN, dirname as dirnameN } from "node:path";
+
+// dir/통역 = 뿌리(보내는함 실폴더 + ruling.md). 그 보내는함 을 지우고 `<target>` 폴더로
+// 가는 링크로 바꾼다. 근거 = <뿌리>/보내는함/note.md(실물은 <target>/note.md). -> {root, ref}
+function makeLinkedOutboxRoot(dir, targetName) {
+  const root = join(dir, "통역");
+  rmSync(join(root, "보내는함"), { recursive: true, force: true });
+  mkdirSync(join(root, targetName), { recursive: true });
+  writeFileSync(join(root, targetName, "note.md"), "근거\n", "utf8");
+  symlinkSync(
+    join(root, targetName),
+    join(root, "보내는함"),
+    process.platform === "win32" ? "junction" : "dir",
+  );
+  // 이름만 틀리고 나머지는 전부 통과하는 입력임을 값으로 확인한다(아니면 칸이 비어 있다).
+  const real = realpathSync.native(join(root, "보내는함"));
+  assert.equal(basenameN(real), targetName, "the link resolves to the target");
+  assert.equal(
+    kelvinFold(dirnameN(real)),
+    kelvinFold(realpathSync.native(root)),
+    "the link target's parent passes the string layer (only the NAME layer is left)",
+  );
+  const a = statSync(dirnameN(real), { bigint: true });
+  const b = statSync(root, { bigint: true });
+  assert.ok(
+    a.dev === b.dev && a.ino === b.ino,
+    "the link target's parent passes the identity layer (only the NAME layer is left)",
+  );
+  return { root, ref: join(root, "보내는함", "note.md") };
+}
+
+for (const [probe, targetName] of [
+  ["C50 -- 보내는함 -> the same root's 받는함", "받는함"],
+  ["C51 -- 보내는함 -> another folder (기타) of the same root", "기타"],
+]) {
+  test(`HYK-474 4R check CLI (child process) [mutation M7 · folder NAME check; ${probe}]: a link outbox is not a genuine outbox -> override=REF_OUTSIDE_ROOT applied=2`, () => {
+    withSyntheticRoom(POLICY_CAP_BODY, ({ dir, overridePath }) => {
+      const x = makeLinkedOutboxRoot(dir, targetName);
+      const nowMs = Date.now();
+      writeFileSync(
+        overridePath,
+        overrideBody(x.ref, {
+          written_at: kstStamp(nowMs - 3600 * 1000),
+          expires_at: kstStamp(nowMs + 5 * 3600 * 1000),
+        }),
+        "utf8",
+      );
+      const scriptPath = join(__dirname, "concurrency-cap-check.mjs");
+      const stdout = execFileSync(
+        process.execPath,
+        [
+          scriptPath,
+          "--override-path",
+          overridePath,
+          "--override-root",
+          x.root,
+        ],
+        { encoding: "utf8" },
+      );
+      const line = stdout.trim();
+      assert.ok(
+        line.includes(" ceiling=3 override=REF_OUTSIDE_ROOT applied=2 "),
+        line,
+      );
+      assert.ok(!line.includes("override=APPLIED"), line);
+      assert.ok(
+        line.endsWith(
+          " detail=reason_ref is not a real file under the evidence root's 보내는함 folder (links and case are resolved first)",
+        ),
+        line,
+      );
+    });
+  });
+}
