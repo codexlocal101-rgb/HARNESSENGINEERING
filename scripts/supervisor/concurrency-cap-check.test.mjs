@@ -215,11 +215,12 @@ test("HYK-474 check: WITHOUT --override-path the output is the old line, byte fo
 });
 
 test("HYK-474 check: valid override -> one line with ceiling · override=APPLIED · applied=3 · expires · ext=2 · reason_ref", () => {
-  withSyntheticRoom(POLICY_CAP_BODY, ({ ref, capPath, overridePath }) => {
+  withSyntheticRoom(POLICY_CAP_BODY, ({ dir, ref, capPath, overridePath }) => {
     writeFileSync(overridePath, overrideBody(ref), "utf8");
     const r = formatConcurrencyCapCheck({
       capPath,
       overridePath,
+      overrideRoot: join(dir, "통역"),
       now: FIXED_NOW,
     });
     assert.equal(r.exitCode, EXIT_CODE.OK);
@@ -327,7 +328,7 @@ test("HYK-474 check: the REAL committed value file shows ceiling=3 with --overri
 });
 
 test("HYK-474 check CLI: `--override-path <synthetic>` run as a child process prints the override line and exits 0 (child clock = real clock; fixture times planted from the real clock)", () => {
-  withSyntheticRoom(POLICY_CAP_BODY, ({ ref, overridePath }) => {
+  withSyntheticRoom(POLICY_CAP_BODY, ({ dir, ref, overridePath }) => {
     const nowMs = Date.now();
     writeFileSync(
       overridePath,
@@ -340,7 +341,13 @@ test("HYK-474 check CLI: `--override-path <synthetic>` run as a child process pr
     const scriptPath = join(__dirname, "concurrency-cap-check.mjs");
     const stdout = execFileSync(
       process.execPath,
-      [scriptPath, "--override-path", overridePath],
+      [
+        scriptPath,
+        "--override-path",
+        overridePath,
+        "--override-root",
+        join(dir, "통역"),
+      ],
       { encoding: "utf8" },
     );
     const line = stdout.trim();
@@ -363,4 +370,110 @@ test("HYK-474 check CLI: without any flag the child process prints the old one-l
   assert.ok(line.startsWith("concurrency-cap-check: file="), line);
   assert.ok(!line.includes("override="), line);
   assert.ok(!line.includes("ceiling="), line);
+});
+
+// ===========================================================================
+// HYK-474 조각 B (판정 0220 §2 · 1320 §2) -- `--override-root`(함수 인자 overrideRoot).
+// 뿌리 인자가 없으면 올림은 무시(ROOT_UNSET) · 뿌리 밖 근거 · role ≠ ORCH 도 무시 ·
+// 내림은 뿌리 없이도 조각 A 규칙으로 먹는다. 위 «올림이 먹는» 두 칸(함수 · 자식
+// 프로세스)이 뿌리 인자를 입력으로 받는 쪽이다. 기대 줄은 전부 이 시험의 리터럴.
+// 정직 한계: 배달기가 이 인자를 넘기는지는 이 시험 밖(조각 D) · 하드 링크는 못 가린다.
+// ===========================================================================
+test("HYK-474 B check: a valid raise WITHOUT overrideRoot is ignored -> override=ROOT_UNSET applied=2 (repo value) with the detail, exit 0", () => {
+  withSyntheticRoom(POLICY_CAP_BODY, ({ ref, capPath, overridePath }) => {
+    writeFileSync(overridePath, overrideBody(ref), "utf8");
+    const r = formatConcurrencyCapCheck({
+      capPath,
+      overridePath,
+      now: FIXED_NOW,
+    });
+    assert.equal(r.exitCode, EXIT_CODE.OK);
+    assert.equal(
+      r.output,
+      `concurrency-cap-check: file=${capPath} global_hard_cap=2 ceiling=3 override=ROOT_UNSET applied=2 expires=2026-12-11 04:00:00 KST ext=2 reason_ref=${ref} detail=raising the cap needs an evidence root argument (none given -- ignored)`,
+    );
+  });
+});
+
+test("HYK-474 B check: a root that does not contain the reason_ref (sibling folder) -> override=REF_OUTSIDE_ROOT applied=2", () => {
+  withSyntheticRoom(POLICY_CAP_BODY, ({ dir, ref, capPath, overridePath }) => {
+    const otherRoot = join(dir, "다른통역");
+    mkdirSync(join(otherRoot, "보내는함"), { recursive: true });
+    writeFileSync(overridePath, overrideBody(ref), "utf8");
+    const r = formatConcurrencyCapCheck({
+      capPath,
+      overridePath,
+      overrideRoot: otherRoot,
+      now: FIXED_NOW,
+    });
+    assert.equal(r.exitCode, EXIT_CODE.OK);
+    assert.equal(
+      r.output,
+      `concurrency-cap-check: file=${capPath} global_hard_cap=2 ceiling=3 override=REF_OUTSIDE_ROOT applied=2 expires=2026-12-11 04:00:00 KST ext=2 reason_ref=${ref} detail=reason_ref is not a real file under the evidence root's 보내는함 folder (links and case are resolved first)`,
+    );
+  });
+});
+
+test("HYK-474 B check: written_by.role = ' ORCH' (leading space) with a valid root -> override=ROLE_NOT_ORCH applied=2", () => {
+  withSyntheticRoom(POLICY_CAP_BODY, ({ dir, ref, capPath, overridePath }) => {
+    writeFileSync(
+      overridePath,
+      overrideBody(ref, {
+        written_by: { role: " ORCH", label: "ORCH-158", seat: "pane:key" },
+      }),
+      "utf8",
+    );
+    const r = formatConcurrencyCapCheck({
+      capPath,
+      overridePath,
+      overrideRoot: join(dir, "통역"),
+      now: FIXED_NOW,
+    });
+    assert.equal(
+      r.output,
+      `concurrency-cap-check: file=${capPath} global_hard_cap=2 ceiling=3 override=ROLE_NOT_ORCH applied=2 expires=2026-12-11 04:00:00 KST ext=2 reason_ref=${ref} detail=written_by.role must be exactly "ORCH"`,
+    );
+  });
+});
+
+test("HYK-474 B check: a LOWERING (value 1) WITHOUT overrideRoot still applies -> override=APPLIED applied=1", () => {
+  withSyntheticRoom(POLICY_CAP_BODY, ({ ref, capPath, overridePath }) => {
+    writeFileSync(
+      overridePath,
+      overrideBody(ref, { global_hard_cap: 1 }),
+      "utf8",
+    );
+    const r = formatConcurrencyCapCheck({
+      capPath,
+      overridePath,
+      now: FIXED_NOW,
+    });
+    assert.equal(
+      r.output,
+      `concurrency-cap-check: file=${capPath} global_hard_cap=2 ceiling=3 override=APPLIED applied=1 expires=2026-12-11 04:00:00 KST ext=2 reason_ref=${ref}`,
+    );
+  });
+});
+
+test("HYK-474 B check CLI: `--override-path` WITHOUT `--override-root` as a child process prints override=ROOT_UNSET applied=2 and exits 0", () => {
+  withSyntheticRoom(POLICY_CAP_BODY, ({ ref, overridePath }) => {
+    const nowMs = Date.now();
+    writeFileSync(
+      overridePath,
+      overrideBody(ref, {
+        written_at: kstStamp(nowMs - 3600 * 1000),
+        expires_at: kstStamp(nowMs + 5 * 3600 * 1000),
+      }),
+      "utf8",
+    );
+    const scriptPath = join(__dirname, "concurrency-cap-check.mjs");
+    const stdout = execFileSync(
+      process.execPath,
+      [scriptPath, "--override-path", overridePath],
+      { encoding: "utf8" },
+    );
+    const line = stdout.trim();
+    assert.ok(line.includes(" ceiling=3 override=ROOT_UNSET applied=2 "), line);
+    assert.ok(!line.includes("override=APPLIED"), line);
+  });
 });

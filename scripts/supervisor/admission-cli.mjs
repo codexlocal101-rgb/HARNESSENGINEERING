@@ -173,7 +173,7 @@ function recordCapOverride({ resolved, sha8, at, overridePath, inboxDir }) {
 
 // Returns `{ok:true, cap}` or `{ok:false, reasonCode, detail}` -- 저장소 값
 // 파일을 못 읽으면 기존과 같은 CAP_VALUE_* 실패(fail-closed 그대로).
-function resolveOverriddenCap(capPath, overridePath, inboxDir) {
+function resolveOverriddenCap(capPath, overridePath, inboxDir, evidenceRoot) {
   const policy = readCapPolicy({ capPath });
   if (!policy.ok) {
     return {
@@ -193,6 +193,9 @@ function resolveOverriddenCap(capPath, overridePath, inboxDir) {
     overrideText,
     now: at,
     refExists: defaultRefExists,
+    // 조각 B: 근거 뿌리 -- 플래그가 없으면 null(strict · 올림 무시). 이 호출은
+    // 항상 null 또는 값을 넘긴다(undefined = 옛 거동 길은 운영 경로에 없다).
+    evidenceRoot: evidenceRoot ?? null,
   });
   if (!resolved.ok) {
     return {
@@ -223,10 +226,16 @@ function resolveOverriddenCap(capPath, overridePath, inboxDir) {
 // schema check (HYK-193 S-5: "값의 출처가 한용이어야 한다", never a
 // code-side default like 2) instead of re-deriving cap-reading logic here.
 // Returns `{ok:true, cap}` or `{ok:false, reasonCode, detail}`.
-function resolveAdmitCap({ cap, capPath, overridePath, inboxDir }) {
+function resolveAdmitCap({
+  cap,
+  capPath,
+  overridePath,
+  inboxDir,
+  evidenceRoot,
+}) {
   if (!capPath) return { ok: true, cap: Number(cap) };
   if (overridePath)
-    return resolveOverriddenCap(capPath, overridePath, inboxDir);
+    return resolveOverriddenCap(capPath, overridePath, inboxDir, evidenceRoot);
   const capRead = readConcurrencyCap({ capPath });
   if (!capRead.ok) {
     return {
@@ -311,6 +320,7 @@ function cmdAdmit(args) {
     "seat-key": seatKey,
     "cap-override-path": overridePath,
     "inbox-dir": inboxDir,
+    "cap-override-root": evidenceRoot,
   } = args;
   if (!ledgerPath || !lockPath || (!cap && !capPath)) {
     console.error(
@@ -329,7 +339,13 @@ function cmdAdmit(args) {
     console.error(`admit: ${labelCheck.reason}`);
     return EXIT.USAGE;
   }
-  const capResolved = resolveAdmitCap({ cap, capPath, overridePath, inboxDir });
+  const capResolved = resolveAdmitCap({
+    cap,
+    capPath,
+    overridePath,
+    inboxDir,
+    evidenceRoot,
+  });
   if (!capResolved.ok) {
     printStateUnavailable(capResolved.reasonCode, capResolved.detail);
     return EXIT.STATE_UNAVAILABLE;

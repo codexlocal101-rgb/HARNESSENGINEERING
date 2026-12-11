@@ -903,3 +903,517 @@ test("HYK-474 2R ref: a clean absolute path with a leading root / UNC prefix is 
     assert.equal(r.applied, 3, ref);
   }
 });
+
+// ===========================================================================
+// HYK-474 조각 B (판정 0220 §2 · 0620 §3-1 · 1247 §3 · 1320 §2) -- 근거 뿌리 인자.
+//
+// `evidenceRoot` 가 undefined 면 위 조각 A 거동 그대로(순수 함수 옛 거동 -- 칸
+// 전부 무변), null · 문자열이면 strict: ① 올림 근거는 `<뿌리>/보내는함/` 아래 실재
+// 파일 ② 내림 근거는 `<뿌리>/보내는함/` 또는 `<뿌리>/받는함/` 아래(뿌리 null 이면 조각
+// A 규칙만) ③ written_by.role 정확히 "ORCH" ④ `\\?\` `\\.\` `\??\` 접두 · 명명
+// 파이프 · `:`(대체 스트림) 거부. «아래»는 문자열이 아니라 파일 신원(stat bigint
+// dev+ino)과 realpath 부모 사슬로 본다(판정 1247 §3).
+//
+// 실물 파일시스템에서 만든 합성 트리만 쓴다(mkdtemp) -- 실제 관제실 · 통역 0.
+// 기대값은 전부 이 시험의 리터럴이다. 시각은 FIXED_NOW 주입.
+//
+// 정직 한계: 하드 링크는 못 가린다(아래 «하드 링크» 칸이 «받아들인다»를 값으로
+// 고정한다 · 판정 0620 §3-1). ORCH 는 보내는함에도 쓸 수 있고 role 도 ORCH 가 적는
+// 글자다 -- 위조 방지가 아니다. Linux · Node 20 에서는 이 기계에서 재지 못했다.
+// ===========================================================================
+import {
+  symlinkSync,
+  linkSync,
+  mkdirSync as mkdirSyncB,
+  writeFileSync as writeFileSyncB,
+  mkdtempSync as mkdtempSyncB,
+  rmSync as rmSyncB,
+} from "node:fs";
+import { execFileSync } from "node:child_process";
+import {
+  isUnsafeRefPath,
+  verifyRefUnderRoot,
+} from "./concurrency-cap-adapter.mjs";
+
+// <base>/통역/{보내는함,받는함} + <base>/밖/{보내는함,받는함} (뿌리 «밖» 쌍둥이) +
+// <base>/통역2/보내는함 (다른 뿌리 · 같은 폴더 이름)
+function withEvidenceTree(fn) {
+  const base = mkdtempSyncB(join(tmpdir(), "cap-ev-"));
+  try {
+    const t = { base, root: join(base, "통역") };
+    t.outbox = join(t.root, "보내는함");
+    t.inbox = join(t.root, "받는함");
+    t.outsideOut = join(base, "밖", "보내는함");
+    t.outsideIn = join(base, "밖", "받는함");
+    t.otherOut = join(base, "통역2", "보내는함");
+    for (const d of [
+      t.outbox,
+      t.inbox,
+      t.outsideOut,
+      t.outsideIn,
+      t.otherOut,
+    ]) {
+      mkdirSyncB(d, { recursive: true });
+    }
+    t.outFile = join(t.outbox, "ruling.md");
+    t.inFile = join(t.inbox, "note.md");
+    t.outsideFile = join(t.outsideOut, "ruling.md");
+    t.outsideInFile = join(t.outsideIn, "note.md");
+    t.otherFile = join(t.otherOut, "ruling.md");
+    for (const f of [
+      t.outFile,
+      t.inFile,
+      t.outsideFile,
+      t.outsideInFile,
+      t.otherFile,
+    ]) {
+      writeFileSyncB(f, "판정\n");
+    }
+    return fn(t);
+  } finally {
+    rmSyncB(base, { recursive: true, force: true });
+  }
+}
+
+function linkDir(target, linkPath) {
+  symlinkSync(
+    target,
+    linkPath,
+    process.platform === "win32" ? "junction" : "dir",
+  );
+}
+
+// 실제 파일시스템 판정(defaultRefExists) + 뿌리 인자.
+function resolveStrict(ref, value, root, patch = {}) {
+  return resolveWith(
+    overrideText({ reason_ref: ref, global_hard_cap: value, ...patch }),
+    { refExists: defaultRefExists, evidenceRoot: root },
+  );
+}
+// 문자열 모양 칸용 -- refExists 는 항상 true(파일시스템 판정을 건너뛰어 strict 가 «모양»을 직접 보게 한다).
+function resolveShape(ref, value, root) {
+  return resolveWith(
+    overrideText({ reason_ref: ref, global_hard_cap: value }),
+    { refExists: () => true, evidenceRoot: root },
+  );
+}
+function assertIgnored(r, status, applied = 2) {
+  assert.equal(r.ok, true);
+  assert.equal(r.status, status, `${r.status}: ${r.detail}`);
+  assert.equal(r.applied, applied);
+  assert.equal(r.source, "repo");
+}
+
+test("HYK-474 B evidence: control -- real 보내는함 file raises to 3, real 받는함 / 보내는함 files lower to 1 under the given root (APPLIED)", () => {
+  withEvidenceTree((t) => {
+    const up = resolveStrict(t.outFile, 3, t.root);
+    assert.equal(up.status, "APPLIED");
+    assert.equal(up.applied, 3);
+    assert.equal(up.source, "override");
+    assert.equal(resolveStrict(t.inFile, 1, t.root).applied, 1);
+    assert.equal(resolveStrict(t.outFile, 1, t.root).applied, 1);
+    // 같은 값(2)은 올림이 아니다 -- 받는함 근거도 통한다.
+    assert.equal(resolveStrict(t.inFile, 2, t.root).status, "APPLIED");
+  });
+});
+
+test("HYK-474 B evidence: NO ROOT (null · empty · blank · non-string) -> a RAISE is ignored: ROOT_UNSET, repo value 2, source repo", () => {
+  withEvidenceTree((t) => {
+    for (const noRoot of [null, "", "   ", 7, {}, false]) {
+      assertIgnored(resolveStrict(t.outFile, 3, noRoot), "ROOT_UNSET");
+    }
+    assert.equal(
+      resolveStrict(t.outFile, 3, null).detail,
+      "raising the cap needs an evidence root argument (none given -- ignored)",
+    );
+  });
+});
+
+test("HYK-474 B evidence: argument ABSENT (undefined) keeps the slice-A behaviour exactly -- a raise with a 보내는함 ref is APPLIED (the pure function's old contract)", () => {
+  withEvidenceTree((t) => {
+    const r = resolveWith(overrideText({ reason_ref: t.outFile }), {
+      refExists: defaultRefExists,
+    });
+    assert.equal(r.status, "APPLIED");
+    assert.equal(r.applied, 3);
+    // 옛 거동에는 role 검사도 없다(조각 A 와 같다).
+    const pm = resolveWith(
+      overrideText({
+        reason_ref: t.outFile,
+        written_by: { role: "PM", label: "x", seat: "y" },
+      }),
+      { refExists: defaultRefExists },
+    );
+    assert.equal(pm.status, "APPLIED");
+  });
+});
+
+test("HYK-474 B evidence: NO ROOT but a LOWERING (or equal value) keeps the slice-A rule -- APPLIED (a brake must not vanish with the missing argument)", () => {
+  withEvidenceTree((t) => {
+    assert.equal(resolveStrict(t.inFile, 1, null).applied, 1);
+    assert.equal(resolveStrict(t.outFile, 2, null).status, "APPLIED");
+    // ...그래도 모양 거부는 뿌리와 무관하게 건다.
+    assertIgnored(
+      resolveShape(`\\\\?\\${t.inFile}`, 1, null),
+      "REF_UNSAFE_PATH",
+    );
+    // ...그리고 ORCH 가 아니면 내림도 무시.
+    assertIgnored(
+      resolveStrict(t.inFile, 1, null, {
+        written_by: { role: "PM", label: "x", seat: "y" },
+      }),
+      "ROLE_NOT_ORCH",
+    );
+  });
+});
+
+test("HYK-474 B evidence: a file OUTSIDE the root is ignored even when a folder called 보내는함 is in its path (raise + lowering)", () => {
+  withEvidenceTree((t) => {
+    assertIgnored(resolveStrict(t.outsideFile, 3, t.root), "REF_OUTSIDE_ROOT");
+    assertIgnored(resolveStrict(t.otherFile, 3, t.root), "REF_OUTSIDE_ROOT");
+    assertIgnored(
+      resolveStrict(t.outsideInFile, 1, t.root),
+      "REF_OUTSIDE_ROOT",
+    );
+    assertIgnored(resolveStrict(t.outsideFile, 1, t.root), "REF_OUTSIDE_ROOT");
+  });
+});
+
+test("HYK-474 B evidence: a folder NAMED 보내는함 inside 받는함 is not the root's outbox (name is not identity)", () => {
+  withEvidenceTree((t) => {
+    const fake = join(t.inbox, "보내는함");
+    mkdirSyncB(fake);
+    const ref = join(fake, "ruling.md");
+    writeFileSyncB(ref, "가짜\n");
+    assertIgnored(resolveStrict(ref, 3, t.root), "REF_OUTSIDE_ROOT");
+  });
+});
+
+test("HYK-474 B evidence: a raise with a 받는함 file under the root is still UNRECORDED (slice-A outbox rule runs first and is unchanged)", () => {
+  withEvidenceTree((t) => {
+    assertIgnored(resolveStrict(t.inFile, 3, t.root), "UNRECORDED");
+  });
+});
+
+test("HYK-474 B evidence: `..` out of the root is rejected before anything else (slice-A rule, UNRECORDED), raising and lowering", () => {
+  withEvidenceTree((t) => {
+    const up = `${t.outbox}/../../밖/보내는함/ruling.md`;
+    assertIgnored(resolveStrict(up, 3, t.root), "UNRECORDED");
+    const down = `${t.inbox}/../../밖/받는함/note.md`;
+    assertIgnored(resolveStrict(down, 1, t.root), "UNRECORDED");
+  });
+});
+
+test("HYK-474 B evidence: a JUNCTION / directory link inside 보내는함 that leads OUTSIDE the root -> REF_OUTSIDE_ROOT (the path text says 보내는함, the real file is outside)", () => {
+  withEvidenceTree((t) => {
+    const link = join(t.outbox, "link");
+    linkDir(t.outsideOut, link);
+    const ref = join(link, "ruling.md");
+    assert.equal(
+      defaultRefExists(ref),
+      true,
+      "the link really resolves to a file",
+    );
+    assertIgnored(resolveStrict(ref, 3, t.root), "REF_OUTSIDE_ROOT");
+    const inLink = join(t.inbox, "link");
+    linkDir(t.outsideIn, inLink);
+    assertIgnored(
+      resolveStrict(join(inLink, "note.md"), 1, t.root),
+      "REF_OUTSIDE_ROOT",
+    );
+  });
+});
+
+test("HYK-474 B evidence: the root's 보내는함 itself being a link to somewhere else is not a genuine outbox -> REF_OUTSIDE_ROOT", () => {
+  withEvidenceTree((t) => {
+    const root2 = join(t.base, "통역3");
+    mkdirSyncB(root2);
+    linkDir(t.outsideOut, join(root2, "보내는함"));
+    const ref = join(root2, "보내는함", "ruling.md");
+    assert.equal(defaultRefExists(ref), true);
+    assertIgnored(resolveStrict(ref, 3, root2), "REF_OUTSIDE_ROOT");
+  });
+});
+
+test("HYK-474 B evidence: a FILE symbolic link inside 보내는함 pointing at a file outside the root -> REF_OUTSIDE_ROOT", () => {
+  withEvidenceTree((t) => {
+    const link = join(t.outbox, "pointer.md");
+    symlinkSync(t.outsideFile, link, "file");
+    assert.equal(defaultRefExists(link), true);
+    assertIgnored(resolveStrict(link, 3, t.root), "REF_OUTSIDE_ROOT");
+  });
+});
+
+test("HYK-474 B evidence: the ROOT given as a link to the real root still works, and a root pointing at the WRONG place ignores the raise", () => {
+  withEvidenceTree((t) => {
+    const alias = join(t.base, "alias-root");
+    linkDir(t.root, alias);
+    // 근거 파일은 «진짜 경로»로 · 뿌리는 링크로 넘겨도 같은 폴더다(신원).
+    assert.equal(resolveStrict(t.outFile, 3, alias).status, "APPLIED");
+    assertIgnored(
+      resolveStrict(t.outFile, 3, t.outsideOut),
+      "REF_OUTSIDE_ROOT",
+    );
+  });
+});
+
+test("HYK-474 B evidence: root missing / a plain file / unresolvable -> the raise AND the lowering are ignored (fail-closed, repo value)", () => {
+  withEvidenceTree((t) => {
+    assertIgnored(
+      resolveStrict(t.outFile, 3, join(t.base, "없는뿌리")),
+      "REF_OUTSIDE_ROOT",
+    );
+    assertIgnored(resolveStrict(t.outFile, 3, t.outFile), "REF_OUTSIDE_ROOT");
+    assertIgnored(
+      resolveStrict(t.inFile, 1, join(t.base, "없는뿌리")),
+      "REF_OUTSIDE_ROOT",
+    );
+  });
+});
+
+test("HYK-474 B evidence: CASE -- a differently-cased root or ref path is the same folder on Windows (APPLIED); on a case-sensitive FS the cased ref does not exist (UNRECORDED)", () => {
+  withEvidenceTree((t) => {
+    const upperRef = t.outFile.toUpperCase();
+    const lowerRoot = t.root.toLowerCase();
+    if (process.platform === "win32") {
+      const a = resolveStrict(upperRef, 3, t.root);
+      assert.equal(a.status, "APPLIED", a.detail);
+      const b = resolveStrict(t.outFile, 3, lowerRoot);
+      assert.equal(b.status, "APPLIED", b.detail);
+      // 대소문자가 달라도 뿌리 «밖» 파일은 여전히 밖이다.
+      assertIgnored(
+        resolveStrict(t.outsideFile.toUpperCase(), 3, t.root),
+        "REF_OUTSIDE_ROOT",
+      );
+    } else {
+      assertIgnored(resolveStrict(upperRef, 3, t.root), "UNRECORDED");
+      assert.equal(
+        resolveStrict(t.outFile, 3, lowerRoot).status,
+        "REF_OUTSIDE_ROOT",
+      );
+    }
+  });
+});
+
+test("HYK-474 B evidence: 8.3 SHORT NAMES -- a short-name alias of a file under the root is inside (APPLIED), of a file outside is outside; non-Windows has no short names (a made-up ~1 path does not exist -> UNRECORDED)", () => {
+  const base = mkdtempSyncB(join(tmpdir(), "cap-ev-short-"));
+  try {
+    const root = join(base, "evidence-root-long-name");
+    const outbox = join(root, "보내는함");
+    const outsideOut = join(base, "outside-folder-long-name", "보내는함");
+    mkdirSyncB(outbox, { recursive: true });
+    mkdirSyncB(outsideOut, { recursive: true });
+    const inside = join(outbox, "ruling-with-a-long-file-name.md");
+    const outside = join(outsideOut, "ruling-with-a-long-file-name.md");
+    writeFileSyncB(inside, "판정\n");
+    writeFileSyncB(outside, "판정\n");
+    if (process.platform === "win32") {
+      const shortOf = (p, fmt) =>
+        execFileSync(
+          "cmd.exe",
+          ["/d", "/c", `for %I in ("${p}") do @echo ${fmt}`],
+          {
+            encoding: "utf8",
+            windowsVerbatimArguments: true,
+          },
+        ).trim();
+      const shortRoot = shortOf(root, "%~sI");
+      const shortOutsideDir = shortOf(
+        join(base, "outside-folder-long-name"),
+        "%~sI",
+      );
+      const shortFile = shortOf(inside, "%~snxI");
+      assert.notEqual(
+        shortRoot.toLowerCase(),
+        root.toLowerCase(),
+        "this volume must generate 8.3 names for the cell to mean anything",
+      );
+      const shortInside = `${shortRoot}\\보내는함\\${shortFile}`;
+      assert.equal(defaultRefExists(shortInside), true);
+      const ok = resolveStrict(shortInside, 3, root);
+      assert.equal(ok.status, "APPLIED", ok.detail);
+      const okShortRoot = resolveStrict(inside, 3, shortRoot);
+      assert.equal(okShortRoot.status, "APPLIED", okShortRoot.detail);
+      const shortOutside = `${shortOutsideDir}\\보내는함\\${shortFile}`;
+      assert.equal(defaultRefExists(shortOutside), true);
+      assertIgnored(resolveStrict(shortOutside, 3, root), "REF_OUTSIDE_ROOT");
+    } else {
+      assertIgnored(
+        resolveStrict(
+          join(base, "EVIDEN~1", "보내는함", "RULING~1.MD"),
+          3,
+          root,
+        ),
+        "UNRECORDED",
+      );
+    }
+  } finally {
+    rmSyncB(base, { recursive: true, force: true });
+  }
+});
+
+// [이름, 경로, strict 판정 상태]. `\\.\` · `//./` 접두는 조각 A 의 «`.` 칸» 규칙이
+// 먼저 막는다(UNRECORDED) -- 어느 쪽이든 무시되지만, 접두 거부(REF_UNSAFE_PATH)만이
+// 그 앞에서 막는 칸은 `\\?\` 계열 · `\??\` · 스트림 · NUL 이다.
+const UNSAFE_REFS = [
+  ["\\\\?\\ prefix", "\\\\?\\D:\\통역\\보내는함\\판정.md", "REF_UNSAFE_PATH"],
+  ["\\\\.\\ prefix", "\\\\.\\D:\\통역\\보내는함\\판정.md", "UNRECORDED"],
+  [
+    "\\\\?\\UNC\\ prefix",
+    "\\\\?\\UNC\\server\\share\\통역\\보내는함\\판정.md",
+    "REF_UNSAFE_PATH",
+  ],
+  ["//?/ slash pair", "//?/D:/통역/보내는함/판정.md", "REF_UNSAFE_PATH"],
+  ["//./ slash pair", "//./D:/통역/보내는함/판정.md", "UNRECORDED"],
+  ["\\??\\ NT prefix", "\\??\\D:\\통역\\보내는함\\판정.md", "REF_UNSAFE_PATH"],
+  ["named pipe", "\\\\.\\pipe\\cap-override-evidence", "UNRECORDED"],
+  [
+    "file alternate stream",
+    "D:\\통역\\보내는함\\판정.md:evil",
+    "REF_UNSAFE_PATH",
+  ],
+  [
+    "file stream with type",
+    "D:\\통역\\보내는함\\판정.md:evil:$DATA",
+    "REF_UNSAFE_PATH",
+  ],
+  [
+    "folder alternate stream",
+    "D:\\통역\\보내는함\\하위:evil\\판정.md",
+    "REF_UNSAFE_PATH",
+  ],
+  [
+    "folder index stream",
+    "D:\\통역\\보내는함\\하위::$INDEX_ALLOCATION\\판정.md",
+    "REF_UNSAFE_PATH",
+  ],
+  ["posix colon", "/data/통역/보내는함/판정.md:evil", "REF_UNSAFE_PATH"],
+  ["NUL byte", "D:\\통역\\보내는함\\판정.md\0.txt", "REF_UNSAFE_PATH"],
+];
+
+test(`HYK-474 B evidence: device prefixes / named pipe / alternate stream / NUL are ignored by SHAPE (REF_UNSAFE_PATH, or UNRECORDED where the slice-A dot rule fires first), raising and lowering, with or without a root (denominator: ${UNSAFE_REFS.length})`, () => {
+  withEvidenceTree((t) => {
+    for (const [name, ref, status] of UNSAFE_REFS) {
+      for (const root of [t.root, null]) {
+        for (const value of [3, 1]) {
+          const r = resolveShape(ref, value, root);
+          assert.equal(r.status, status, `${name} value=${value}: ${r.detail}`);
+          assert.equal(r.applied, 2, name);
+          assert.equal(r.source, "repo", name);
+        }
+      }
+      assert.equal(isUnsafeRefPath(ref), true, name);
+    }
+    assert.equal(isUnsafeRefPath("D:\\통역\\보내는함\\판정.md"), false);
+    assert.equal(isUnsafeRefPath("/data/통역/보내는함/판정.md"), false);
+    assert.equal(
+      isUnsafeRefPath("\\\\server\\share\\통역\\보내는함\\판정.md"),
+      false,
+    );
+    assert.equal(isUnsafeRefPath(""), true);
+    assert.equal(isUnsafeRefPath(undefined), true);
+  });
+});
+
+test("HYK-474 B evidence: a REAL alternate data stream on a file under 보내는함 is rejected (Windows NTFS); elsewhere the stream path does not exist (UNRECORDED)", () => {
+  withEvidenceTree((t) => {
+    const ref = `${t.outFile}:evil`;
+    if (process.platform === "win32") {
+      writeFileSyncB(ref, "스트림\n");
+      assert.equal(
+        defaultRefExists(ref),
+        true,
+        "the stream is a stat-able file",
+      );
+      assertIgnored(resolveStrict(ref, 3, t.root), "REF_UNSAFE_PATH");
+    } else {
+      assertIgnored(resolveStrict(ref, 3, t.root), "UNRECORDED");
+    }
+  });
+});
+
+const ROLE_CASES = [
+  ["lower-case orch", "orch"],
+  ["leading space", " ORCH"],
+  ["trailing space", "ORCH "],
+  ["a label, not the role", "ORCH-158"],
+  ["another role", "PM"],
+  ["number", 7],
+  ["object", {}],
+];
+
+test(`HYK-474 B evidence: written_by.role must be exactly "ORCH" -- case, spaces, labels, other roles, non-strings are ROLE_NOT_ORCH (raise and lowering; denominator: ${ROLE_CASES.length})`, () => {
+  withEvidenceTree((t) => {
+    // 문자열 role 은 ROLE_NOT_ORCH · 숫자 · 객체 role 은 기록 필수 검사가 먼저 UNRECORDED.
+    for (const [name, role] of ROLE_CASES) {
+      const wb = { role, label: "ORCH-158", seat: "pane:key" };
+      const status = typeof role === "string" ? "ROLE_NOT_ORCH" : "UNRECORDED";
+      assert.equal(
+        resolveStrict(t.outFile, 3, t.root, { written_by: wb }).status,
+        status,
+        name,
+      );
+      assert.equal(
+        resolveStrict(t.inFile, 1, t.root, { written_by: wb }).status,
+        status,
+        name,
+      );
+      assert.equal(
+        resolveStrict(t.inFile, 1, t.root, { written_by: wb }).applied,
+        2,
+        name,
+      );
+    }
+    // role 이 없거나 written_by 가 없으면 기록 필수 검사(UNRECORDED)가 먼저 막는다.
+    assertIgnored(
+      resolveStrict(t.outFile, 3, t.root, { written_by: {} }),
+      "UNRECORDED",
+    );
+    assertIgnored(
+      resolveStrict(t.outFile, 3, t.root, { written_by: undefined }),
+      "UNRECORDED",
+    );
+  });
+});
+
+test("HYK-474 B evidence: HARD LINK inside 보내는함 to a file kept outside is ACCEPTED -- the stated honest limit (owner ruling 0620 §3-1), pinned as a value", () => {
+  withEvidenceTree((t) => {
+    const hard = join(t.outbox, "hard.md");
+    linkSync(t.outsideFile, hard);
+    const r = resolveStrict(hard, 3, t.root);
+    assert.equal(r.status, "APPLIED");
+    assert.equal(r.applied, 3);
+  });
+});
+
+test("HYK-474 B evidence: verifyRefUnderRoot answers directly -- ok for the outbox file, outside status + a detail text for others, never a throw on garbage", () => {
+  withEvidenceTree((t) => {
+    assert.deepEqual(verifyRefUnderRoot(t.outFile, t.root, ["보내는함"]), {
+      ok: true,
+    });
+    assert.deepEqual(
+      verifyRefUnderRoot(t.inFile, t.root, ["보내는함"]).status,
+      "REF_OUTSIDE_ROOT",
+    );
+    assert.deepEqual(
+      verifyRefUnderRoot(t.inFile, t.root, ["보내는함", "받는함"]),
+      { ok: true },
+    );
+    for (const bad of [undefined, null, 5, "", "relative/x.md", t.outbox]) {
+      assert.doesNotThrow(() => verifyRefUnderRoot(bad, t.root, ["보내는함"]));
+      assert.equal(verifyRefUnderRoot(bad, t.root, ["보내는함"]).ok, false);
+    }
+  });
+});
+
+test("HYK-474 B evidence: a root-less raise never gets past the verdict ORDER -- expired / above-ceiling / window problems keep their slice-A status (ROOT_UNSET only replaces would-be APPLIED)", () => {
+  withEvidenceTree((t) => {
+    assertIgnored(resolveStrict(t.outFile, 4, null), "ABOVE_CEILING");
+    assertIgnored(
+      resolveStrict(t.outFile, 3, null, {
+        expires_at: "2026-12-10 22:30:00 KST",
+      }),
+      "EXPIRED",
+    );
+  });
+});

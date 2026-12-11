@@ -38,7 +38,8 @@
 //   폴백하지 않는다 -- 그 폴백이 곧 되살아난 코드 상수다(한용 14:47
 //   확정, coder-task.md §2).
 
-import { readFileSync, statSync } from "node:fs";
+import { readFileSync, realpathSync, statSync } from "node:fs";
+import path from "node:path";
 
 export const CONCURRENCY_CAP_REASON = Object.freeze({
   INVALID_ARGUMENTS: "INVALID_ARGUMENTS",
@@ -187,6 +188,11 @@ export const CAP_OVERRIDE_STATUS = Object.freeze({
   POLICY_UNSET: "POLICY_UNSET",
   WINDOW_INVALID: "WINDOW_INVALID",
   FUTURE_DATED: "FUTURE_DATED",
+  // HYK-474 조각 B -- «근거 뿌리» 인자가 있는 호출(strict)에서만 나오는 사유.
+  ROOT_UNSET: "ROOT_UNSET",
+  ROLE_NOT_ORCH: "ROLE_NOT_ORCH",
+  REF_UNSAFE_PATH: "REF_UNSAFE_PATH",
+  REF_OUTSIDE_ROOT: "REF_OUTSIDE_ROOT",
 });
 
 // time-authority.mjs MAX_FUTURE_SKEW_MS 와 같은 값(5분). 새 import 를 만들지
@@ -416,6 +422,176 @@ function checkReason(doc, repo, refExists) {
   return null;
 }
 
+// ===========================================================================
+// HYK-474 조각 B (책임자 판정 0220 §2 · 0620 §3-1 · 1247 §3 · 1320 §2) -- 근거 뿌리.
+//
+// `resolveEffectiveCap` 에 `evidenceRoot` 인자가 «주어지면»(문자열 또는 null =
+// strict) 위 조각 A 판정이 전부 통과한 «APPLIED 후보» 에 한해 아래를 더 건다:
+//   1. written_by.role 이 정확히 "ORCH" 인가(대소문자 · 앞뒤 공백 무시 안 함 --
+//      덮어쓰기 파일은 ORCH 도구가 정확히 이 낱말로 쓰므로 느슨하게 받을 이유가
+//      없다 · fail-closed).
+//   2. reason_ref 에 `\\?\` `\\.\` `\??\` 접두 · 명명 파이프 · 드라이브 문자 말고
+//      `:`(대체 스트림) · NUL 이 있으면 거부(뿌리 인자와 무관 -- 내림에도 건다).
+//   3. «올림»(값 > 저장소 값): 뿌리 인자가 null 이면 무조건 무시(ROOT_UNSET) --
+//      뿌리 없이 올림이 통하는 길 0. 뿌리가 있으면 reason_ref 가 `<뿌리>/보내는함/`
+//      아래의 «실재 파일»이어야 한다.
+//      «내림 · 같은 값»: 뿌리가 있으면 `<뿌리>/보내는함/` 또는 `<뿌리>/받는함/` 아래.
+//      뿌리가 null 이면 조각 A 규칙(실존 일반 파일 · 점 칸 없음)만 -- 내림은 동시
+//      실행을 «줄이는» 쪽이라 뿌리 없다고 무시하면 브레이크가 사라진다(근거: 결과 파일).
+//
+// «아래」 판정 = 문자열이 아니라 운영체제 파일 신원(판정 1247 §3): reason_ref 를
+// 받은 그대로 stat(bigint) 한 신원과, 그 파일의 «실제 부모 사슬»(realpath 로 링크를
+// 푼 뒤 한 칸씩 올라가며 stat)이 `<뿌리>/<폴더>` 의 신원(dev + ino)에 닿는지로 본다.
+// 거기에 풀어 낸 경로 문자열 비교(win32 는 대소문자 무시)를 «덧대어» 둘 다 맞아야 한다.
+// 신원을 못 쓰는 파일시스템(ino 0)은 문자열 비교만 남는다. 풀기 · stat 실패 = 무시.
+//
+// 정직 한계: 하드 링크는 못 가린다(같은 파일 신원이 뿌리 안과 밖 두 곳에 이름을 가질
+// 수 있고 이 검사는 «열린 경로의 위치»를 본다 · 판정 0620 §3-1). ORCH 는 `보내는함`
+// 에도 쓸 수 있다 -- 위조 방지가 아니다(role 도 ORCH 가 적는 글자다).
+// ===========================================================================
+const INBOX_SEGMENT = "받는함";
+const REQUIRED_ROLE = "ORCH";
+const WIN32 = process.platform === "win32";
+
+// `\\?\` · `\\.\`(명명 파이프 `\\.\pipe\x` 포함) · `\??\` · 슬래시 짝.
+const DEVICE_PREFIX = /^(?:[\\/]{2}[?.][\\/]|[\\/]\?\?[\\/])/;
+
+// reason_ref 문자열 «모양» 거부(파일시스템을 보지 않는다).
+export function isUnsafeRefPath(refPath) {
+  if (typeof refPath !== "string" || refPath.length === 0) return true;
+  if (refPath.includes("\0")) return true;
+  if (DEVICE_PREFIX.test(refPath)) return true;
+  // 드라이브 문자 `X:` 하나만 `:` 를 가질 수 있다 -- 그 밖의 `:` 는 대체 스트림
+  // (`file.md:stream` · `dir::$INDEX_ALLOCATION`) 또는 폴더 스트림 모양이다.
+  return refPath.replace(/^[A-Za-z]:/, "").includes(":");
+}
+
+function fileIdentity(st) {
+  return st.ino === 0n ? null : { dev: st.dev, ino: st.ino };
+}
+function sameIdentity(a, b) {
+  return a !== null && b !== null && a.dev === b.dev && a.ino === b.ino;
+}
+function foldPath(p) {
+  const s = p.replace(/\\/g, "/").replace(/\/+$/, "");
+  return WIN32 ? s.toLowerCase() : s;
+}
+function isStrictlyUnder(childReal, parentReal) {
+  return foldPath(childReal).startsWith(`${foldPath(parentReal)}/`);
+}
+
+// 뿌리의 `<폴더>` 가 «진짜 그 이름의 폴더로서 뿌리 바로 아래에 있는가»(정션이
+// 뿌리 밖으로 나가는 길 차단) -> {real, stat} | null
+function genuineRootFolder(root, rootReal, rootStat, folder) {
+  try {
+    const folderPath = path.join(root, folder);
+    const stat = statSync(folderPath, { bigint: true });
+    if (!stat.isDirectory()) return null;
+    const real = realpathSync.native(folderPath);
+    if (foldPath(path.basename(real)) !== foldPath(folder)) return null;
+    const parentStat = statSync(path.dirname(real), { bigint: true });
+    const parentId = fileIdentity(parentStat);
+    const rootId = fileIdentity(rootStat);
+    if (
+      parentId !== null &&
+      rootId !== null &&
+      !sameIdentity(parentId, rootId)
+    ) {
+      return null;
+    }
+    if (foldPath(path.dirname(real)) !== foldPath(rootReal)) return null;
+    return { real, stat };
+  } catch {
+    return null;
+  }
+}
+
+// 파일의 «실제» 부모 사슬(링크를 푼 뒤)에 폴더 신원이 있는가.
+function chainReachesFolder(refReal, folder) {
+  const target = fileIdentity(folder.stat);
+  if (target === null) return true; // 신원 불가 -> 문자열 비교(호출 쪽)만 남는다
+  let p = path.dirname(refReal);
+  for (;;) {
+    try {
+      if (sameIdentity(fileIdentity(statSync(p, { bigint: true })), target)) {
+        return true;
+      }
+    } catch {
+      return false;
+    }
+    const up = path.dirname(p);
+    if (up === p) return false;
+    p = up;
+  }
+}
+
+// verifyRefUnderRoot(refPath, root, folders) -> {ok:true} | {ok:false, status, detail}
+export function verifyRefUnderRoot(refPath, root, folders) {
+  const outside = (detail) => ({
+    ok: false,
+    status: CAP_OVERRIDE_STATUS.REF_OUTSIDE_ROOT,
+    detail,
+  });
+  let refReal;
+  let rootReal;
+  let rootStat;
+  try {
+    if (!statSync(refPath, { bigint: true }).isFile()) {
+      return outside("reason_ref is not a regular file");
+    }
+    refReal = realpathSync.native(refPath);
+    rootStat = statSync(root, { bigint: true });
+    if (!rootStat.isDirectory())
+      return outside("evidence root is not a folder");
+    rootReal = realpathSync.native(root);
+  } catch (err) {
+    return outside(
+      `reason_ref / evidence root could not be resolved (${err && err.code ? err.code : "error"})`,
+    );
+  }
+  for (const name of folders) {
+    const folder = genuineRootFolder(root, rootReal, rootStat, name);
+    if (folder === null) continue;
+    if (
+      isStrictlyUnder(refReal, folder.real) &&
+      chainReachesFolder(refReal, folder)
+    ) {
+      return { ok: true };
+    }
+  }
+  return outside(
+    `reason_ref is not a real file under the evidence root's ${folders.join(" / ")} folder (links and case are resolved first)`,
+  );
+}
+
+function checkEvidence(doc, repo, evidenceRoot) {
+  const role = isPlainObject(doc.written_by) ? doc.written_by.role : undefined;
+  if (role !== REQUIRED_ROLE) {
+    return verdict(
+      CAP_OVERRIDE_STATUS.ROLE_NOT_ORCH,
+      `written_by.role must be exactly ${JSON.stringify(REQUIRED_ROLE)}`,
+    );
+  }
+  if (isUnsafeRefPath(doc.reason_ref)) {
+    return verdict(
+      CAP_OVERRIDE_STATUS.REF_UNSAFE_PATH,
+      "reason_ref has a device/pipe prefix, an alternate-stream ':' or a NUL (rejected)",
+    );
+  }
+  const raising = doc.global_hard_cap > repo.cap;
+  if (evidenceRoot === null) {
+    return raising
+      ? verdict(
+          CAP_OVERRIDE_STATUS.ROOT_UNSET,
+          "raising the cap needs an evidence root argument (none given -- ignored)",
+        )
+      : null;
+  }
+  const folders = raising ? [OUTBOX_SEGMENT] : [OUTBOX_SEGMENT, INBOX_SEGMENT];
+  const checked = verifyRefUnderRoot(doc.reason_ref, evidenceRoot, folders);
+  return checked.ok ? null : verdict(checked.status, checked.detail);
+}
+
 function checkTimeAndCeiling(doc, ceiling, nowMs) {
   if (nowMs >= parseKstStamp(doc.expires_at)) {
     return verdict(CAP_OVERRIDE_STATUS.EXPIRED, "expires_at has passed");
@@ -444,15 +620,27 @@ function parseOverrideDoc(overrideText) {
   }
 }
 
-function judgeOverrideDoc(doc, repo, nowMs, refExists) {
+// evidenceRoot: undefined = 조각 A 거동 그대로(순수 함수 옛 거동) · null | 문자열 =
+// 조각 B strict(운영 호출자는 전부 이쪽 -- 두 CLI 가 항상 null 또는 값을 넘긴다).
+function judgeOverrideDoc(doc, repo, nowMs, refExists, evidenceRoot) {
   return (
     checkShape(doc) ??
     checkRecorded(doc) ??
     checkWindow(doc, repo, nowMs) ??
     checkReason(doc, repo, refExists) ??
     checkTimeAndCeiling(doc, repo.ceiling, nowMs) ??
+    (evidenceRoot === undefined
+      ? null
+      : checkEvidence(doc, repo, evidenceRoot)) ??
     verdict(CAP_OVERRIDE_STATUS.APPLIED, "")
   );
+}
+
+// 뿌리 인자 값 정리: undefined 만 «인자 없음(옛 거동)». 빈 문자열 · 문자열 아닌 값은
+// null(= strict · 뿌리 없음)로 접는다 -- 잘못 넘긴 값이 옛 거동으로 빠지지 않게.
+function normaliseEvidenceRoot(v) {
+  if (v === undefined) return undefined;
+  return typeof v === "string" && v.trim().length > 0 ? v : null;
 }
 
 // resolveEffectiveCap({repo:{cap, ceiling, maxHours}, overrideText, now,
@@ -464,6 +652,9 @@ function judgeOverrideDoc(doc, repo, nowMs, refExists) {
 // overrideText: 덮어쓰기 파일 내용(문자열) · 파일이 없으면 null/undefined.
 // now: 고정 시각 주입(ISO 문자열 · Date · epoch ms) -- 이 함수는 시계를 읽지
 // 않는다. refExists: reason_ref 실존 판정 함수(주입).
+// evidenceRoot(HYK-474 조각 B): undefined = 조각 A 거동 그대로 · null 또는 문자열 =
+// strict(위 «근거 뿌리» 절). 운영 호출자(admission-cli · concurrency-cap-check)는
+// 항상 null 또는 값을 넘긴다 -- 뿌리 없이 이 함수를 직접 부르는 운영 경로 0.
 export function resolveEffectiveCap(args) {
   if (
     !isPlainObject(args) ||
@@ -508,7 +699,13 @@ export function resolveEffectiveCap(args) {
     ceiling: view.ceiling,
     maxHours: view.maxHours,
   };
-  const judged = judgeOverrideDoc(parsed.doc, policy, nowMs, refExists);
+  const judged = judgeOverrideDoc(
+    parsed.doc,
+    policy,
+    nowMs,
+    refExists,
+    normaliseEvidenceRoot(args.evidenceRoot),
+  );
   view.status = judged.status;
   view.detail = judged.detail;
   if (judged.status === CAP_OVERRIDE_STATUS.APPLIED) {

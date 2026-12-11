@@ -51,6 +51,9 @@ function formatWithOverride(args, capPath) {
     overrideText: readOverrideFile(args.overridePath, args.overrideReadFn),
     now: args.now ?? new Date().toISOString(),
     refExists: args.refExists ?? defaultRefExists,
+    // 조각 B: 근거 뿌리 -- 인자가 없으면 null(strict · 올림 무시). 운영 경로는
+    // 항상 null 또는 값을 넘긴다(undefined = 옛 거동 길 없음).
+    evidenceRoot: args.overrideRoot ?? null,
   });
   if (!resolved.ok) return failedLine(capPath, resolved);
   const shown =
@@ -92,6 +95,13 @@ function parseOverridePath(argv) {
   return i >= 0 && argv[i + 1] ? argv[i + 1] : undefined;
 }
 
+// `--override-root <통역 폴더 뿌리>`(HYK-474 조각 B) -- 올림 근거가 이 뿌리의
+// `보내는함` 아래에 실재하는지 보는 데 쓴다. 없으면 올림은 무시된다.
+function parseOverrideRoot(argv) {
+  const i = argv.indexOf("--override-root");
+  return i >= 0 && argv[i + 1] ? argv[i + 1] : undefined;
+}
+
 const invokedDirectly =
   process.argv[1] &&
   process.argv[1]
@@ -100,6 +110,7 @@ const invokedDirectly =
 if (invokedDirectly) {
   const { output, exitCode } = formatConcurrencyCapCheck({
     overridePath: parseOverridePath(process.argv.slice(2)),
+    overrideRoot: parseOverrideRoot(process.argv.slice(2)),
   });
   console.log(output);
   process.exit(exitCode);
