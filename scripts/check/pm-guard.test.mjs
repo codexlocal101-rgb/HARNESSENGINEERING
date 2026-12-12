@@ -14,6 +14,7 @@ import {
   mkdtempSync,
   readFileSync,
   rmSync,
+  rmdirSync,
   symlinkSync,
   writeFileSync,
 } from "node:fs";
@@ -307,6 +308,7 @@ function pmShadowRun({ role = "PM", toolInput, log }) {
 
 function withPmShadowDirs(fn) {
   const scratchParent = join(tmpdir(), "claude");
+  const parentExisted = existsSync(scratchParent);
   mkdirSync(scratchParent, { recursive: true });
   const base = mkdtempSync(join(scratchParent, "hyk512-pm-"));
   const other = mkdtempSync(join(tmpdir(), "hyk512-pmo-"));
@@ -323,6 +325,13 @@ function withPmShadowDirs(fn) {
     rmSync(base, { recursive: true, force: true });
     rmSync(other, { recursive: true, force: true });
     rmSync(logDir, { recursive: true, force: true });
+    if (!parentExisted) {
+      try {
+        rmdirSync(scratchParent); // only the empty folder this cell created
+      } catch {
+        // not empty (someone else uses it): leave it alone.
+      }
+    }
   }
 }
 
@@ -335,9 +344,13 @@ const pmShadowLines = (log) =>
     : [];
 
 test("(S1) shadow: a scratchpad path that is really a junction to elsewhere -> verdict unchanged; divergence line only where the old judgement was allow", () => {
-  withPmShadowDirs(({ base, log }) => {
+  withPmShadowDirs(({ base, other, log }) => {
     const input = { file_path: `${base}/jx/x.md`, content: "x" };
     const hasMarker = input.file_path
+      .replace(/\\/g, "/")
+      .toLowerCase()
+      .includes(SCRATCH_MARKER);
+    const otherHasMarker = other
       .replace(/\\/g, "/")
       .toLowerCase()
       .includes(SCRATCH_MARKER);
@@ -349,7 +362,12 @@ test("(S1) shadow: a scratchpad path that is really a junction to elsewhere -> v
       "exit code, stdout and stderr identical with the shadow on",
     );
     const lines = pmShadowLines(log);
-    if (hasMarker) {
+    if (hasMarker && otherHasMarker) {
+      // The junction target is ALSO under the scratchpad marker (the machine's
+      // temp dir itself sits under it): old and new agree -> nothing recorded.
+      assert.equal(baseRun.status, 0);
+      assert.equal(lines.length, 0);
+    } else if (hasMarker) {
       assert.equal(
         baseRun.status,
         0,
