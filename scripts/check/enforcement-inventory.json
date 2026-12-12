@@ -966,6 +966,20 @@
       "owner": "ORCH",
       "claude_only": false,
       "self_registration_note": "HYK-402-seat-bind-s3-2 self-registration (OBSERVER convention, same as judge-root-guard). Honesty: install_targets is EMPTY on purpose -- this round writes NO live control-room file; the patch goes live only after merge + the ORCH applies it, and the marker file is never created by this round. UNDECIDABLE and ERROR (registry empty, pane registered after delivery, hand-launched unregistered seat, CLI missing, 20 s timeout) are recorded, not blocked; the live block discards the CLI exit code (Start-Job) so the signal is one stdout JSON field; the marker is writable by the ORCH; a worker that calls `orca orchestration dispatch` directly bypasses the dispatcher; the correction-key skip rule stays an aggregate-only rule; the exit number 13 is a candidate not checked against the control-room exit-code ledger; the known-gaps entry is left to the ORCH after PR 403 merges."
+    },
+    {
+      "id": "worker-hook-shadow",
+      "substrate": "manual",
+      "script": "scripts/check/worker-hook-shadow.mjs",
+      "test": "scripts/check/worker-hook-shadow.test.mjs",
+      "install_targets": [],
+      "expected_bad": "n/a -- this is a SHADOW recorder (an OBSERVER, never a gate; state = shadow, live 0). Fed a write-tool PreToolUse payload it asks role-guard.mjs checkRoleWrite and done-line-write-guard.mjs checkDoneLineWrite what they WOULD decide and appends one jsonl line to the file named by env HARNESS_HOOK_SHADOW_LOG; it NEVER blocks: exit 0 and empty stdout for every input, including broken stdin, a guard module that cannot be imported, an unwritable log and a log at its 5 MiB cap.",
+      "expected_good": "n/a -- run against a synthetic git repository and a synthetic control room under a fresh temp directory (zero real paths, zero network): env unset or empty -> no record and no file; env set -> exactly one whole line per judged write (role, tool, path, verdict, v1_exit, per-guard code); the recorded v1_exit equals the real exit of the enforce hook commands for every row of the legitimate / known-bad / R1 tables in scripts/supervisor/worker-seat-settings.test.mjs; the written content is never stored. Six layered mutations (always-exit-1 on error, always-allow verdict, matcher without Write, enforce without `|| exit 2`, codex file creation, record without env) turn named tests red.",
+      "failure_exit": null,
+      "uncertain_exit": null,
+      "owner": "ORCH",
+      "claude_only": true,
+      "self_registration_note": "HYK-513-seat-hook-shadow-1 self-registration (OBSERVER convention, same as judge-root-guard). Honesty: install_targets is EMPTY on purpose -- this slice merges with live 0: nothing calls the recorder or the settings generator (scripts/supervisor/worker-seat-settings.mjs) except tests; the launcher patch (docs/control-room-patches/HYK-513-seat-hook-settings.md) is NOT applied and goes live only in slice 2 after the owner's explicit yes. Once applied it covers only NEW Claude worker seats, only Edit/Write-family tool calls (not shell writes), only inside the hook's git root (role-guard does not regulate paths outside it); the same-permission actor can change the launcher, the generated file, the log and the main-clone guards; the --settings layer's merge with other settings layers is undocumented and measured only in slice 3."
     }
   ]
 }
