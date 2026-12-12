@@ -11,6 +11,7 @@ import { hostname } from "node:os";
 import { basename, dirname } from "node:path";
 import { checkRoleWrite } from "./role-guard.mjs";
 import { copyFileSync, linkSync } from "node:fs";
+import { readFileSync } from "node:fs";
 
 const repoRoot = "/repo";
 
@@ -2129,5 +2130,253 @@ test("(66) stat fails -> the round-2 name judgement still peels prefixes and loc
       repoRoot: dir,
     });
     assert.equal(other.ok, true);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// HYK-512 slice 1 (shadow): the hook entry point computes a new
+// location+identity verdict AFTER the old verdict is final and records only
+// divergences, and only when HARNESS_PATH_SHADOW_LOG is set. These cells spawn
+// the real CLI (synthetic repo + synthetic log path only) and prove the hook's
+// exit code / stdout / stderr are byte-identical with and without the shadow.
+// ---------------------------------------------------------------------------
+const SHADOW_ENV = "HARNESS_PATH_SHADOW_LOG";
+
+function shadowRun({ dir, role, toolInput, log, rawInput }) {
+  const env = { ...process.env, GIT_CEILING_DIRECTORIES: join(dir, "..") };
+  delete env.HARNESS_ROLE;
+  delete env[SHADOW_ENV];
+  if (role !== undefined) env.HARNESS_ROLE = role;
+  if (log !== undefined) env[SHADOW_ENV] = log;
+  const r = spawnSync(process.execPath, [ROLE_GUARD_CLI], {
+    cwd: dir,
+    input:
+      rawInput ?? JSON.stringify({ tool_name: "Write", tool_input: toolInput }),
+    encoding: "utf8",
+    env,
+  });
+  return { status: r.status, stdout: r.stdout, stderr: r.stderr };
+}
+
+function shadowRepo(fn) {
+  return withSyntheticRepo((dir) => {
+    mkdirSync(join(dir, ".harness"), { recursive: true });
+    writeFileSync(join(dir, ".harness", "review.md"), "r");
+    linkSync(join(dir, ".harness", "review.md"), join(dir, "hardlink.md"));
+    const logDir = realpathSync(
+      mkdtempSync(join(tmpdir(), "role-guard-shadowlog-")),
+    );
+    try {
+      return fn(dir, join(logDir, "shadow.jsonl"), logDir);
+    } finally {
+      rmSync(logDir, { recursive: true, force: true });
+    }
+  });
+}
+
+const shadowLines = (log) =>
+  existsSync(log)
+    ? readFileSync(log, "utf8")
+        .split("\n")
+        .filter(Boolean)
+        .map((l) => JSON.parse(l))
+    : [];
+
+test("(S1) shadow: a hard link to review.md by CODER -> old allow (exit 0, unchanged); ONE divergence line old=allow new=deny", () => {
+  shadowRepo((dir, log) => {
+    const input = { file_path: `${dir}/hardlink.md`, content: "x" };
+    const base = shadowRun({ dir, role: "CODER", toolInput: input });
+    const withLog = shadowRun({ dir, role: "CODER", toolInput: input, log });
+    assert.equal(base.status, 0);
+    assert.deepEqual(
+      withLog,
+      base,
+      "exit code, stdout and stderr are identical with the shadow on",
+    );
+    const lines = shadowLines(log);
+    assert.equal(lines.length, 1);
+    assert.equal(lines[0].guard, "role");
+    assert.equal(lines[0].role, "CODER");
+    assert.equal(lines[0].tool, "Write");
+    assert.equal(lines[0].old, "allow");
+    assert.equal(lines[0].new, "deny");
+    assert.equal(lines[0].new_reason, "member:.harness/review.md");
+    assert.equal(lines[0].path, input.file_path);
+    assert.match(lines[0].ts, /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} KST$/);
+  });
+});
+
+test("(S2) shadow: env unset or empty -> no log file is created and the verdict is the same", () => {
+  shadowRepo((dir, log) => {
+    const input = { file_path: `${dir}/hardlink.md`, content: "x" };
+    const unset = shadowRun({ dir, role: "CODER", toolInput: input });
+    const empty = shadowRun({ dir, role: "CODER", toolInput: input, log: "" });
+    assert.deepEqual(empty, unset);
+    assert.equal(existsSync(log), false);
+  });
+});
+
+test("(S3) shadow: same verdict (CODER writing review.md by its plain path -> deny both) -> exit 2 unchanged and NO line", () => {
+  shadowRepo((dir, log) => {
+    const input = { file_path: `${dir}/.harness/review.md`, content: "x" };
+    const base = shadowRun({ dir, role: "CODER", toolInput: input });
+    const withLog = shadowRun({ dir, role: "CODER", toolInput: input, log });
+    assert.equal(base.status, 2);
+    assert.deepEqual(withLog, base);
+    assert.equal(existsSync(log), false, "an agreeing verdict writes nothing");
+  });
+});
+
+test("(S4) shadow: a leading-space spelling -> old allow, new deny, one line; the hook still allows", () => {
+  shadowRepo((dir, log) => {
+    const input = { file_path: ` ${dir}/.harness/review.md`, content: "x" };
+    const base = shadowRun({ dir, role: "CODER", toolInput: input });
+    const withLog = shadowRun({ dir, role: "CODER", toolInput: input, log });
+    assert.equal(base.status, 0);
+    assert.deepEqual(withLog, base);
+    const lines = shadowLines(log);
+    assert.equal(lines.length, 1);
+    assert.equal(lines[0].shape, "ws");
+    assert.equal(lines[0].old, "allow");
+    assert.equal(lines[0].new, "deny");
+  });
+});
+
+test("(S5) shadow: the \\\\?\\ spelling of review.md -- win32 = one divergence line; LINUX-ORDINARY-NAME elsewhere = no line; exit 0 in both", () => {
+  shadowRepo((dir, log) => {
+    const input = {
+      file_path: `\\\\?\\${dir}\\.harness\\review.md`,
+      content: "x",
+    };
+    const base = shadowRun({ dir, role: "CODER", toolInput: input });
+    const withLog = shadowRun({ dir, role: "CODER", toolInput: input, log });
+    assert.equal(base.status, 0);
+    assert.deepEqual(withLog, base);
+    const lines = shadowLines(log);
+    if (process.platform === "win32") {
+      assert.equal(lines.length, 1);
+      assert.equal(lines[0].shape, "dev?");
+      assert.equal(lines[0].old, "allow");
+      assert.equal(lines[0].new, "deny");
+    } else {
+      assert.equal(lines.length, 0);
+    }
+  });
+});
+
+test("(S6) shadow: an unusable log path (a directory) cannot change the hook result", () => {
+  shadowRepo((dir, log, logDir) => {
+    const input = { file_path: `${dir}/hardlink.md`, content: "x" };
+    const base = shadowRun({ dir, role: "CODER", toolInput: input });
+    const broken = shadowRun({
+      dir,
+      role: "CODER",
+      toolInput: input,
+      log: logDir,
+    });
+    assert.deepEqual(broken, base);
+    const missingDir = shadowRun({
+      dir,
+      role: "CODER",
+      toolInput: input,
+      log: join(logDir, "no", "such", "dir", "s.jsonl"),
+    });
+    assert.deepEqual(missingDir, base);
+  });
+});
+
+test("(S7) shadow: no write tool / malformed stdin -> exit 0 and no line", () => {
+  shadowRepo((dir, log) => {
+    const read = shadowRun({
+      dir,
+      role: "CODER",
+      log,
+      rawInput: JSON.stringify({
+        tool_name: "Read",
+        tool_input: { file_path: `${dir}/hardlink.md` },
+      }),
+    });
+    const junk = shadowRun({ dir, role: "CODER", log, rawInput: "{not json" });
+    assert.equal(read.status, 0);
+    assert.equal(junk.status, 0);
+    assert.equal(existsSync(log), false);
+  });
+});
+
+test("(S8) shadow: unset role + hard link to the cap file -> old already denies by identity, new agrees -> no line", () => {
+  shadowRepo((dir, log) => {
+    mkdirSync(join(dir, "scripts", "supervisor"), { recursive: true });
+    writeFileSync(
+      join(dir, "scripts", "supervisor", "concurrency-cap.json"),
+      "{}",
+    );
+    linkSync(
+      join(dir, "scripts", "supervisor", "concurrency-cap.json"),
+      join(dir, "cap-alias.json"),
+    );
+    const input = { file_path: `${dir}/cap-alias.json`, content: "x" };
+    const base = shadowRun({ dir, role: undefined, toolInput: input });
+    const withLog = shadowRun({ dir, role: undefined, toolInput: input, log });
+    assert.equal(
+      base.status,
+      2,
+      "the OLD verdict already catches this one by file identity (round-3 judgement)",
+    );
+    assert.deepEqual(withLog, base);
+    assert.equal(
+      existsSync(log),
+      false,
+      "old deny = new deny -> nothing recorded",
+    );
+  });
+});
+
+test("(S9) shadow: a missing or broken path-identity.mjs next to the hook cannot change the verdict", () => {
+  shadowRepo((dir, log) => {
+    const input = { file_path: `${dir}/hardlink.md`, content: "x" };
+    const base = shadowRun({ dir, role: "CODER", toolInput: input });
+    const here = dirname(ROLE_GUARD_CLI);
+    const bodies = [
+      null,
+      "export const x = ;",
+      "throw new Error('boom at load');",
+    ];
+    for (const body of bodies) {
+      const sandbox = realpathSync(
+        mkdtempSync(join(tmpdir(), "role-guard-broken-")),
+      );
+      try {
+        const sc = join(sandbox, "scripts", "check");
+        mkdirSync(sc, { recursive: true });
+        for (const f of [
+          "role-guard.mjs",
+          "path-normalize.mjs",
+          "packet-gate.mjs",
+        ]) {
+          copyFileSync(join(here, f), join(sc, f));
+        }
+        if (body !== null) writeFileSync(join(sc, "path-identity.mjs"), body);
+        const env = {
+          ...process.env,
+          GIT_CEILING_DIRECTORIES: join(dir, ".."),
+          HARNESS_ROLE: "CODER",
+          [SHADOW_ENV]: log,
+        };
+        const r = spawnSync(process.execPath, [join(sc, "role-guard.mjs")], {
+          cwd: dir,
+          input: JSON.stringify({ tool_name: "Write", tool_input: input }),
+          encoding: "utf8",
+          env,
+        });
+        assert.deepEqual(
+          { status: r.status, stdout: r.stdout, stderr: r.stderr },
+          base,
+          String(body),
+        );
+        assert.equal(existsSync(log), false);
+      } finally {
+        rmSync(sandbox, { recursive: true, force: true });
+      }
+    }
   });
 });
