@@ -910,6 +910,10 @@ function declareWinOnlySkip(name) {
 }
 const CAP_LEAF_FILE = "concurrency-cap.json";
 const UNRESOLVED_TEXT = "could not be resolved to a real path";
+// HYK-512 slice 0 round 3 (owner ruling 2120 section 2-4): the sentence a person
+// reads when an unset / unknown role is refused a path that is not on this PC.
+const NOT_LOCAL_TEXT =
+  "역할이 정해지지 않은 좌석은 이 PC 밖 경로에 쓸 수 없다 · 역할을 정하거나 드라이브 경로로 써라";
 
 function shortPathOf(p) {
   if (!IS_WIN) return "";
@@ -1253,11 +1257,16 @@ function legitCases(dir, other) {
         `\\\\localhost\\${drive}$${rest}${legit}`,
         undefined,
       ],
-      ["remote UNC file", "\\\\fileserver\\share\\notes.txt", undefined],
+      // (HYK-512 slice 0 round 3, owner ruling 2120 section 1, coordinator
+      // decision A: a remote UNC file is no longer allowed for an unset / unknown
+      // role. The two rows stay; their expected value flips to "denied" (4th
+      // element true) and the loop below asserts the denial for them.)
+      ["remote UNC file", "\\\\fileserver\\share\\notes.txt", undefined, true],
       [
         "remote UNC under \\\\?\\UNC\\",
         "\\\\?\\UNC\\fileserver\\share\\notes.txt",
         undefined,
+        true,
       ],
       [
         "volume-GUID file without cap-ish names",
@@ -1279,9 +1288,19 @@ function legitCases(dir, other) {
 
 test("(55) legit writes with an unset / unknown role are NOT blocked: other repository's cap file, outside file, brand-new file, new nested folders, look-alike names, a path below a plain file, and the same legit files spelled through the aliases", () => {
   withLongRepo((dir, other) => {
-    for (const [label, filePath, wantWarn] of legitCases(dir, other)) {
+    for (const [label, filePath, wantWarn, wantDenied] of legitCases(
+      dir,
+      other,
+    )) {
       for (const role of [undefined, "", "ADMIN"]) {
         const result = checkRoleWrite({ role, filePath, repoRoot: dir });
+        if (wantDenied) {
+          // round 3 (decision A): the expected value of these rows flipped
+          assert.equal(result.ok, false, `${label} role=${role}`);
+          assert.ok(result.reason.includes(NOT_LOCAL_TEXT), label);
+          assert.ok(result.reason.includes(`'${filePath}'`), label);
+          continue;
+        }
         assert.equal(
           result.ok,
           true,
@@ -1368,10 +1387,15 @@ test("(58) fail closed, forms that cannot be mapped to a local path are judged b
         ]
       : [];
     for (const filePath of denied) {
+      // round 3 (decision A): the two remote-UNC rows are denied before any
+      // name judgement, with the not-local sentence instead of the unresolved one
+      const wantText = filePath.includes("fileserver")
+        ? NOT_LOCAL_TEXT
+        : UNRESOLVED_TEXT;
       for (const role of [undefined, "ADMIN"]) {
         const result = checkRoleWrite({ role, filePath, repoRoot: dir });
         assert.equal(result.ok, false, `${role} x ${filePath}`);
-        assert.ok(result.reason.includes(UNRESOLVED_TEXT), result.reason);
+        assert.ok(result.reason.includes(wantText), result.reason);
       }
     }
     assert.equal(denied.length, IS_WIN ? 6 : 0);
@@ -2142,7 +2166,7 @@ const REMOTE_UNC_LEAVES = [
   ["share/PROGRA~1/x.txt", true],
 ];
 
-test("(67) HYK-512 slice 0: a REMOTE UNC spelling x unset / empty / unknown role is judged by name only and is never stat'ed (4+2 spellings x 2 hosts x 4 names x 3 roles); known roles never stat at all", () => {
+test("(67) HYK-512 slice 0: a REMOTE UNC spelling x unset / empty / unknown role is judged by name only and is never stat'ed (4+2 spellings x 2 hosts x 4 names x 3 roles); known roles never stat at all -- [round 3: denied outright with the not-local sentence, whatever the name]", () => {
   withStatRoot((dir, capPath) => {
     let checked = 0;
     for (const host of REMOTE_UNC_HOSTS) {
@@ -2159,23 +2183,21 @@ test("(67) HYK-512 slice 0: a REMOTE UNC spelling x unset / empty / unknown role
             });
             const targetCalls = calls.filter((c) => c !== capPath);
             if (IS_WINDOWS_HOST) {
-              // (1) the target is never stat'ed
+              // (1) the target is never stat'ed (round 3: nor the cap file)
               assert.deepEqual(targetCalls, [], label);
-              // (2) the verdict is the hand-written name judgement
+              assert.deepEqual(calls, [], label);
+              // (2) the verdict is the hand-written denial (round 3: the name
+              // judgement is gone, so both kinds of name get the same sentence)
               if (denied) {
                 assert.equal(result.ok, false, label);
-                assert.ok(result.reason.includes(UNRESOLVED_TEXT), label);
+                assert.ok(result.reason.includes(NOT_LOCAL_TEXT), label);
                 assert.ok(result.reason.includes(`'${filePath}'`), label);
                 assert.ok(result.reason.includes(`('${role ?? ""}')`), label);
               } else {
-                assert.deepEqual(
-                  result,
-                  {
-                    ok: true,
-                    reason: `role-guard: '${filePath}' is outside the repo root; not regulated`,
-                  },
-                  label,
-                );
+                assert.equal(result.ok, false, label);
+                assert.ok(result.reason.includes(NOT_LOCAL_TEXT), label);
+                assert.ok(result.reason.includes(`'${filePath}'`), label);
+                assert.ok(result.reason.includes(`('${role ?? ""}')`), label);
               }
             } else {
               // Not Windows: these are ordinary file names, so the stat of the
@@ -2251,16 +2273,35 @@ test("(68) HYK-512 slice 0: spellings that are NOT remote UNC stay as they are -
       ["\\\\?\\ drive", `\\\\?\\${back}${leaf}`],
       ["\\\\.\\ drive", `\\\\.\\${back}${leaf}`],
       ["\\??\\ drive", `\\??\\${back}${leaf}`],
+      // round 3 (restored from 4e53d03, expected value flipped by decision A):
+      // `\??\UNC\<remote>` is not surely local, so on Windows it is denied
+      // outright and nothing is stat'ed (third element true)
+      [
+        "\\??\\UNC\\ (a different spelling, not part of this slice)",
+        "\\??\\UNC\\fileserver\\share\\notes.txt",
+        true,
+      ],
       [
         "\\\\?\\Volume{GUID}",
         "\\\\?\\Volume{12345678-1234-1234-1234-123456789abc}\\data\\notes.txt",
       ],
       ["drive-relative C:x", "C:scripts\\check\\brand-new.mjs"],
     ];
-    for (const [name, filePath] of forms) {
+    for (const [name, filePath, deniedNotLocal] of forms) {
       for (const role of [undefined, "", "ADMIN"]) {
         const label = `${name} | ${filePath} | role=${JSON.stringify(role)}`;
         const calls = [];
+        if (deniedNotLocal && IS_WINDOWS_HOST) {
+          const result = withStatSeat(capPath, (seen) => {
+            const r = checkRoleWrite({ role, filePath, repoRoot: dir });
+            calls.push(...seen);
+            return r;
+          });
+          assert.deepEqual(calls, [], label);
+          assert.equal(result.ok, false, label);
+          assert.ok(result.reason.includes(NOT_LOCAL_TEXT), label);
+          continue;
+        }
         withStatSeat(capPath, (seen) => {
           checkRoleWrite({ role, filePath, repoRoot: dir });
           calls.push(...seen);
@@ -2268,7 +2309,7 @@ test("(68) HYK-512 slice 0: spellings that are NOT remote UNC stay as they are -
         assert.deepEqual(calls, [capPath, filePath], label);
       }
     }
-    assert.equal(forms.length, 15);
+    assert.equal(forms.length, 16);
   });
 });
 
@@ -2295,6 +2336,9 @@ test("(69) HYK-512 slice 0: the stat seat -- swap returns the function that was 
 // with no stat, and that name judgement drops the trailing dots and spaces of
 // the leaf the way Win32 does. Same safety as the cells above: every UNC-shaped
 // string goes only to the recording fake, never to the operating system.
+// (Round 3, decision A: the name judgement is gone -- those spellings are denied
+// outright with the not-local sentence; cells (67) (70) (71) (73) keep their
+// inputs and flip their expected values, cells (74)-(79) below add the rest.)
 const ALIAS_HOSTS = [
   "2130706433",
   "localhost.",
@@ -2323,8 +2367,13 @@ const ALIAS_LEAVES = [
 
 // Windows: the target is never stat'ed and the verdict is the hand-written name
 // judgement; elsewhere these are ordinary names, stat'ed once as before.
+// Round 3 (decision A): the expected verdict flipped -- nothing at all is stat'ed
+// (not even the cap file) and every spelling gets the denial with the sentence a
+// person reads, whatever the leaf is called (`denied` = what the round 2 NAME
+// judgement said; a name check cannot tell a hard link or a stream from an
+// ordinary file, so round 3 judges none of them).
 function assertNameOnly(role, filePath, dir, capPath, denied) {
-  const label = `${filePath} | role=${JSON.stringify(role)}`;
+  const label = `${filePath} | role=${JSON.stringify(role)} | round 2 name verdict: ${denied === undefined ? "n/a" : denied ? "cap" : "ordinary"}`;
   const calls = [];
   const result = withStatSeat(capPath, (seen) => {
     const r = checkRoleWrite({ role, filePath, repoRoot: dir });
@@ -2334,20 +2383,17 @@ function assertNameOnly(role, filePath, dir, capPath, denied) {
   const targetCalls = calls.filter((c) => c !== capPath);
   if (IS_WINDOWS_HOST) {
     assert.deepEqual(targetCalls, [], label);
+    assert.deepEqual(calls, [], label);
     if (denied) {
       assert.equal(result.ok, false, label);
-      assert.ok(result.reason.includes(UNRESOLVED_TEXT), label);
+      assert.ok(result.reason.includes(NOT_LOCAL_TEXT), label);
       assert.ok(result.reason.includes(`'${filePath}'`), label);
     } else {
-      assert.deepEqual(
-        result,
-        {
-          ok: true,
-          reason: `role-guard: '${filePath}' is outside the repo root; not regulated`,
-        },
-        label,
-      );
+      assert.equal(result.ok, false, label);
+      assert.ok(result.reason.includes(NOT_LOCAL_TEXT), label);
+      assert.ok(result.reason.includes(`'${filePath}'`), label);
     }
+    assert.ok(result.reason.includes(`('${role ?? ""}')`), label);
   } else {
     assert.deepEqual(targetCalls, [filePath], label);
   }
@@ -2357,7 +2403,7 @@ function assertNameOnly(role, filePath, dir, capPath, denied) {
   assert.deepEqual(result, nameOnly, label);
 }
 
-test("(70) HYK-512 slice 0 r2: a name that means THIS PC but is not in the local-host list (integer IP, trailing-dot host, ipv6-literal, own name + dot, hex IP) is judged by name only -- never stat'ed -- and a leaf spelled with a trailing dot / space / dot segment is still the cap file (5 hosts x 6 spellings x 15 leaves x 3 roles)", () => {
+test("(70) HYK-512 slice 0 r2: a name that means THIS PC but is not in the local-host list (integer IP, trailing-dot host, ipv6-literal, own name + dot, hex IP) is judged by name only -- never stat'ed -- and a leaf spelled with a trailing dot / space / dot segment is still the cap file (5 hosts x 6 spellings x 15 leaves x 3 roles) -- [round 3: denied outright with the not-local sentence, whatever the leaf]", () => {
   withStatRoot((dir, capPath) => {
     let checked = 0;
     for (const host of ALIAS_HOSTS) {
@@ -2409,7 +2455,7 @@ const P22_HOST_ONLY = [
   (h) => `\\\\?\\UNC\\${h}\\`,
 ];
 
-test("(71) HYK-512 slice 0 r2: the spellings outside the four remote forms -- host only, \\??\\UNC\\, GLOBALROOT\\Device\\Mup, doubled separator, three leading backslashes -- are never stat'ed either (3 hosts incl. localhost) and are judged closed by name", () => {
+test("(71) HYK-512 slice 0 r2: the spellings outside the four remote forms -- host only, \\??\\UNC\\, GLOBALROOT\\Device\\Mup, doubled separator, three leading backslashes -- are never stat'ed either (3 hosts incl. localhost) and are judged closed by name -- [round 3: denied outright with the not-local sentence]", () => {
   withStatRoot((dir, capPath) => {
     let checked = 0;
     for (const host of ["fileserver", "203.0.113.7", "localhost"]) {
@@ -2534,7 +2580,7 @@ test("(72) HYK-512 slice 0 r2: the allow-list has one deciding part -- the host:
   });
 });
 
-test("(73) HYK-512 slice 0 r2: a folder segment spelled with a trailing dot or space needs no rule of its own -- the name judgement reads only the leaf and the 8.3 test, so every folder spelling gives the same verdict as the plain one (leaf = cap name denied, leaf = ordinary allowed)", () => {
+test("(73) HYK-512 slice 0 r2: a folder segment spelled with a trailing dot or space needs no rule of its own -- the name judgement reads only the leaf and the 8.3 test, so every folder spelling gives the same verdict as the plain one (leaf = cap name denied, leaf = ordinary allowed) -- [round 3: both are denied outright with the not-local sentence]", () => {
   withStatRoot((dir, capPath) => {
     const folders = [
       "scripts/supervisor",
@@ -2558,5 +2604,402 @@ test("(73) HYK-512 slice 0 r2: a folder segment spelled with a trailing dot or s
       }
     }
     assert.equal(checked, 5 * 6 * 2);
+  });
+});
+
+// --- HYK-512 slice 0 round 3 (owner ruling 2120): a name check cannot see a hard
+// link under another name or an alternate data stream, so for an unset / unknown
+// role a spelling that is NOT surely local is denied outright -- nothing is
+// stat'ed (not the target, not even the cap file), no name is judged -- and a
+// surely local spelling keeps the real stat and the file-identity judgement.
+// Every non-local string goes only to the recording fake, never to the OS.
+import { networkInterfaces } from "node:os";
+
+const R3_ROLES = [undefined, "", "ADMIN"];
+
+// A recording stat that forwards to the REAL one. Only ever handed local
+// synthetic paths (drive spellings under a temp folder).
+function withRealStatRecording(fn) {
+  const calls = [];
+  const previous = swapStatForTest((p, options) => {
+    calls.push(String(p));
+    return statSync(p, options);
+  });
+  try {
+    return fn(calls);
+  } finally {
+    swapStatForTest(previous);
+  }
+}
+
+// One IPv4 address of this PC (the list is read from the OS, no network call).
+function ownIpv4Address() {
+  for (const infos of Object.values(networkInterfaces())) {
+    for (const info of infos ?? []) {
+      if (info.family === "IPv4" && !info.internal) return info.address;
+    }
+  }
+  return null;
+}
+
+// One IPv6 address of this PC (same source), or null.
+function ownIpv6Address() {
+  for (const infos of Object.values(networkInterfaces())) {
+    for (const info of infos ?? []) {
+      if (info.family === "IPv6" && !info.internal) return info.address;
+    }
+  }
+  return null;
+}
+
+// Two literal rows that stood in cell (55) as "legit remote UNC writes" until
+// round 3, plus the generic remote / alias / look-alike hosts.
+const R3_MOVED_FROM_55 = [
+  "\\\\fileserver\\share\\notes.txt",
+  "\\\\?\\UNC\\fileserver\\share\\notes.txt",
+];
+// names that mean "this PC" to a person but not to the comparison, or that only
+// look like it (`127.` prefix of an ordinary host name, FQDN of this PC)
+const R3_LOOK_ALIKE_HOSTS = [
+  "127.0.0.1.example.invalid",
+  `${hostname()}.example.invalid`,
+  "127.0.0.1.",
+  "127.1",
+];
+
+test("(74) HYK-512 slice 0 r3: a spelling that is not surely local (remote host, alias host, look-alike host, device / GLOBALROOT / doubled-separator / host-only forms) is denied outright for an unset / empty / unknown role -- no stat at all, the human-readable reason -- and known roles are unchanged (13 hosts x (6 + 5 spellings + 4 host-only) x 3 roles + 2 moved rows x 3)", () => {
+  withStatRoot((dir, capPath) => {
+    let checked = 0;
+    const hosts = [
+      ...REMOTE_UNC_HOSTS,
+      "fs.example.invalid",
+      "FILESERVER",
+      ...ALIAS_HOSTS,
+      ...R3_LOOK_ALIKE_HOSTS,
+    ];
+    for (const host of hosts) {
+      for (const [, build] of [...REMOTE_UNC_FORMS, ...P22_SHAPES]) {
+        for (const role of R3_ROLES) {
+          assertNameOnly(
+            role,
+            build(host, "share/sub/notes.txt"),
+            dir,
+            capPath,
+          );
+          checked += 1;
+        }
+      }
+      for (const build of P22_HOST_ONLY) {
+        for (const role of R3_ROLES) {
+          assertNameOnly(role, build(host), dir, capPath);
+          checked += 1;
+        }
+      }
+    }
+    for (const filePath of R3_MOVED_FROM_55) {
+      for (const role of R3_ROLES) {
+        assertNameOnly(role, filePath, dir, capPath);
+        checked += 1;
+      }
+    }
+    assert.equal(hosts.length, 13);
+    assert.equal(checked, 13 * (6 + 5 + 4) * 3 + 2 * 3);
+    if (IS_WINDOWS_HOST) {
+      // known roles are decided as before and never stat anything
+      for (const role of ["CODER", "ORCH"]) {
+        const filePath = "\\\\fileserver\\share\\notes.txt";
+        const calls = [];
+        const result = withStatSeat(capPath, (seen) => {
+          const r = checkRoleWrite({ role, filePath, repoRoot: dir });
+          calls.push(...seen);
+          return r;
+        });
+        assert.deepEqual(calls, [], role);
+        assert.deepEqual(
+          result,
+          {
+            ok: true,
+            reason: `role-guard: '${filePath}' is outside the repo root; not regulated`,
+          },
+          role,
+        );
+      }
+    }
+  });
+});
+
+// The round 2 probe categories, now formal cells: this-PC alias host x the four
+// remote spellings x {hard link under another name, + trailing dot / space,
+// alternate data stream of the cap or of the link, named stream, cap name with a
+// trailing dot / space} x 3 roles. A name check cannot tell a hard link or a
+// stream from an ordinary file, so none of them is judged: all are denied and
+// nothing is stat'ed.
+const R3_PROBE_LEAVES = [
+  "scripts/supervisor/cap-link.json",
+  "scripts/supervisor/cap-link.json.",
+  "scripts/supervisor/cap-link.json ",
+  "scripts/supervisor/concurrency-cap.json::$DATA",
+  "scripts/supervisor/cap-link.json::$DATA",
+  "scripts/supervisor/concurrency-cap.json:x",
+  "scripts/supervisor/concurrency-cap.json:x:$DATA",
+  "scripts/supervisor/concurrency-cap.json.",
+  "scripts/supervisor/concurrency-cap.json ",
+];
+
+test("(75) HYK-512 slice 0 r3: the round 2 probe categories -- this-PC alias host x 4 remote spellings x {hard link, hard link + trailing dot / space, ::$DATA of the cap and of the link, named stream, cap + trailing dot / space} x 3 roles -- are all denied outright and nothing is stat'ed (old-denied -> new-allowed = 0 in every cell)", () => {
+  withStatRoot((dir, capPath) => {
+    let checked = 0;
+    for (const host of ALIAS_HOSTS) {
+      for (const [, build] of REMOTE_UNC_FORMS.slice(0, 4)) {
+        for (const leaf of R3_PROBE_LEAVES) {
+          const share = `${dir[0]}$${dir.slice(2)}/${leaf}`;
+          for (const role of R3_ROLES) {
+            assertNameOnly(role, build(host, share), dir, capPath);
+            checked += 1;
+          }
+        }
+      }
+    }
+    assert.equal(checked, 5 * 4 * 9 * 3);
+  });
+});
+
+// The surely-local side: the received string is stat'ed exactly once, right
+// after the cap file, and the answer is not the "not local" refusal.
+function assertStatedOnce(role, filePath, dir, capPath, label) {
+  const calls = [];
+  const result = withStatSeat(capPath, (seen) => {
+    const r = checkRoleWrite({ role, filePath, repoRoot: dir });
+    calls.push(...seen);
+    return r;
+  });
+  assert.deepEqual(calls, [capPath, filePath], label);
+  assert.ok(!result.reason.includes(NOT_LOCAL_TEXT), label);
+}
+
+test("(76) HYK-512 slice 0 r3: the surely-local list branch by branch -- every spelling of a branch is stat'ed once right after the cap file (never denied as 'not local'); its near misses (device names, GLOBALROOT, a volume GUID without a separator, a UNC with only a host) are denied outright with nothing stat'ed", () => {
+  withStatRoot((dir, capPath) => {
+    const back = dir.replace(/\//g, "\\");
+    const drive = dir[0];
+    const rest = back.slice(2);
+    const tail = "\\scripts\\check\\brand-new.mjs";
+    const guid = "{12345678-1234-1234-1234-123456789abc}";
+    const ownIp = ownIpv4Address();
+    const branches = {
+      drive: [
+        `${back}${tail}`,
+        `${dir}/scripts/check/brand-new.mjs`,
+        `${drive.toLowerCase()}${back.slice(1)}${tail}`,
+        "C:scripts\\check\\brand-new.mjs",
+      ],
+      "device-prefixed-drive": [
+        `\\\\?\\${back}${tail}`,
+        `\\\\.\\${back}${tail}`,
+        `\\??\\${back}${tail}`,
+        `//?/${dir}/scripts/check/brand-new.mjs`,
+      ],
+      "volume-guid": [
+        `\\\\?\\Volume${guid}\\data\\notes.txt`,
+        `\\\\.\\Volume${guid}\\data\\notes.txt`,
+        `\\??\\Volume${guid}\\data\\notes.txt`,
+        `\\\\?\\VOLUME${guid}`,
+      ],
+      "this-pc-unc": [
+        `\\\\localhost\\${drive}$${rest}${tail}`,
+        `\\\\127.0.0.1\\${drive}$${rest}${tail}`,
+        `\\\\${hostname()}\\${drive}$${rest}${tail}`,
+        `\\\\?\\UNC\\localhost\\${drive}$${rest}${tail}`,
+        `\\\\.\\UNC\\localhost\\${drive}$${rest}${tail}`,
+        `\\??\\UNC\\localhost\\${drive}$${rest}${tail}`,
+        "\\\\localhost\\myshare\\notes.txt",
+        ...(ownIp ? [`\\\\${ownIp}\\${drive}$${rest}${tail}`] : []),
+      ],
+      "cwd-relative": [
+        "scripts\\check\\brand-new.mjs",
+        "\\scripts\\check\\brand-new.mjs",
+        "./scripts/check/brand-new.mjs",
+        "brand-new.mjs",
+      ],
+    };
+    if (IS_WINDOWS_HOST) {
+      // the cwd-relative branch is surely local only while the working
+      // directory is a drive letter (a precondition of this cell)
+      assert.match(process.cwd(), /^[a-zA-Z]:[\\/]/);
+    }
+    let checked = 0;
+    for (const [branch, spellings] of Object.entries(branches)) {
+      for (const filePath of spellings) {
+        for (const role of R3_ROLES) {
+          const label = `${branch} | ${filePath} | role=${JSON.stringify(role)}`;
+          assertStatedOnce(role, filePath, dir, capPath, label);
+          checked += 1;
+        }
+      }
+    }
+    assert.equal(checked, (4 + 4 + 4 + (ownIp ? 8 : 7) + 4) * R3_ROLES.length);
+    for (const filePath of [
+      "\\\\.\\PhysicalDrive0",
+      "\\\\.\\pipe\\anything",
+      "\\\\.\\COM1",
+      "\\\\?\\GLOBALROOT\\Device\\HarddiskVolume1\\x.txt",
+      `\\\\?\\Volume${guid}x`,
+      "\\\\?\\Volume{not-a-guid}\\x.txt",
+      "\\\\localhost",
+      "\\\\localhost\\",
+      "\\\\?\\UNC\\localhost",
+      "\\??\\GLOBALROOT\\Device\\Mup\\localhost\\share\\x.txt",
+    ]) {
+      for (const role of R3_ROLES) {
+        assertNameOnly(role, filePath, dir, capPath);
+      }
+    }
+  });
+});
+
+// How the comparison with THIS PC's own names can go wrong, and where it lands:
+// a wrong comparison ("not this PC") lands on denied, never on stat.
+test("(77) HYK-512 slice 0 r3: the this-PC name comparison -- case, loopback range and own address are local (stat'ed once); a trailing dot or space, an FQDN, a short name, a `127.` look-alike host name, a part-quad, an integer / hex / ipv6 spelling are not matched and land on denied with nothing stat'ed", () => {
+  withStatRoot((dir, capPath) => {
+    const own = hostname();
+    const ownIp = ownIpv4Address();
+    const ownIpv6 = ownIpv6Address();
+    const local = [
+      "localhost",
+      "LOCALHOST",
+      "LocalHost",
+      "127.0.0.1",
+      "127.1.2.3",
+      own,
+      own.toLowerCase(),
+      own.toUpperCase(),
+      ...(ownIp ? [ownIp] : []),
+    ];
+    const notLocal = [
+      "localhost.",
+      "LOCALHOST.",
+      "localhost ",
+      " localhost",
+      `${own}.`,
+      `${own}.example.invalid`,
+      `${own}.local`,
+      own.slice(0, -1),
+      "127.0.0.1.example.invalid",
+      "127.0.0.1.",
+      "127.0.0",
+      "127.1",
+      "127.0.0.1x",
+      "0127.0.0.1",
+      "2130706433",
+      "0x7f000001",
+      "::1",
+      "[::1]",
+      "0--1.ipv6-literal.net",
+      // this PC's own IPv6 address, spelled raw: not a UNC host spelling
+      ...(ownIpv6 ? [ownIpv6] : []),
+    ];
+    const build = [
+      (h) =>
+        `\\\\${h}\\${dir[0]}$${dir.slice(2).replace(/\//g, "\\")}\\scripts\\check\\brand-new.mjs`,
+      (h) =>
+        `\\\\?\\UNC\\${h}\\${dir[0]}$${dir.slice(2).replace(/\//g, "\\")}\\scripts\\check\\brand-new.mjs`,
+    ];
+    for (const make of build) {
+      for (const host of local) {
+        const filePath = make(host);
+        for (const role of R3_ROLES) {
+          assertStatedOnce(role, filePath, dir, capPath, filePath);
+        }
+      }
+      for (const host of notLocal) {
+        for (const role of R3_ROLES) {
+          assertNameOnly(role, make(host), dir, capPath);
+        }
+      }
+    }
+    assert.equal(local.length, ownIp ? 9 : 8);
+    assert.equal(notLocal.length, ownIpv6 ? 20 : 19);
+  });
+});
+
+// The local side: the received string is stat'ed as it is (a colon in the leaf
+// is NTFS stream syntax there), the file identity decides, and a hard link or a
+// stream of the cap file is the cap file. Synthetic repo, real stat of local
+// files only. Elsewhere a colon is an ordinary character: the same strings name
+// files that do not exist, so they are not the cap file.
+test("(78) HYK-512 slice 0 r3: on the LOCAL side a leaf with a colon (::$DATA, a named stream, :$DATA of a hard link) goes to the real stat and the file identity -- the cap file's streams and hard links are blocked with the cap reason, another file's stream and a stream that does not exist are not", () => {
+  withStatRoot((dir, capPath) => {
+    const supervisor = `${dir}/scripts/supervisor`;
+    linkSync(capPath, `${supervisor}/cap-link.json`);
+    writeFileSync(`${supervisor}/notes.txt`, "x");
+    if (IS_WINDOWS_HOST) writeFileSync(`${capPath}:x`, "s");
+    const back = dir.replace(/\//g, "\\");
+    // [spelling, blocked on Windows, blocked elsewhere]
+    const rows = [
+      [`${capPath}::$DATA`, true, false],
+      [`${capPath}:x`, true, false],
+      [`${capPath}:x:$DATA`, true, false],
+      [`${supervisor}/cap-link.json`, true, true],
+      [`${supervisor}/cap-link.json::$DATA`, true, false],
+      [`${supervisor}/notes.txt::$DATA`, false, false],
+      [`${capPath}:nope`, false, false],
+      ...(IS_WINDOWS_HOST
+        ? [
+            [`${back}\\scripts\\supervisor\\concurrency-cap.json::$DATA`, true],
+            [`${back}\\scripts\\supervisor\\cap-link.json`, true],
+            [`\\\\?\\${back}\\scripts\\supervisor\\cap-link.json::$DATA`, true],
+          ].map(([p, b]) => [p, b, b])
+        : []),
+    ];
+    for (const [filePath, blockedWin, blockedElsewhere] of rows) {
+      const blocked = IS_WINDOWS_HOST ? blockedWin : blockedElsewhere;
+      for (const role of R3_ROLES) {
+        const label = `${filePath} | role=${JSON.stringify(role)}`;
+        const calls = [];
+        const result = withRealStatRecording((seen) => {
+          const r = checkRoleWrite({ role, filePath, repoRoot: dir });
+          calls.push(...seen);
+          return r;
+        });
+        // the cap file first, then the string exactly as received: the OS is
+        // asked, the name is not what decides
+        assert.deepEqual(calls, [capPath, filePath], label);
+        if (blocked) {
+          assert.equal(result.ok, false, label);
+          assert.ok(
+            result.reason.includes("is the concurrency cap file"),
+            label,
+          );
+        } else {
+          assert.equal(result.ok, true, label);
+          assert.equal(result.warn, true, label);
+        }
+        assert.ok(!result.reason.includes(NOT_LOCAL_TEXT), label);
+        assert.ok(!result.reason.includes(UNRESOLVED_TEXT), label);
+      }
+    }
+    assert.equal(rows.length, IS_WINDOWS_HOST ? 10 : 7);
+  });
+});
+
+test("(79) HYK-512 slice 0 r3: the refusal reads like a sentence a person can act on -- it names the path, the role, what is wrong, and what to do (set the role, or write through a drive path)", () => {
+  withStatRoot((dir) => {
+    const filePath = "\\\\fileserver\\share\\notes.txt";
+    const result = checkRoleWrite({
+      role: undefined,
+      filePath,
+      repoRoot: dir,
+    });
+    if (IS_WINDOWS_HOST) {
+      assert.deepEqual(result, {
+        ok: false,
+        reason:
+          "role-guard: '\\\\fileserver\\share\\notes.txt' is not a path known to be on this PC (a drive path, this PC's own UNC name, or a path relative to a drive); the hook does not ask the file system or the network about it, and it is denied when HARNESS_ROLE is unset or unrecognized ('') — 역할이 정해지지 않은 좌석은 이 PC 밖 경로에 쓸 수 없다 · 역할을 정하거나 드라이브 경로로 써라 (판정 2120 §1)",
+      });
+    } else {
+      // not Windows: this is an ordinary file name inside the synthetic repo,
+      // so no such refusal exists (the rule is Windows-only)
+      assert.equal(result.ok, true);
+      assert.ok(!result.reason.includes(NOT_LOCAL_TEXT));
+    }
   });
 });

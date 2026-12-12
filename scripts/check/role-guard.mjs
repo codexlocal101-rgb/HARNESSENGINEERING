@@ -78,9 +78,12 @@ function checkPacketDirective({ filePath, toolInput }) {
 // normalizer (path-normalize.mjs) is deliberately untouched (HYK-512); every
 // extra step lives here and runs for the unset/unknown-role case only.
 
-// Names that mean "this machine" inside a UNC host position.
+// Names that mean "this machine" inside a UNC host position. HYK-512 slice 0
+// round 3: an IPv6 address (`::1`, `fe80::...`) is not a spelling Windows takes
+// as a UNC host (it wants `...ipv6-literal.net`); the text would be handed to a
+// name lookup, so it is not "surely local" and is left out (denied).
 function localHostNames() {
-  const names = new Set(["localhost", "127.0.0.1", "::1"]);
+  const names = new Set(["localhost", "127.0.0.1"]);
   try {
     names.add(hostname().toLowerCase());
   } catch {
@@ -89,7 +92,8 @@ function localHostNames() {
   try {
     for (const infos of Object.values(networkInterfaces())) {
       for (const info of infos ?? []) {
-        names.add(String(info.address).toLowerCase());
+        const address = String(info.address).toLowerCase();
+        if (!address.includes(":")) names.add(address);
       }
     }
   } catch {
@@ -98,9 +102,12 @@ function localHostNames() {
   return names;
 }
 
+// HYK-512 slice 0 round 3: `127.x.x.x` means loopback only as a full dotted
+// quad. A host NAME that merely starts with `127.` (`127.0.0.1.example`) is an
+// ordinary remote name, so a bare prefix test would open a stat on it.
 function isLocalHost(host) {
   const h = host.toLowerCase();
-  return /^127\./.test(h) || localHostNames().has(h);
+  return /^127(?:\.\d{1,3}){3}$/.test(h) || localHostNames().has(h);
 }
 
 // Peels the Windows spellings that name the SAME local file as an ordinary
@@ -144,22 +151,13 @@ function peelPathAlias(slashed) {
 // asked, so the decision is made on the name alone, failing closed: a leaf
 // that is the cap file's name, or any segment that looks like an 8.3 short
 // name (`NAME~1`), may be the cap file -> treat it as the cap file.
-// HYK-512 slice 0 round 2: for a spelling that was never stat'ed
-// (`dropWin32Tail`), Win32 drops the trailing dots and spaces of a name before
-// the file system sees it (`concurrency-cap.json.` and `concurrency-cap.json `
-// open the cap file), so they are dropped here before the compare; a segment
-// made only of dots / spaces (`.`, `..`) names nothing, so the leaf is the last
-// segment that still has a name. Folder segments are read only by the 8.3 test
-// below, which a trailing dot or space cannot hide, so a folder spelled with a
-// trailing dot or space needs no rule of its own. A spelling that WAS stat'ed
-// keeps the literal compare: the identity decided, and behind `\\?\` the
-// trailing dot is part of the name (another file).
-function mayBeCapByName(p, dropWin32Tail = false) {
+// HYK-512 slice 0 round 3: only a spelling that is surely local reaches this
+// name judgement (a spelling that is not surely local is denied before any
+// judgement, see isKnownLocalSpelling), and the identity of a surely local
+// spelling is asked from the file system first, so the literal compare is enough.
+function mayBeCapByName(p) {
   const segments = p.split("/").filter(Boolean);
-  const named = dropWin32Tail
-    ? segments.map((s) => s.replace(/[. ]+$/, "")).filter(Boolean)
-    : segments;
-  const leaf = (named[named.length - 1] ?? "").toLowerCase();
+  const leaf = (segments[segments.length - 1] ?? "").toLowerCase();
   return (
     leaf === CAP_FILE_RELATIVE.split("/").pop() ||
     segments.some((s) => /~\d/.test(s))
@@ -242,43 +240,72 @@ export function swapStatForTest(fn) {
   return previous;
 }
 
-// HYK-512 slice 0 round 2: the ONE allow-list for "may the OS be asked about
-// this spelling". Only a spelling that is KNOWN from its text alone to stay on
-// this machine is stat'ed; every other spelling -- a remote or alias host, a
-// host-only form, `\??\UNC\` to a remote host, GLOBALROOT, doubled or extra
-// separators, any device form that is not a drive or a volume GUID, anything
-// that does not parse -- is judged by name with no stat and no realpath,
-// failing closed (a stat on it would open an SMB connection from the hook and
-// can block for seconds). Decided on the name alone: no DNS, no network; host
-// names are only compared with this PC's own names (isLocalHost).
-// Known local: (1) a drive (`C:\x`, `C:x`), also behind a device prefix
-// (`\\?\C:`, `\\.\C:`, `\??\C:`), or a volume GUID (`\\?\Volume{...}`);
-// (2) `\\host\share...` (also `\\?\UNC\`, `\\.\UNC\`, `\??\UNC\`) whose host is
-// this machine; (3) no drive and no host (relative, `\x`) while this process's
-// own working directory is on a drive letter. A drive letter can be a mapped
-// network drive and Node cannot tell without asking the network: stated limit.
+// HYK-512 slice 0 round 3 (owner ruling 2120 section 1, 2-1): the ONE list of
+// spellings that are SURELY local, decided from the text alone. A name check
+// cannot see a hard link under another name or an alternate data stream, so
+// for an unset / unknown role every spelling that is not on this list is
+// DENIED outright: no stat, no realpath, no name judgement (a stat would also
+// open an SMB connection from the hook and can block for seconds). A spelling
+// that is on the list keeps the real stat and the file-identity judgement, which
+// is what sees hard links and streams. No DNS, no network: host names are only
+// compared with this PC's own names (isLocalHost; a wrong comparison -- trailing
+// dot, FQDN, short vs long name -- lands on "not local = denied").
+// Every branch is exclusive of the others (a drive never also counts as
+// "relative"), so removing one branch removes exactly its spellings; `why` is
+// the reason it is surely local (the measured "cells if removed" per branch are
+// in the round 3 result, and a test cell pins each branch).
 // Windows only: elsewhere these are ordinary file names.
+const SURELY_LOCAL = [
+  {
+    id: "drive",
+    why: "a drive letter (`C:\\x`, `C:x`) names a volume of this PC; a mapped network drive is indistinguishable without asking the network (stated limit)",
+    matches: (s) => /^[a-zA-Z]:/.test(s),
+  },
+  {
+    id: "device-prefixed-drive",
+    why: "`\\\\?\\C:`, `\\\\.\\C:`, `\\??\\C:` only add a long-path / device prefix in front of the same drive",
+    matches: (s) => /^(?:\/\/[?.]|\/\?\?)\/[a-zA-Z]:/.test(s),
+  },
+  {
+    id: "volume-guid",
+    why: "`\\\\?\\Volume{GUID}` names a volume object of this PC, never a host",
+    matches: (s) =>
+      /^(?:\/\/[?.]|\/\?\?)\/Volume\{[0-9a-fA-F-]+\}(?:\/|$)/i.test(s),
+  },
+  {
+    id: "this-pc-unc",
+    why: "`\\\\host\\share` (also `\\\\?\\UNC\\`, `\\\\.\\UNC\\`, `\\??\\UNC\\`) whose host is this PC's own name, loopback or own address: the share is served by this PC",
+    matches: (s) => {
+      const device = s.match(/^(?:\/\/[?.]|\/\?\?)\/UNC\/(.*)$/i);
+      const unc = device
+        ? `//${device[1]}`
+        : /^(?:\/\/[?.]|\/\?\?)\//.test(s)
+          ? null
+          : s.startsWith("//")
+            ? s
+            : null;
+      const m = unc?.match(/^\/\/([^/]+)\/([^/]+)(?:\/|$)/);
+      return Boolean(m) && isLocalHost(m[1]);
+    },
+  },
+  {
+    id: "cwd-relative",
+    why: "no drive and no host (`x\\y`, `\\x`): resolved by whoever opens it against its own working directory, which is local while that directory is on a drive letter",
+    matches: (s) => {
+      if (/^(?:\/\/|\/\?\?\/|[a-zA-Z]:)/.test(s)) return false;
+      try {
+        return /^[a-zA-Z]:[\\/]/.test(process.cwd());
+      } catch {
+        return false;
+      }
+    },
+  },
+];
+
 function isKnownLocalSpelling(p) {
   if (process.platform !== "win32") return true;
   const s = p.replace(/\\/g, "/");
-  if (/^[a-zA-Z]:/.test(s)) return true;
-  const hostIsThisPc = (unc) => {
-    const m = unc.match(/^\/\/([^/]+)\/([^/]+)(?:\/|$)/);
-    return m !== null && isLocalHost(m[1]);
-  };
-  if (/^(?:\/\/[?.]|\/\?\?)\//.test(s)) {
-    const unc = s.match(/^(?:\/\/[?.]|\/\?\?)\/UNC\/(.*)$/i);
-    if (unc) return hostIsThisPc(`//${unc[1]}`);
-    return /^(?:\/\/[?.]|\/\?\?)\/(?:[a-zA-Z]:|Volume\{[0-9a-fA-F-]+\}(?:\/|$))/i.test(
-      s,
-    );
-  }
-  if (s.startsWith("//")) return hostIsThisPc(s);
-  try {
-    return /^[a-zA-Z]:[\\/]/.test(process.cwd());
-  } catch {
-    return false;
-  }
+  return SURELY_LOCAL.some((branch) => branch.matches(s));
 }
 
 // A path whose meaning does not depend on the current directory of whoever
@@ -317,13 +344,6 @@ function judgeByIdentity(filePath, root) {
 // -> "same" (really the cap file) | "unresolved" (could not be decided, so it
 // may be the cap file) | null (a different file).
 function judgeCapTarget(filePath, root) {
-  // HYK-512 slice 0 round 2: a spelling that is not KNOWN to be local is never
-  // stat'ed and never realpath'ed; the name alone decides, failing closed.
-  if (!isKnownLocalSpelling(filePath)) {
-    return mayBeCapByName(filePath.replace(/\\/g, "/"), true)
-      ? "unresolved"
-      : null;
-  }
   const byIdentity = judgeByIdentity(filePath, root);
   if (byIdentity === "same") return "same";
   if (byIdentity === "different") return null;
@@ -348,6 +368,18 @@ function capUnresolvedDenial(role, filePath) {
   return {
     ok: false,
     reason: `role-guard: '${filePath}' could not be resolved to a real path, so it may be the concurrency cap file ('${CAP_FILE_RELATIVE}'); writes are denied when HARNESS_ROLE is unset or unrecognized ('${role ?? ""}') — cap 파일은 역할 미설정이면 거부 (판정 2125 §4-5; 해석 실패는 fail-closed, 판정 0922 §2-1); adjust the cap via the control-room override file (policy §4.11)`,
+  };
+}
+
+// HYK-512 slice 0 round 3 (owner ruling 2120 section 2-4): the message a person
+// reads when a spelling that is not surely local is refused.
+const NOT_LOCAL_HINT =
+  "역할이 정해지지 않은 좌석은 이 PC 밖 경로에 쓸 수 없다 · 역할을 정하거나 드라이브 경로로 써라";
+
+function notLocalDenial(role, filePath) {
+  return {
+    ok: false,
+    reason: `role-guard: '${filePath}' is not a path known to be on this PC (a drive path, this PC's own UNC name, or a path relative to a drive); the hook does not ask the file system or the network about it, and it is denied when HARNESS_ROLE is unset or unrecognized ('${role ?? ""}') — ${NOT_LOCAL_HINT} (판정 2120 §1)`,
   };
 }
 
@@ -379,6 +411,10 @@ export function checkRoleWrite({ role, filePath, repoRoot: root, toolInput }) {
   }
 
   if (!role || !KNOWN_ROLES.includes(role)) {
+    // HYK-512 slice 0 round 3: not surely local -> denied, nothing is asked.
+    if (!isKnownLocalSpelling(filePath)) {
+      return notLocalDenial(role, filePath);
+    }
     const capJudgement = judgeCapTarget(filePath, root);
     if (capJudgement === "same") {
       return decideWithoutKnownRole(role, CAP_FILE_RELATIVE);
