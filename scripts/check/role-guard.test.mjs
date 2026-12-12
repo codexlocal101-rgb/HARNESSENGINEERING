@@ -2520,10 +2520,10 @@ test("(72) HYK-512 slice 0 r2: the allow-list has one deciding part -- the host:
     // can say so, which is why the known-local spellings keep the stat.
     const linkPath = `${dir}/scripts/supervisor/cap-link.json`;
     linkSync(capPath, linkPath);
-    for (const filePath of [
-      linkPath,
-      `${back}\\scripts\\supervisor\\cap-link.json`,
-    ]) {
+    // (the backslash spelling is only a drive path on Windows)
+    for (const filePath of IS_WINDOWS_HOST
+      ? [linkPath, `${back}\\scripts\\supervisor\\cap-link.json`]
+      : [linkPath]) {
       const real = checkRoleWrite({
         role: undefined,
         filePath,
