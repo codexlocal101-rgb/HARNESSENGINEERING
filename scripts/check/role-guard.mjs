@@ -1,6 +1,7 @@
 import { readFileSync, realpathSync, statSync } from "node:fs";
 import { hostname, networkInterfaces } from "node:os";
 import { execSync } from "node:child_process";
+import { win32 as win32Path } from "node:path";
 import {
   normalizeAbsolute,
   normalizeToRepoRelative,
@@ -241,7 +242,8 @@ export function swapStatForTest(fn) {
 }
 
 // HYK-512 slice 0 round 3 (owner ruling 2120 section 1, 2-1): the ONE list of
-// spellings that are SURELY local, decided from the text alone. A name check
+// spellings that are SURELY local, decided from the text alone (round 4: from
+// the received text AND its fold, see foldWindowsSpelling below). A name check
 // cannot see a hard link under another name or an alternate data stream, so
 // for an unset / unknown role every spelling that is not on this list is
 // DENIED outright: no stat, no realpath, no name judgement (a stat would also
@@ -302,10 +304,112 @@ const SURELY_LOCAL = [
   },
 ];
 
+function isOnSurelyLocalList(s) {
+  return SURELY_LOCAL.some((branch) => branch.matches(s));
+}
+
+// HYK-512 slice 0 round 4 (owner ruling 0420 section 2-1): the list above reads
+// the HEAD of a spelling, but `..` can erase that head (`\\.\C:\..\UNC\<host>\x`
+// starts like a drive and is opened by Node as `\\.\UNC\<host>\x`). So the
+// received text is FOLDED first -- no file system, no network, text only -- into
+// the shape Node actually opens, and the list is applied to that. The fold is the
+// ONE place that knows the rules of `.` / `..`; no branch of the list does.
+//   * a device prefix (`\\?\`, `\\.\`) is only a prefix: `..` can erase the first
+//     segment after it (drive, `Volume{GUID}`, `UNC`, the host ...);
+//   * a UNC root (`\\host\share`), a drive root (`C:\`) and a lone `\` cannot be
+//     climbed above; `\??\` is no prefix to Node, just a first segment of a
+//     rooted path;
+//   * `.` and repeated separators vanish; `/` and `\` are the same.
+// null = the fold cannot say where the spelling leads (a `//` that is neither a
+// device prefix nor host + share, or a segment made only of dots and spaces other
+// than `.` / `..`, which the operating system may trim into one): not surely local.
+// Input uses `/` only; the output keeps the same shape the list reads.
+export function foldWindowsSpelling(s) {
+  const root = splitFoldRoot(s);
+  if (root === null) return null;
+  const kept = [];
+  for (const segment of root.rest.split("/")) {
+    if (segment === "" || segment === ".") continue;
+    if (segment === "..") {
+      if (kept.length > 0 && kept[kept.length - 1] !== "..") kept.pop();
+      else if (root.relative) kept.push("..");
+      continue;
+    }
+    if (/^[. ]+$/.test(segment)) return null;
+    kept.push(segment);
+  }
+  return root.head + kept.join("/");
+}
+
+// The part of a spelling that `..` cannot climb above (`head`), what follows it
+// (`rest`), and whether there is no such part (`relative`: a leading `..` stays).
+// null = a `//` that is neither a device prefix nor host + share.
+function splitFoldRoot(s) {
+  let m = /^(\/\/[?.]\/)(.*)$/s.exec(s);
+  if (m) return { head: m[1], rest: m[2], relative: false };
+  if (s.startsWith("//")) {
+    m = /^(\/\/[^/]+\/[^/]+)(?:\/(.*))?$/s.exec(s);
+    return m ? { head: `${m[1]}/`, rest: m[2] ?? "", relative: false } : null;
+  }
+  if (/^[a-zA-Z]:\//.test(s))
+    return { head: s.slice(0, 3), rest: s.slice(3), relative: false };
+  if (/^[a-zA-Z]:/.test(s))
+    return { head: s.slice(0, 2), rest: s.slice(2), relative: true };
+  if (s.startsWith("/"))
+    return { head: "/", rest: s.slice(1), relative: false };
+  return { head: "", rest: s, relative: true };
+}
+
+// The function that says what Node opens. The default is the real
+// path.win32.toNamespacedPath. Like the stat seat, the only way to replace it is
+// this exported function, which a test imports and calls in-process (no env
+// switch, the hook CLI cannot reach it): it lets a test stand in for a Node that
+// folds a spelling differently from the fold above.
+let namespacedImpl = (p) => win32Path.toNamespacedPath(p);
+export function swapNamespacedPathForTest(fn) {
+  const previous = namespacedImpl;
+  namespacedImpl = fn;
+  return previous;
+}
+
+// What Node opens for a folded spelling that does not depend on the working
+// directory: a drive root or a UNC root gets its long-path prefix, a device
+// spelling is left as it is. Anything else (relative, `C:x`, a lone `\`) depends
+// on the working directory and has no fixed shape.
+function openedShapeOf(folded) {
+  if (/^\/\/[?.]\//.test(folded)) return folded;
+  if (folded.startsWith("//")) return `//?/UNC/${folded.slice(2)}`;
+  if (/^[a-zA-Z]:\//.test(folded)) return `//?/${folded}`;
+  return null;
+}
+
+// "what the fold says" against "what Node opens" (path.win32.toNamespacedPath,
+// a pure string function: no file system): both must be on the list, and where
+// the fold has a fixed shape the two must be the same text. Any difference (a
+// Node version that folds less, a spelling the fold models differently) means the
+// fold cannot be trusted for this spelling: not surely local.
+function foldAgreesWithNode(received, folded) {
+  let opened;
+  try {
+    opened = namespacedImpl(received).replace(/\\/g, "/");
+  } catch {
+    return false;
+  }
+  if (!isOnSurelyLocalList(opened)) return false;
+  const expected = openedShapeOf(folded);
+  if (expected === null) return true;
+  return opened.replace(/\/+$/, "") === expected.replace(/\/+$/, "");
+}
+
 function isKnownLocalSpelling(p) {
   if (process.platform !== "win32") return true;
   const s = p.replace(/\\/g, "/");
-  return SURELY_LOCAL.some((branch) => branch.matches(s));
+  // The received text must be on the list AND so must its fold: the fold can
+  // only take spellings away from the round 3 list, never add one.
+  if (!isOnSurelyLocalList(s)) return false;
+  const folded = foldWindowsSpelling(s);
+  if (folded === null || !isOnSurelyLocalList(folded)) return false;
+  return foldAgreesWithNode(p, folded);
 }
 
 // A path whose meaning does not depend on the current directory of whoever

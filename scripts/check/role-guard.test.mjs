@@ -3003,3 +3003,425 @@ test("(79) HYK-512 slice 0 r3: the refusal reads like a sentence a person can ac
     }
   });
 });
+
+// --- HYK-512 slice 0 round 4 (owner ruling 0420): the round 3 list read only the
+// HEAD of a spelling, but `..` can erase that head -- `\\.\C:\..\UNC\<host>\x`
+// starts like a drive and Node opens `\\.\UNC\<host>\x`. Now the received text is
+// folded first (`.` / `..` resolved, separators cleaned, text only) and the list
+// is applied to the fold; a spelling whose fold and whose Node-opened form
+// disagree is not surely local either.
+//
+// Every expected value below is written by hand (never made by the function under
+// test, never by path.toNamespacedPath); the measured fold / Node tables are in
+// the round 4 result. Non-local strings go only to the recording fake.
+import {
+  foldWindowsSpelling,
+  swapNamespacedPathForTest,
+} from "./role-guard.mjs";
+
+const R4_HOST = "fileserver.example.invalid";
+const R4_GUID = "{00000000-0000-0000-0000-000000000000}";
+const toBackslashes = (s) => s.replace(/\//g, "\\");
+
+// The nine spellings the round 3 review measured (host = the remote name), each
+// as a function of the host. [spelling, what the fold must say]
+const R4_NINE = [
+  [
+    (h) => toBackslashes(`//./C:/../UNC/${h}/share/notes.txt`),
+    (h) => `//./UNC/${h}/share/notes.txt`,
+  ],
+  [
+    (h) => toBackslashes(`//./C:/../../UNC/${h}/share/notes.txt`),
+    (h) => `//./UNC/${h}/share/notes.txt`,
+  ],
+  [
+    (h) => toBackslashes(`//?/C:/../UNC/${h}/share/notes.txt`),
+    (h) => `//?/UNC/${h}/share/notes.txt`,
+  ],
+  [
+    (h) => `//./C:/../UNC/${h}/share/notes.txt`,
+    (h) => `//./UNC/${h}/share/notes.txt`,
+  ],
+  [
+    (h) => toBackslashes(`//./Volume${R4_GUID}/../UNC/${h}/share/notes.txt`),
+    (h) => `//./UNC/${h}/share/notes.txt`,
+  ],
+  [
+    (h) => toBackslashes(`//?/Volume${R4_GUID}/../UNC/${h}/share/notes.txt`),
+    (h) => `//?/UNC/${h}/share/notes.txt`,
+  ],
+  [
+    (h) => toBackslashes(`//./UNC/localhost/../${h}/share/notes.txt`),
+    (h) => `//./UNC/${h}/share/notes.txt`,
+  ],
+  [
+    (h) => toBackslashes(`//?/UNC/localhost/../${h}/share/notes.txt`),
+    (h) => `//?/UNC/${h}/share/notes.txt`,
+  ],
+  [
+    (h) => toBackslashes(`//./UNC/127.0.0.1/C$/../../${h}/share/notes.txt`),
+    (h) => `//./UNC/${h}/share/notes.txt`,
+  ],
+];
+
+test("(80) HYK-512 slice 0 r4: the nine spellings of the round 3 review (`..` erases the drive / volume / this-PC host segment, so Node opens a remote UNC path) are denied outright for an unset / empty / unknown role -- nothing stat'ed -- for three hosts; known roles are unchanged", () => {
+  withStatRoot((dir, capPath) => {
+    let checked = 0;
+    for (const host of [R4_HOST, ...REMOTE_UNC_HOSTS]) {
+      for (const [build] of R4_NINE) {
+        const filePath = build(host);
+        for (const role of R3_ROLES) {
+          assertNameOnly(role, filePath, dir, capPath);
+          checked += 1;
+        }
+        // known roles never stat and are decided as before
+        for (const role of ["CODER", "ORCH"]) {
+          const calls = [];
+          const result = withStatSeat(capPath, (seen) => {
+            const r = checkRoleWrite({ role, filePath, repoRoot: dir });
+            calls.push(...seen);
+            return r;
+          });
+          assert.deepEqual(calls, [], `${role} | ${filePath}`);
+          assert.equal(result.ok, true, `${role} | ${filePath}`);
+        }
+      }
+    }
+    assert.equal(R4_NINE.length, 9);
+    assert.equal(checked, 3 * 9 * 3);
+  });
+});
+
+// [received (`/` shape), the fold]: hand-written. Platform-neutral (a pure text
+// function): the same cell runs everywhere.
+const R4_FOLDS = [
+  // the nine, folded
+  ...R4_NINE.map(([build, folded]) => [
+    build(R4_HOST).replace(/\\/g, "/"),
+    folded(R4_HOST),
+  ]),
+  // device prefix x first segment x `..` (1, 2, 3, past the end), `.`, repeated
+  // and mixed separators: the prefix is only a prefix, `..` eats the first segment
+  ["//./C:/../C:/x/y.txt", "//./C:/x/y.txt"],
+  ["//?/C:/../C:/x/y.txt", "//?/C:/x/y.txt"],
+  ["//./C:/../../C:/x/y.txt", "//./C:/x/y.txt"],
+  ["//./C:/../../../x/y.txt", "//./x/y.txt"],
+  ["//./C:/./x/./y.txt", "//./C:/x/y.txt"],
+  ["//./C:///x//y.txt", "//./C:/x/y.txt"],
+  ["//./C:/x/../y.txt", "//./C:/y.txt"],
+  [`//./Volume${R4_GUID}/../C:/x/y.txt`, "//./C:/x/y.txt"],
+  [`//?/Volume${R4_GUID}/./x/y.txt`, `//?/Volume${R4_GUID}/x/y.txt`],
+  ["//./UNC/localhost/../127.0.0.1/C$/x/y.txt", "//./UNC/127.0.0.1/C$/x/y.txt"],
+  ["//?/UNC/localhost/C$/../../x/y.txt", "//?/UNC/x/y.txt"],
+  ["//?/UNC//localhost//C$/x/y.txt", "//?/UNC/localhost/C$/x/y.txt"],
+  // a plain UNC root and a drive root cannot be climbed above
+  ["//localhost/C$/../../x/y.txt", "//localhost/C$/x/y.txt"],
+  ["//localhost/C$/./a/../b/y.txt", "//localhost/C$/b/y.txt"],
+  ["C:/../../x/y.txt", "C:/x/y.txt"],
+  ["C:/a/../../x/y.txt", "C:/x/y.txt"],
+  // `\??\` is no prefix to Node: the first segment of a rooted path
+  ["/??/C:/x/y.txt", "/??/C:/x/y.txt"],
+  ["/??/C:/../x/y.txt", "/??/x/y.txt"],
+  ["/??/../../x/y.txt", "/x/y.txt"],
+  ["/a/../../x/y.txt", "/x/y.txt"],
+  // relative and drive-relative: a leading `..` cannot be resolved here
+  ["a/../b/y.txt", "b/y.txt"],
+  ["./a/y.txt", "a/y.txt"],
+  ["../a/y.txt", "../a/y.txt"],
+  ["a/b/../../../y.txt", "../y.txt"],
+  ["C:x/../y.txt", "C:y.txt"],
+  ["C:../x/y.txt", "C:../x/y.txt"],
+  // already folded: unchanged
+  ["C:/x/y.txt", "C:/x/y.txt"],
+  ["//./C:/x/y.txt", "//./C:/x/y.txt"],
+  ["//localhost/C$/x/y.txt", "//localhost/C$/x/y.txt"],
+  // the fold cannot say where these lead -> null
+  ["//host", null],
+  ["//host/", null],
+  ["///x/y.txt", null],
+  ["//./C:/x/.../y.txt", null],
+  ["//./C:/x/.. /y.txt", null],
+  ["//?/C:/x/. /y.txt", null],
+  ["C:/x/ /y.txt", null],
+  ["a/.../b", null],
+];
+
+test("(81) HYK-512 slice 0 r4: the fold -- `.` / `..` resolved against the right root (a device prefix is only a prefix; a UNC root, a drive root and a lone `\\` stop `..`), separators cleaned, and null for a spelling it cannot place -- hand-written table, every platform", () => {
+  let checked = 0;
+  for (const [received, expected] of R4_FOLDS) {
+    assert.equal(foldWindowsSpelling(received), expected, received);
+    checked += 1;
+  }
+  assert.equal(checked, R4_FOLDS.length);
+  assert.equal(R4_FOLDS.length, 9 + 37);
+});
+
+// Local spellings the fold changes (so a head-only list and a folded list could
+// differ): drive / volume / this-PC UNC prefixes with `.`, `..` that stay local,
+// repeated and mixed separators. Built from the synthetic repo folder.
+function r4LocalFoldChangers(dir, leafBack) {
+  const back = dir.replace(/\//g, "\\");
+  const drive = back.slice(0, 2);
+  const rest = back.slice(2);
+  const share = `${drive[0]}$${rest}`;
+  // all three act on the last folder + the leaf: `...\dir\leaf` ->
+  // `...\dir\.\leaf` | `...\dir\\leaf` | `...\dir\..\dir\leaf`
+  const withDot = (s) => s.replace(/\\([^\\]+)$/, "\\.\\$1");
+  const withDoubled = (s) => s.replace(/\\([^\\]+)$/, "\\\\$1");
+  const withUpDown = (s) =>
+    s.replace(/\\([^\\]+)\\([^\\]+)$/, "\\$1\\..\\$1\\$2");
+  const full = `${back}${leafBack}`;
+  return [
+    [
+      "device . drive, .. erases the drive, a drive follows",
+      `\\\\.\\${drive}\\..\\${full}`,
+    ],
+    [
+      "device ? drive, .. erases the drive, a drive follows",
+      `\\\\?\\${drive}\\..\\${full}`,
+    ],
+    ["device . drive, 2 x ..", `\\\\.\\${drive}\\..\\..\\${full}`],
+    ["device . drive, . segment", `\\\\.\\${withDot(full)}`],
+    ["device ? drive, . segment", `\\\\?\\${withDot(full)}`],
+    ["device . drive, doubled separator", `\\\\.\\${withDoubled(full)}`],
+    ["device ? drive, doubled separator", `\\\\?\\${withDoubled(full)}`],
+    ["device . drive, slashes", `\\\\.\\${full.replace(/\\/g, "/")}`],
+    ["device ? drive, slashes", `\\\\?\\${full.replace(/\\/g, "/")}`],
+    ["device ? drive, inner .. that stays local", `\\\\?\\${withUpDown(full)}`],
+    ["drive, inner .. that stays local", withUpDown(full)],
+    ["drive, . segment", withDot(full)],
+    ["drive, doubled separator", withDoubled(full)],
+    [
+      "this-PC UNC, inner .. that stays local",
+      `\\\\localhost\\${withUpDown(`${share}${leafBack}`)}`,
+    ],
+    [
+      "device ? UNC localhost, doubled separator",
+      `\\\\?\\UNC\\localhost\\${withDoubled(`${share}${leafBack}`)}`,
+    ],
+    [
+      "device . UNC loopback, . segment",
+      `\\\\.\\UNC\\127.0.0.1\\${withDot(`${share}${leafBack}`)}`,
+    ],
+    [
+      "device . UNC localhost .. loopback (review local escape)",
+      `\\\\.\\UNC\\localhost\\..\\127.0.0.1\\${share}${leafBack}`,
+    ],
+    [
+      "device ? UNC localhost .. loopback",
+      `\\\\?\\UNC\\localhost\\..\\127.0.0.1\\${share}${leafBack}`,
+    ],
+    [
+      "device . UNC loopback C$ .. UNC loopback",
+      `\\\\.\\UNC\\127.0.0.1\\C$\\..\\127.0.0.1\\${share}${leafBack}`,
+    ],
+    ["device ? Volume GUID .. drive", `\\\\?\\Volume${R4_GUID}\\..\\${full}`],
+    [
+      "device . Volume GUID . segment",
+      `\\\\.\\Volume${R4_GUID}\\.\\data\\notes.txt`,
+    ],
+  ];
+}
+
+test("(82) HYK-512 slice 0 r4: a spelling that the fold changes but that stays LOCAL keeps the real stat and the file-identity judgement -- the synthetic cap file spelled through `..` / `.` / doubled and mixed separators is still blocked with the cap reason, another file is still allowed (Windows; elsewhere these are ordinary names stat'ed once)", () => {
+  withStatRoot((dir, capPath) => {
+    const supervisor = `${dir}/scripts/supervisor`;
+    writeFileSync(`${supervisor}/notes.txt`, "x");
+    const capLeaf = "\\scripts\\supervisor\\concurrency-cap.json";
+    const otherLeaf = "\\scripts\\supervisor\\notes.txt";
+    // the real stat is only ever given drive spellings of the synthetic repo
+    // (the UNC and volume rows are checked with the recording fake in (83))
+    const driveRows = r4LocalFoldChangers(dir, capLeaf).filter(([name]) =>
+      /^(device [.?] drive|drive,)/.test(name),
+    );
+    const otherRows = r4LocalFoldChangers(dir, otherLeaf).filter(([name]) =>
+      /^(device [.?] drive|drive,)/.test(name),
+    );
+    assert.equal(driveRows.length, 13);
+    assert.equal(otherRows.length, 13);
+    let checked = 0;
+    for (const role of R3_ROLES) {
+      for (const [name, filePath] of driveRows) {
+        const label = `${name} | ${filePath} | role=${JSON.stringify(role)}`;
+        if (!IS_WINDOWS_HOST) {
+          assertStatedOnce(role, filePath, dir, capPath, label);
+          checked += 1;
+          continue;
+        }
+        const calls = [];
+        const result = withRealStatRecording((seen) => {
+          const r = checkRoleWrite({ role, filePath, repoRoot: dir });
+          calls.push(...seen);
+          return r;
+        });
+        assert.deepEqual(calls, [capPath, filePath], label);
+        assert.equal(result.ok, false, label);
+        assert.ok(result.reason.includes("is the concurrency cap file"), label);
+        assert.ok(!result.reason.includes(NOT_LOCAL_TEXT), label);
+        checked += 1;
+      }
+      for (const [name, filePath] of otherRows) {
+        const label = `${name} | ${filePath} | role=${JSON.stringify(role)}`;
+        if (!IS_WINDOWS_HOST) {
+          assertStatedOnce(role, filePath, dir, capPath, label);
+          checked += 1;
+          continue;
+        }
+        const calls = [];
+        const result = withRealStatRecording((seen) => {
+          const r = checkRoleWrite({ role, filePath, repoRoot: dir });
+          calls.push(...seen);
+          return r;
+        });
+        assert.deepEqual(calls, [capPath, filePath], label);
+        // allowed (a device-prefixed spelling reads as outside the repo to the
+        // shared normalizer, so only the plain drive rows carry the warning)
+        assert.equal(result.ok, true, label);
+        assert.ok(!result.reason.includes(NOT_LOCAL_TEXT), label);
+        assert.ok(!result.reason.includes(UNRESOLVED_TEXT), label);
+        checked += 1;
+      }
+    }
+    assert.equal(checked, 3 * (13 + 13));
+  });
+});
+
+test("(83) HYK-512 slice 0 r4: every local spelling the fold changes -- drive, volume GUID, this-PC UNC, device-prefixed, with `.` / `..` / repeated and mixed separators -- is still surely local: stat'ed once right after the cap file, never refused as 'not local' (recording fake)", () => {
+  withStatRoot((dir, capPath) => {
+    const rows = r4LocalFoldChangers(dir, "\\scripts\\check\\brand-new.mjs");
+    assert.equal(rows.length, 21);
+    for (const [name, filePath] of rows) {
+      for (const role of R3_ROLES) {
+        assertStatedOnce(
+          role,
+          filePath,
+          dir,
+          capPath,
+          `${name} | ${filePath} | role=${JSON.stringify(role)}`,
+        );
+      }
+    }
+  });
+});
+
+test("(84) HYK-512 slice 0 r4: a spelling whose fold is null (host without a share, three leading separators, a segment of only dots and spaces that the operating system may trim into `.` or `..`) and the `\\??\\` spelling whose `..` runs into a UNC name are denied outright -- nothing stat'ed (Windows; elsewhere ordinary names stat'ed once)", () => {
+  withStatRoot((dir, capPath) => {
+    const back = dir.replace(/\//g, "\\");
+    const rows = [
+      `${back}\\scripts\\.. \\check\\brand-new.mjs`,
+      `${back}\\scripts\\...\\check\\brand-new.mjs`,
+      `${back}\\scripts\\. \\check\\brand-new.mjs`,
+      `\\\\?\\${back}\\scripts\\.. \\check\\brand-new.mjs`,
+      `\\\\.\\${back}\\scripts\\...\\check\\brand-new.mjs`,
+      `\\\\.\\${back}\\scripts\\ \\check\\brand-new.mjs`,
+      "\\\\localhost",
+      "\\\\.\\",
+      "\\\\\\localhost\\C$\\x.txt",
+      // `\??\` is only a first segment to Node (it opens `C:\??\UNC\...` under
+      // the current drive, a local name), but a fold that reads its `..` as an
+      // erasure lands on a UNC-looking name that is not on the list: denied
+      `\\??\\C:\\..\\UNC\\${R4_HOST}\\share\\notes.txt`,
+    ];
+    for (const filePath of rows) {
+      for (const role of R3_ROLES) {
+        assertNameOnly(role, filePath, dir, capPath);
+      }
+    }
+    // the plain `\??\` drive spelling keeps the stat (Node opens it under the
+    // current drive, which is local); so does a `\??\` spelling whose two `..`
+    // erase `??` and `C:` -- Node opens `<drive>:\UNC\<host>\...`, a local name
+    for (const filePath of [
+      `\\??\\${back}\\scripts\\check\\brand-new.mjs`,
+      `\\??\\C:\\..\\..\\UNC\\${R4_HOST}\\share\\notes.txt`,
+    ]) {
+      for (const role of R3_ROLES) {
+        assertStatedOnce(
+          role,
+          filePath,
+          dir,
+          capPath,
+          `${filePath} | role=${JSON.stringify(role)}`,
+        );
+      }
+    }
+  });
+});
+
+test("(85) HYK-512 slice 0 r4: when Node would open a spelling differently from what the fold says, the spelling is not surely local -- a stand-in Node that leaves a device-prefixed spelling as received (the round 3 review's reading of Node 20, an inference) makes every fold-changed device spelling denied outright, while a spelling the fold leaves alone is still stat'ed once; with the real function back in place nothing leaks", () => {
+  withStatRoot((dir, capPath) => {
+    const back = dir.replace(/\//g, "\\");
+    const drive = back.slice(0, 2);
+    const leaf = "\\scripts\\check\\brand-new.mjs";
+    const foldChanged = [
+      `\\\\.\\${drive}\\..\\${back}${leaf}`,
+      `\\\\?\\${drive}\\..\\${back}${leaf}`,
+      `\\\\?\\${back}\\scripts\\.\\check\\brand-new.mjs`,
+      `\\\\.\\${back}\\scripts\\\\check\\brand-new.mjs`,
+      `\\\\.\\UNC\\localhost\\..\\127.0.0.1\\${back[0]}$${back.slice(2)}${leaf}`,
+    ];
+    const foldLeavesAlone = [
+      `\\\\.\\${back}${leaf}`,
+      `\\\\?\\${back}${leaf}`,
+      `\\\\?\\Volume${R4_GUID}\\data\\notes.txt`,
+      `\\\\?\\UNC\\localhost\\${back[0]}$${back.slice(2)}${leaf}`,
+      `${back}${leaf}`,
+      `\\\\localhost\\${back[0]}$${back.slice(2)}${leaf}`,
+    ];
+    const real = swapNamespacedPathForTest((p) => p);
+    const keepsDeviceSpellings = (p) =>
+      /^[\\/]{2}[?.][\\/]/.test(p) ? p : real(p);
+    swapNamespacedPathForTest(keepsDeviceSpellings);
+    try {
+      for (const filePath of foldChanged) {
+        for (const role of R3_ROLES) {
+          assertNameOnly(role, filePath, dir, capPath);
+        }
+      }
+      for (const filePath of foldLeavesAlone) {
+        for (const role of R3_ROLES) {
+          assertStatedOnce(
+            role,
+            filePath,
+            dir,
+            capPath,
+            `${filePath} | role=${JSON.stringify(role)}`,
+          );
+        }
+      }
+    } finally {
+      assert.equal(swapNamespacedPathForTest(real), keepsDeviceSpellings);
+    }
+    // the real function back in place: the fold-changed spellings are local again
+    for (const filePath of foldChanged) {
+      for (const role of R3_ROLES) {
+        assertStatedOnce(
+          role,
+          filePath,
+          dir,
+          capPath,
+          `${filePath} | real function | role=${JSON.stringify(role)}`,
+        );
+      }
+    }
+    assert.equal(swapNamespacedPathForTest(real), real);
+  });
+});
+
+test("(86) HYK-512 slice 0 r4: the fold only ever CLOSES -- a spelling whose received text is not on the list stays denied even when its fold lands on a local name (a remote host that `..` erases again), with nothing stat'ed; round 3 denied all of them", () => {
+  withStatRoot((dir, capPath) => {
+    const back = dir.replace(/\//g, "\\");
+    const rows = [
+      // `..` x2 erases `UNC` and the host: Node opens the drive path below
+      `\\\\.\\UNC\\${R4_HOST}\\..\\..\\${back}\\scripts\\check\\brand-new.mjs`,
+      `\\\\?\\UNC\\${R4_HOST}\\..\\..\\${back}\\scripts\\check\\brand-new.mjs`,
+      // `..` erases the remote host and the next name is this PC
+      `\\\\.\\UNC\\${R4_HOST}\\..\\localhost\\${back[0]}$${back.slice(2)}\\scripts\\check\\brand-new.mjs`,
+      `\\\\?\\UNC\\${R4_HOST}\\..\\127.0.0.1\\${back[0]}$${back.slice(2)}\\scripts\\check\\brand-new.mjs`,
+    ];
+    for (const filePath of rows) {
+      for (const role of R3_ROLES) {
+        assertNameOnly(role, filePath, dir, capPath);
+      }
+    }
+  });
+});
