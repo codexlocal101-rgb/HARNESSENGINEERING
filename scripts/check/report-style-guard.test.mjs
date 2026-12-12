@@ -1,15 +1,17 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { execSync } from "node:child_process";
 import { spawnSync } from "node:child_process";
 import {
+  copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   realpathSync,
   rmSync,
+  writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
@@ -466,5 +468,56 @@ test("(S4) shadow: an unusable log path cannot change the hook result", () => {
       }),
       base,
     );
+  });
+});
+
+test("(S5) shadow: a missing or broken path-identity.mjs next to the hook cannot change the verdict", () => {
+  withStyleShadowRepo((dir, log) => {
+    const filePath = ` ${dir}/templates/x.md`;
+    const base = styleShadowRun({ dir, filePath });
+    const bodies = [
+      null,
+      "export const x = ;",
+      "throw new Error('boom at load');",
+    ];
+    for (const body of bodies) {
+      const sandbox = realpathSync(
+        mkdtempSync(join(tmpdir(), "style-guard-broken-")),
+      );
+      try {
+        const sc = join(sandbox, "scripts", "check");
+        mkdirSync(sc, { recursive: true });
+        for (const f of ["report-style-guard.mjs", "path-normalize.mjs"]) {
+          copyFileSync(join(dirname(STYLE_GUARD_CLI), f), join(sc, f));
+        }
+        if (body !== null) writeFileSync(join(sc, "path-identity.mjs"), body);
+        const env = {
+          ...process.env,
+          GIT_CEILING_DIRECTORIES: join(dir, ".."),
+          [SHADOW_ENV]: log,
+        };
+        const r = spawnSync(
+          process.execPath,
+          [join(sc, "report-style-guard.mjs")],
+          {
+            cwd: dir,
+            input: JSON.stringify({
+              tool_name: "Write",
+              tool_input: { file_path: filePath, content: LEAK_CONTENT },
+            }),
+            encoding: "utf8",
+            env,
+          },
+        );
+        assert.deepEqual(
+          { status: r.status, stdout: r.stdout, stderr: r.stderr },
+          base,
+          String(body),
+        );
+        assert.equal(existsSync(log), false);
+      } finally {
+        rmSync(sandbox, { recursive: true, force: true });
+      }
+    }
   });
 });

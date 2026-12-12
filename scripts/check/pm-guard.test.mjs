@@ -8,15 +8,17 @@ import {
 import { normalizeAbsolute } from "./path-normalize.mjs";
 import { spawnSync } from "node:child_process";
 import {
+  copyFileSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
   rmSync,
   symlinkSync,
+  writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 // HYK-309: every control-room fixture below is derived from the live
@@ -412,5 +414,43 @@ test("(S5) shadow: an unusable log path (a directory / missing folder) cannot ch
       }),
       baseRun,
     );
+  });
+});
+
+test("(S6) shadow: a missing or broken path-identity.mjs next to the hook cannot change the verdict", () => {
+  withPmShadowDirs(({ base, log }) => {
+    const input = { file_path: `${base}/jx/x.md`, content: "x" };
+    const baseRun = pmShadowRun({ toolInput: input });
+    const bodies = [
+      null,
+      "export const x = ;",
+      "throw new Error('boom at load');",
+    ];
+    for (const body of bodies) {
+      const sandbox = mkdtempSync(join(tmpdir(), "pm-guard-broken-"));
+      try {
+        const sc = join(sandbox, "scripts", "check");
+        mkdirSync(sc, { recursive: true });
+        const here = dirname(PM_GUARD_CLI);
+        for (const f of ["pm-guard.mjs", "path-normalize.mjs"]) {
+          copyFileSync(join(here, f), join(sc, f));
+        }
+        if (body !== null) writeFileSync(join(sc, "path-identity.mjs"), body);
+        const env = { ...process.env, HARNESS_ROLE: "PM", [SHADOW_ENV]: log };
+        const r = spawnSync(process.execPath, [join(sc, "pm-guard.mjs")], {
+          input: JSON.stringify({ tool_name: "Write", tool_input: input }),
+          encoding: "utf8",
+          env,
+        });
+        assert.deepEqual(
+          { status: r.status, stdout: r.stdout, stderr: r.stderr },
+          baseRun,
+          String(body),
+        );
+        assert.equal(existsSync(log), false);
+      } finally {
+        rmSync(sandbox, { recursive: true, force: true });
+      }
+    }
   });
 });

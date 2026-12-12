@@ -2268,3 +2268,53 @@ test("(S8) shadow: unset role + hard link to the cap file -> old already denies 
     );
   });
 });
+
+test("(S9) shadow: a missing or broken path-identity.mjs next to the hook cannot change the verdict", () => {
+  shadowRepo((dir, log) => {
+    const input = { file_path: `${dir}/hardlink.md`, content: "x" };
+    const base = shadowRun({ dir, role: "CODER", toolInput: input });
+    const here = dirname(ROLE_GUARD_CLI);
+    const bodies = [
+      null,
+      "export const x = ;",
+      "throw new Error('boom at load');",
+    ];
+    for (const body of bodies) {
+      const sandbox = realpathSync(
+        mkdtempSync(join(tmpdir(), "role-guard-broken-")),
+      );
+      try {
+        const sc = join(sandbox, "scripts", "check");
+        mkdirSync(sc, { recursive: true });
+        for (const f of [
+          "role-guard.mjs",
+          "path-normalize.mjs",
+          "packet-gate.mjs",
+        ]) {
+          copyFileSync(join(here, f), join(sc, f));
+        }
+        if (body !== null) writeFileSync(join(sc, "path-identity.mjs"), body);
+        const env = {
+          ...process.env,
+          GIT_CEILING_DIRECTORIES: join(dir, ".."),
+          HARNESS_ROLE: "CODER",
+          [SHADOW_ENV]: log,
+        };
+        const r = spawnSync(process.execPath, [join(sc, "role-guard.mjs")], {
+          cwd: dir,
+          input: JSON.stringify({ tool_name: "Write", tool_input: input }),
+          encoding: "utf8",
+          env,
+        });
+        assert.deepEqual(
+          { status: r.status, stdout: r.stdout, stderr: r.stderr },
+          base,
+          String(body),
+        );
+        assert.equal(existsSync(log), false);
+      } finally {
+        rmSync(sandbox, { recursive: true, force: true });
+      }
+    }
+  });
+});
