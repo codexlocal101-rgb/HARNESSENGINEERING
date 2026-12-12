@@ -6,6 +6,18 @@ import {
   isControlRoomPath,
 } from "./pm-guard.mjs";
 import { normalizeAbsolute } from "./path-normalize.mjs";
+import { spawnSync } from "node:child_process";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 
 // HYK-309: every control-room fixture below is derived from the live
 // CONTROL_ROOM_ROOT export instead of a second, independently hardcoded
@@ -264,4 +276,141 @@ test("(19) a synthetic root's sibling-name path is still correctly rejected, ind
     `${SYNTHETIC_DRIVE_ROOT}-not-it/file.md`,
   );
   assert.equal(isControlRoomPath(normalized, SYNTHETIC_DRIVE_ROOT), false);
+});
+
+// ---------------------------------------------------------------------------
+// HYK-512 slice 1 (shadow): the pm-guard entry point computes a new
+// location+identity verdict AFTER the old verdict is final, and records only
+// divergences when HARNESS_PATH_SHADOW_LOG is set. Real CLI, synthetic paths
+// and a synthetic log only; the hook result must be identical with and
+// without the shadow.
+// ---------------------------------------------------------------------------
+const PM_GUARD_CLI = fileURLToPath(new URL("./pm-guard.mjs", import.meta.url));
+const SHADOW_ENV = "HARNESS_PATH_SHADOW_LOG";
+const SCRATCH_MARKER = "appdata/local/temp/claude/";
+
+function pmShadowRun({ role = "PM", toolInput, log }) {
+  const env = { ...process.env };
+  delete env.HARNESS_ROLE;
+  delete env[SHADOW_ENV];
+  if (role !== undefined) env.HARNESS_ROLE = role;
+  if (log !== undefined) env[SHADOW_ENV] = log;
+  const r = spawnSync(process.execPath, [PM_GUARD_CLI], {
+    input: JSON.stringify({ tool_name: "Write", tool_input: toolInput }),
+    encoding: "utf8",
+    env,
+  });
+  return { status: r.status, stdout: r.stdout, stderr: r.stderr };
+}
+
+function withPmShadowDirs(fn) {
+  const scratchParent = join(tmpdir(), "claude");
+  mkdirSync(scratchParent, { recursive: true });
+  const base = mkdtempSync(join(scratchParent, "hyk512-pm-"));
+  const other = mkdtempSync(join(tmpdir(), "hyk512-pmo-"));
+  const logDir = mkdtempSync(join(tmpdir(), "hyk512-pml-"));
+  try {
+    symlinkSync(
+      other,
+      join(base, "jx"),
+      process.platform === "win32" ? "junction" : "dir",
+    );
+    return fn({ base, other, log: join(logDir, "shadow.jsonl"), logDir });
+  } finally {
+    rmSync(join(base, "jx"), { recursive: true, force: true });
+    rmSync(base, { recursive: true, force: true });
+    rmSync(other, { recursive: true, force: true });
+    rmSync(logDir, { recursive: true, force: true });
+  }
+}
+
+const pmShadowLines = (log) =>
+  existsSync(log)
+    ? readFileSync(log, "utf8")
+        .split("\n")
+        .filter(Boolean)
+        .map((l) => JSON.parse(l))
+    : [];
+
+test("(S1) shadow: a scratchpad path that is really a junction to elsewhere -> verdict unchanged; divergence line only where the old judgement was allow", () => {
+  withPmShadowDirs(({ base, log }) => {
+    const input = { file_path: `${base}/jx/x.md`, content: "x" };
+    const hasMarker = input.file_path
+      .replace(/\\/g, "/")
+      .toLowerCase()
+      .includes(SCRATCH_MARKER);
+    const baseRun = pmShadowRun({ toolInput: input });
+    const withLog = pmShadowRun({ toolInput: input, log });
+    assert.deepEqual(
+      withLog,
+      baseRun,
+      "exit code, stdout and stderr identical with the shadow on",
+    );
+    const lines = pmShadowLines(log);
+    if (hasMarker) {
+      assert.equal(
+        baseRun.status,
+        0,
+        "old: the scratchpad marker is in the spelled path -> allow",
+      );
+      assert.equal(lines.length, 1);
+      assert.equal(lines[0].guard, "pm");
+      assert.equal(lines[0].role, "PM");
+      assert.equal(lines[0].old, "allow");
+      assert.equal(lines[0].new, "deny");
+      assert.equal(lines[0].new_reason, "outside");
+    } else {
+      assert.equal(
+        baseRun.status,
+        2,
+        "no scratchpad marker in this machine's temp path -> old deny",
+      );
+      assert.equal(lines.length, 0, "old deny = new deny -> nothing recorded");
+    }
+  });
+});
+
+test("(S2) shadow: env unset or empty -> no log file and the same verdict", () => {
+  withPmShadowDirs(({ base, log }) => {
+    const input = { file_path: `${base}/jx/x.md`, content: "x" };
+    const unset = pmShadowRun({ toolInput: input });
+    const empty = pmShadowRun({ toolInput: input, log: "" });
+    assert.deepEqual(empty, unset);
+    assert.equal(existsSync(log), false);
+  });
+});
+
+test("(S3) shadow: same verdict (PM writing a repo-ish path -> deny) -> exit 2 unchanged and NO line", () => {
+  withPmShadowDirs(({ log }) => {
+    const input = { file_path: OTHER_REPO_FILE, content: "x" };
+    const baseRun = pmShadowRun({ toolInput: input });
+    const withLog = pmShadowRun({ toolInput: input, log });
+    assert.equal(baseRun.status, 2);
+    assert.deepEqual(withLog, baseRun);
+    assert.equal(existsSync(log), false);
+  });
+});
+
+test("(S4) shadow: a non-PM role is not regulated by pm-guard -> the shadow does not even run", () => {
+  withPmShadowDirs(({ base, log }) => {
+    const input = { file_path: `${base}/jx/x.md`, content: "x" };
+    const r = pmShadowRun({ role: "CODER", toolInput: input, log });
+    assert.equal(r.status, 0);
+    assert.equal(existsSync(log), false);
+  });
+});
+
+test("(S5) shadow: an unusable log path (a directory / missing folder) cannot change the hook result", () => {
+  withPmShadowDirs(({ base, logDir }) => {
+    const input = { file_path: `${base}/jx/x.md`, content: "x" };
+    const baseRun = pmShadowRun({ toolInput: input });
+    assert.deepEqual(pmShadowRun({ toolInput: input, log: logDir }), baseRun);
+    assert.deepEqual(
+      pmShadowRun({
+        toolInput: input,
+        log: join(logDir, "no", "such", "s.jsonl"),
+      }),
+      baseRun,
+    );
+  });
 });

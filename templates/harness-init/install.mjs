@@ -1093,6 +1093,17 @@ export const ENFORCEMENT_CHECK_FILES = [
   "controlroom-fresh.test.mjs",
   "path-normalize.mjs",
   "path-normalize.test.mjs",
+  // HYK-512 slice 1 (shadow): the write hooks (role-guard, pm-guard,
+  // done-line-write-guard, report-style-guard) load path-identity.mjs lazily
+  // with a dynamic import() inside try/catch, so this list's static-import
+  // closure check cannot see that edge -- it is listed here on purpose so an
+  // installed hook can record shadow lines. path-shadow-report.mjs reads that
+  // log (read-only). A hook copy without path-identity.mjs keeps working
+  // (the shadow just does nothing).
+  "path-identity.mjs",
+  "path-identity.test.mjs",
+  "path-shadow-report.mjs",
+  "path-shadow-report.test.mjs",
   // pm-guard.mjs is NOT copied raw here -- installPmGuard below rewrites
   // its CONTROL_ROOM_ROOT constant for this target first (HYK-309).
   "pm-guard.test.mjs",

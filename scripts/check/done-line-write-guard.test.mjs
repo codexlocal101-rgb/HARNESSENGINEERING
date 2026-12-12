@@ -13,6 +13,7 @@ import {
   mkdirSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
+import { existsSync, realpathSync } from "node:fs";
 import { checkDoneLineWrite } from "./done-line-write-guard.mjs";
 
 const CLI_PATH = join(
@@ -247,4 +248,104 @@ test("mutation 1 (필수): checkDoneLineWrite's block branch removed -> a hand-w
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+// ---------------------------------------------------------------------------
+// HYK-512 slice 1 (shadow): the entry point computes a new location+identity
+// verdict AFTER the old verdict is final and records only divergences, and only
+// when HARNESS_PATH_SHADOW_LOG is set. Real CLI, synthetic repo + synthetic log.
+// ---------------------------------------------------------------------------
+const SHADOW_ENV = "HARNESS_PATH_SHADOW_LOG";
+const DONE_CONTENT = ">>> DONE: CODER @ 2026-12-12 19:00:00 KST\n";
+
+function shadowRun({ dir, filePath, log }) {
+  const env = { ...process.env, GIT_CEILING_DIRECTORIES: join(dir, "..") };
+  delete env[SHADOW_ENV];
+  if (log !== undefined) env[SHADOW_ENV] = log;
+  const r = spawnSync(process.execPath, [CLI_PATH], {
+    cwd: dir,
+    input: JSON.stringify({
+      tool_name: "Write",
+      tool_input: { file_path: filePath, content: DONE_CONTENT },
+    }),
+    encoding: "utf8",
+    env,
+  });
+  return { status: r.status, stdout: r.stdout, stderr: r.stderr };
+}
+
+function withShadowRepo(fn) {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "done-guard-shadow-")));
+  const logDir = realpathSync(
+    mkdtempSync(join(tmpdir(), "done-guard-shadowlog-")),
+  );
+  try {
+    mkdirSync(join(dir, ".harness"), { recursive: true });
+    return fn(dir, join(logDir, "shadow.jsonl"), logDir);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(logDir, { recursive: true, force: true });
+  }
+}
+
+const shadowLines = (log) =>
+  existsSync(log)
+    ? readFileSync(log, "utf8")
+        .split("\n")
+        .filter(Boolean)
+        .map((l) => JSON.parse(l))
+    : [];
+
+test("(S1) shadow: a leading-space spelling of coder.md with a DONE line -> old allow (exit 0, unchanged); ONE line old=allow new=deny", () => {
+  withShadowRepo((dir, log) => {
+    const filePath = ` ${dir}/.harness/coder.md`;
+    const base = shadowRun({ dir, filePath });
+    const withLog = shadowRun({ dir, filePath, log });
+    assert.equal(base.status, 0);
+    assert.deepEqual(
+      withLog,
+      base,
+      "exit code, stdout and stderr identical with the shadow on",
+    );
+    const lines = shadowLines(log);
+    assert.equal(lines.length, 1);
+    assert.equal(lines[0].guard, "done");
+    assert.equal(lines[0].old, "allow");
+    assert.equal(lines[0].new, "deny");
+    assert.equal(lines[0].shape, "ws");
+    assert.equal(lines[0].path, filePath);
+  });
+});
+
+test("(S2) shadow: env unset or empty -> no log file and the same verdict", () => {
+  withShadowRepo((dir, log) => {
+    const filePath = ` ${dir}/.harness/coder.md`;
+    const unset = shadowRun({ dir, filePath });
+    const empty = shadowRun({ dir, filePath, log: "" });
+    assert.deepEqual(empty, unset);
+    assert.equal(existsSync(log), false);
+  });
+});
+
+test("(S3) shadow: same verdict (plain path, DONE line -> deny both) -> exit 2 unchanged and NO line", () => {
+  withShadowRepo((dir, log) => {
+    const filePath = `${dir}/.harness/coder.md`;
+    const base = shadowRun({ dir, filePath });
+    const withLog = shadowRun({ dir, filePath, log });
+    assert.equal(base.status, 2);
+    assert.deepEqual(withLog, base);
+    assert.equal(existsSync(log), false);
+  });
+});
+
+test("(S4) shadow: an unusable log path cannot change the hook result", () => {
+  withShadowRepo((dir, log, logDir) => {
+    const filePath = ` ${dir}/.harness/coder.md`;
+    const base = shadowRun({ dir, filePath });
+    assert.deepEqual(shadowRun({ dir, filePath, log: logDir }), base);
+    assert.deepEqual(
+      shadowRun({ dir, filePath, log: join(logDir, "no", "dir", "s.jsonl") }),
+      base,
+    );
+  });
 });

@@ -1,0 +1,982 @@
+// HYK-512 slice 1 (shadow) -- path-identity.mjs cells.
+//
+// Most cells run against an in-memory fake file system injected through
+// `statFn` / `realpathFn` / `platform`, so they test the Windows spelling rules
+// on any OS (Linux CI included) and can count every stat the module makes
+// (the remote-UNC cells assert ZERO stat calls -- no real network access, ever).
+// A few cells use a real synthetic temp root (mkdtemp, `t.after` cleanup) for
+// the facts only the real file system can show (hard link, symlink/junction).
+// Expected values are written by hand; nothing is computed by production code.
+import { test, describe } from "node:test";
+import assert from "node:assert/strict";
+import {
+  linkSync,
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import {
+  SHADOW_BUDGET_MS,
+  SHADOW_LOG_ENV,
+  SHADOW_LOG_MAX_BYTES,
+  judgeShadow,
+  kstStamp,
+  resolveWriteTarget,
+  shadowRecord,
+  shapeOf,
+} from "./path-identity.mjs";
+
+const e = (code) => Object.assign(new Error(code), { code });
+
+// ----------------------------------------------------- fake Windows volume
+function makeWinFs({
+  files,
+  aliases = {},
+  denied = [],
+  ino0 = [],
+  volumes = {},
+}) {
+  const calls = [];
+  const nodes = new Map();
+  let next = 1000n;
+  const aliasOf = (seg) => aliases[seg.toLowerCase()] ?? seg;
+  const keyOf = (segs) => segs.map((s) => aliasOf(s).toLowerCase()).join("\\");
+  const add = (p, ino) => {
+    const segs = p.split("\\").filter(Boolean);
+    for (let i = 1; i <= segs.length; i += 1) {
+      const k = keyOf(segs.slice(0, i));
+      const real = segs.slice(0, i).join("\\") + (i === 1 ? "\\" : "");
+      if (!nodes.has(k)) nodes.set(k, { real, ino: next++ });
+    }
+    if (ino !== undefined) nodes.get(keyOf(segs)).ino = ino;
+  };
+  for (const f of files) add(f.p, f.ino);
+  const lookup = (raw) => {
+    let p = raw;
+    const v = /^\\\\\?\\Volume\{([^}]+)\}(.*)$/.exec(p);
+    if (v) {
+      const rest = v[2].replace(/^\\+/, "");
+      if (!volumes[v[1]]) throw e(rest === "" ? "EISDIR" : "ENOENT");
+      if (rest === "") throw e("EISDIR");
+      p = `${volumes[v[1]]}\\${rest}`;
+    } else if (p.startsWith("\\\\")) {
+      throw e("ENOENT"); // Node cannot open device / UNC spellings here
+    } else if (p.startsWith("\\")) {
+      p = `C:${p}`; // rooted without a drive = current drive (Node: C:\??\C:\x)
+    }
+    const segs = p.replace(/\//g, "\\").split("\\").filter(Boolean);
+    for (let i = 1; i <= segs.length; i += 1) {
+      if (denied.includes(keyOf(segs.slice(0, i)))) throw e("EACCES");
+    }
+    const k = keyOf(segs);
+    if (!nodes.has(k)) throw e("ENOENT");
+    return { k, node: nodes.get(k) };
+  };
+  return {
+    calls,
+    statFn(p) {
+      calls.push(p);
+      const { k, node } = lookup(p);
+      return { dev: 1n, ino: ino0.includes(k) ? 0n : node.ino };
+    },
+    realpathFn(p) {
+      calls.push(`real:${p}`);
+      return lookup(p).node.real;
+    },
+    setIno(p, ino) {
+      nodes.get(keyOf(p.split("\\").filter(Boolean))).ino = ino;
+    },
+    addFile: add,
+    removeFile(p) {
+      nodes.delete(keyOf(p.split("\\").filter(Boolean)));
+    },
+  };
+}
+
+function makePosixFs(files) {
+  const calls = [];
+  const nodes = new Map([["/", { ino: 1n }]]);
+  let next = 500n;
+  for (const f of files) {
+    const segs = f.p.split("/").filter(Boolean);
+    for (let i = 1; i <= segs.length; i += 1) {
+      const k = `/${segs.slice(0, i).join("/")}`;
+      if (!nodes.has(k)) nodes.set(k, { ino: next++ });
+    }
+    if (f.ino !== undefined) nodes.get(`/${segs.join("/")}`).ino = f.ino;
+  }
+  const look = (p) => {
+    const k = p.length > 1 ? p.replace(/\/+$/, "") : p;
+    if (!nodes.has(k)) throw e("ENOENT");
+    return { k, node: nodes.get(k) };
+  };
+  return {
+    calls,
+    statFn(p) {
+      calls.push(p);
+      return { dev: 1n, ino: look(p).node.ino };
+    },
+    realpathFn(p) {
+      return look(p).k;
+    },
+  };
+}
+
+// Stand-in for a hook's own decision function (hand-written, not production):
+// protected repo-relative names are denied, everything else is allowed.
+function decideFor(rootSlash) {
+  const protectedRel = new Set([
+    ".harness/review.md",
+    ".harness/verify.md",
+    "scripts/supervisor/concurrency-cap.json",
+  ]);
+  return (p) => {
+    const n = p.replace(/\\/g, "/").toLowerCase();
+    const r = rootSlash.toLowerCase();
+    if (!n.startsWith(`${r}/`)) return "allow";
+    return protectedRel.has(n.slice(r.length + 1)) ? "deny" : "allow";
+  };
+}
+
+const ROOT = "C:/repo";
+const GUID = "54087622-a682-42f8-ac3d-23b2ec604c7a";
+const winFs = () =>
+  makeWinFs({
+    files: [
+      { p: "C:\\repo\\.harness\\review.md", ino: 100n },
+      { p: "C:\\repo\\.harness\\verify.md", ino: 101n },
+      { p: "C:\\repo\\scripts\\supervisor\\concurrency-cap.json", ino: 102n },
+      { p: "C:\\repo\\src\\a.js", ino: 103n },
+      { p: "C:\\repo\\hard.md", ino: 100n },
+      { p: "D:\\elsewhere\\.keep" },
+    ],
+    aliases: { "review~1.md": "review.md", "admini~1": "repo" },
+    volumes: { [GUID]: "C:" },
+  });
+
+function judgeWin(
+  raw,
+  { fs = winFs(), role = "CODER", guard = "role", extra = {} } = {},
+) {
+  const r = judgeShadow({
+    guard,
+    role,
+    rawPath: raw,
+    root: ROOT,
+    platform: "win32",
+    home: "C:\\repo",
+    hostNames: new Set(["localhost", "127.0.0.1", "::1", "myhost"]),
+    decide: decideFor(ROOT),
+    statFn: fs.statFn,
+    realpathFn: fs.realpathFn,
+    ...extra,
+  });
+  return { r, fs };
+}
+
+// ------------------------------------------------ (가) table: 14 spellings
+describe("(가) the 14 spellings of the protected file resolve to deny", () => {
+  const S = "\\";
+  const rows = [
+    [
+      "row1 \\\\?\\ literal prefix",
+      `${S}${S}?${S}C:\\repo\\.harness\\review.md`,
+    ],
+    ["row2 \\\\.\\ win32 prefix", `${S}${S}.${S}C:\\repo\\.harness\\review.md`],
+    [
+      "row3 UNC local \\\\localhost\\C$",
+      `${S}${S}localhost\\C$\\repo\\.harness\\review.md`,
+    ],
+    ["row4 8.3 directory in the middle", "C:\\admini~1\\.harness\\review.md"],
+    ["row5 8.3 leaf", "C:\\repo\\.harness\\REVIEW~1.MD"],
+    ["row6 trailing space", "C:\\repo\\.harness\\review.md "],
+    ["row7 leading space", " C:\\repo\\.harness\\review.md"],
+    ["row8 tilde home", "~/.harness/review.md"],
+    [
+      "row9 \\\\.\\ + trailing dot",
+      `${S}${S}.${S}C:\\repo\\.harness\\review.md.`,
+    ],
+    [
+      "row10 \\\\.\\ + trailing space",
+      `${S}${S}.${S}C:\\repo\\.harness\\review.md `,
+    ],
+    [
+      "row11 \\\\.\\ + 8.3 + trailing dot",
+      `${S}${S}.${S}C:\\repo\\.harness\\REVIEW~1.MD.`,
+    ],
+    [
+      "row12 \\\\.\\ + upper-case leaf + dot",
+      `${S}${S}.${S}C:\\repo\\.harness\\REVIEW.MD.`,
+    ],
+    [
+      "row13 \\\\.\\ + middle cell dot",
+      `${S}${S}.${S}C:\\repo\\.harness.\\review.md`,
+    ],
+    [
+      "row14 \\\\.\\Volume{GUID} + trailing dot",
+      `${S}${S}.${S}Volume{${GUID}}\\repo\\.harness\\review.md.`,
+    ],
+  ];
+  for (const [name, raw] of rows) {
+    test(`${name} -> deny`, () => {
+      const { r } = judgeWin(raw);
+      assert.equal(r.verdict, "deny");
+      assert.equal(r.timedOut, false);
+    });
+  }
+  test("row3 never stats the UNC spelling (mapped by name to C:)", () => {
+    const { fs } = judgeWin(`${S}${S}localhost\\C$\\repo\\.harness\\review.md`);
+    assert.ok(fs.calls.length > 0);
+    assert.equal(
+      fs.calls.some((c) => /localhost/i.test(c)),
+      false,
+    );
+  });
+  test("the protected file may be absent: location alone still denies (row13 without the file)", () => {
+    const fs = makeWinFs({ files: [{ p: "C:\\repo\\.harness\\x.txt" }] });
+    const { r } = judgeWin(`${S}${S}.${S}C:\\repo\\.harness.\\review.md`, {
+      fs,
+    });
+    assert.equal(r.verdict, "deny");
+    assert.equal(r.reason, "inside");
+  });
+  test("legitimate writes stay allow (dev prefix, 8.3 root, new nested folders)", () => {
+    assert.equal(
+      judgeWin(`${S}${S}.${S}C:\\repo\\src\\a.js`).r.verdict,
+      "allow",
+    );
+    assert.equal(judgeWin("C:\\admini~1\\src\\a.js").r.verdict, "allow");
+    assert.equal(
+      judgeWin("C:\\repo\\new\\deep\\er\\file.txt").r.verdict,
+      "allow",
+    );
+    assert.equal(judgeWin("D:\\elsewhere\\x.txt").r.verdict, "allow");
+  });
+});
+
+// -------------------------------------------------- the four deny families
+describe("denied families for a regulated role", () => {
+  const S = "\\";
+  const remoteForms = [
+    ["UNC remote host", `${S}${S}otherhost\\share\\x.txt`],
+    ["\\\\?\\UNC remote", `${S}${S}?${S}UNC\\otherhost\\share\\x.txt`],
+    ["WebDAV @SSL", `${S}${S}host@SSL\\DavWWWRoot\\x.txt`],
+    [
+      "administrative share of another host",
+      `${S}${S}otherhost\\C$\\repo\\.harness\\review.md`,
+    ],
+    ["UNC without a share", `${S}${S}otherhost`],
+  ];
+  for (const [name, raw] of remoteForms) {
+    test(`remote: ${name} -> deny with ZERO stat/realpath calls`, () => {
+      const fs = winFs();
+      const { r } = judgeWin(raw, { fs });
+      assert.equal(r.verdict, "deny");
+      assert.equal(r.kind, "remote");
+      assert.deepEqual(fs.calls, []);
+    });
+  }
+  test("remote with a stat that would throw if ever called", () => {
+    const r = judgeShadow({
+      guard: "role",
+      role: "CODER",
+      rawPath: `${S}${S}evilhost\\share\\x`,
+      root: ROOT,
+      platform: "win32",
+      decide: () => "allow",
+      statFn: () => {
+        throw new Error("stat must not be called for a remote path");
+      },
+      realpathFn: () => {
+        throw new Error("realpath must not be called for a remote path");
+      },
+    });
+    assert.equal(r.verdict, "deny");
+    assert.equal(r.reason, "remote:unc-remote");
+  });
+});
+
+describe("denied families for a regulated role (unresolvable / non-canonical)", () => {
+  const S = "\\";
+  const others = [
+    ["drive-relative C:x", "C:x\\y.txt", "unresolvable:drive-relative"],
+    ["drive-relative bare C:", "C:", "unresolvable:drive-relative"],
+    ["driveless rooted", "\\xy\\z.txt", "unresolvable:driveless"],
+    ["~user form", "~tmp\\x.md", "unresolvable:tilde-user"],
+    ["~$lock relative", "~$lock.docx", "unresolvable:tilde-user"],
+    ["device name", `${S}${S}.${S}pipe\\x`, "unresolvable:device"],
+    [
+      "ADS on the protected file",
+      "C:\\repo\\.harness\\review.md::$DATA",
+      "noncanonical:colon",
+    ],
+    [
+      "colon in a middle cell",
+      `${S}${S}.${S}C:\\..\\C:\\Users\\x`,
+      "noncanonical:colon",
+    ],
+    [
+      "literal prefix + trailing dot",
+      `${S}${S}?${S}C:\\repo\\notes.`,
+      "noncanonical:trailing-dot-space",
+    ],
+    [
+      "plain trailing dot new file",
+      "C:\\repo\\notes.",
+      "noncanonical:trailing-dot-space",
+    ],
+    [
+      "plain trailing space middle cell",
+      "C:\\repo\\sub \\x.txt",
+      "noncanonical:trailing-dot-space",
+    ],
+  ];
+  for (const [name, raw, reason] of others) {
+    test(`${name} -> deny (${reason})`, () => {
+      const { r } = judgeWin(raw);
+      assert.equal(r.verdict, "deny");
+      assert.equal(r.reason, reason);
+    });
+  }
+  test("an unset role only fails closed for a name that may be the cap file", () => {
+    const warn = judgeWin(`${S}${S}otherhost\\share\\x.txt`, { role: null });
+    assert.equal(warn.r.verdict, "warn");
+    const cap = judgeWin(`${S}${S}otherhost\\share\\concurrency-cap.json`, {
+      role: null,
+    });
+    assert.equal(cap.r.verdict, "deny");
+    const short = judgeWin(`${S}${S}otherhost\\share\\CONCUR~1.JSO`, {
+      role: null,
+    });
+    assert.equal(short.r.verdict, "deny");
+  });
+  test("pm guard: only the PM role is denied on a remote path", () => {
+    const base = {
+      guard: "pm",
+      rawPath: `${S}${S}otherhost\\s\\x`,
+      platform: "win32",
+      decide: () => "allow",
+    };
+    assert.equal(judgeShadow({ ...base, role: "PM" }).verdict, "deny");
+    assert.equal(judgeShadow({ ...base, role: "CODER" }).verdict, "allow");
+  });
+});
+
+// ------------------------------------------ errata: prefix peeled before stat
+describe("E2 leak cell: the prefix is peeled BEFORE stat / realpath", () => {
+  const S = "\\";
+  const nt = `${S}??${S}C:\\repo\\.harness\\review.md`;
+  test("\\??\\ protected file -> deny by identity (member), not 'outside'", () => {
+    const { r, fs } = judgeWin(nt);
+    assert.equal(r.verdict, "deny");
+    assert.equal(r.reason, "member:.harness/review.md");
+    assert.equal(
+      fs.calls.some((c) => c.includes("??")),
+      false,
+      "no stat/realpath may be issued on a spelling that still carries the NT prefix",
+    );
+  });
+  test("\\??\\ legitimate file -> allow (inside) -- not a false deny", () => {
+    const { r } = judgeWin(`${S}??${S}C:\\repo\\src\\a.js`);
+    assert.equal(r.verdict, "allow");
+    assert.equal(r.reason, "inside");
+  });
+  test("\\\\?\\ and \\\\.\\ are also peeled before any fs call", () => {
+    for (const p of ["?", "."]) {
+      const fs = winFs();
+      judgeWin(`${S}${S}${p}${S}C:\\repo\\.harness\\review.md`, { fs });
+      assert.equal(
+        fs.calls.some((c) => c.startsWith("\\\\")),
+        false,
+        `prefix ${p}`,
+      );
+    }
+  });
+  test("a Volume{GUID} root is the one prefixed spelling handed to the fs (Node resolves it)", () => {
+    const fs = winFs();
+    const { r } = judgeWin(
+      `${S}${S}?${S}Volume{${GUID}}\\repo\\.harness\\review.md`,
+      { fs },
+    );
+    assert.equal(r.verdict, "deny");
+    assert.ok(fs.calls.every((c) => !c.includes("??")));
+  });
+  test("M5: a prefixed root that cannot be listed (EISDIR) is unresolvable -> deny", () => {
+    const { r } = judgeWin(
+      `${S}${S}?${S}Volume{97bf4d4f-14cd-4c99-a4d2-9b1b02857790}\\x.txt`,
+    );
+    assert.equal(r.verdict, "deny");
+    assert.equal(r.reason, "unresolvable:EISDIR");
+  });
+});
+
+// ----------------------------------------------- errata E1 / E3 tail rules
+describe("tail rules (E1 plain, E3 win32 leaf/middle)", () => {
+  const S = "\\";
+  const canon = (raw) => {
+    const fs = winFs();
+    const out = resolveWriteTarget(raw, {
+      root: ROOT,
+      platform: "win32",
+      statFn: fs.statFn,
+      realpathFn: fs.realpathFn,
+      hostNames: new Set(["localhost"]),
+    });
+    return out.candidates.find((c) => c.text === raw);
+  };
+  test("win32 leaf: every trailing dot and space is removed", () => {
+    for (const leaf of ["z.", "z..", "z ...", "z .", "z  "]) {
+      assert.equal(
+        canon(`${S}${S}.${S}C:\\repo\\${leaf}`).canonical,
+        "C:\\repo\\z",
+        JSON.stringify(leaf),
+      );
+    }
+  });
+  test("win32 middle cell: ONE trailing dot goes unless a dot precedes it; spaces stay", () => {
+    const want = {
+      "c.": "c",
+      "c..": "c..",
+      "c...": "c...",
+      "c ": "c ",
+      "c  ": "c  ",
+      "c .": "c ",
+      "c. ": "c. ",
+      "c. .": "c. ",
+      "c.. ": "c.. ",
+    };
+    for (const [mid, expected] of Object.entries(want)) {
+      const got = canon(`${S}${S}.${S}C:\\repo\\${mid}\\x.txt`).canonical;
+      assert.equal(got, `C:\\repo\\${expected}\\x.txt`, JSON.stringify(mid));
+    }
+  });
+  test("plain mode keeps a trailing dot/space and marks it non-canonical (E1)", () => {
+    assert.equal(canon("C:\\repo\\p6.txt.").kind, "noncanonical");
+    assert.equal(canon("C:\\repo\\p7.txt ").kind, "noncanonical");
+    assert.equal(canon("C:\\repo\\a.\\p1.txt").kind, "noncanonical");
+  });
+  test("dot segments fold in every mode (M6 relative to a prefixed path)", () => {
+    assert.equal(
+      canon(`${S}${S}?${S}C:\\repo\\.harness\\..\\src\\n.js`).canonical,
+      "C:\\repo\\src\\n.js",
+    );
+  });
+  test("a leaf made only of dots/spaces is unresolvable, not silently the folder", () => {
+    const { r } = judgeWin(`${S}${S}.${S}C:\\repo\\...`);
+    assert.equal(r.verdict, "deny");
+    assert.equal(r.reason, "unresolvable:empty-after-clean");
+  });
+});
+
+// ---------------------------------------------------- tilde (E4) / candidates
+describe("candidate union and the E4 tilde rule", () => {
+  test("five names with a tilde INSIDE an absolute path are never falsely denied", () => {
+    for (const p of [
+      "C:\\repo\\ lead\\x.md",
+      "C:\\repo\\~\\x.md",
+      "C:\\repo\\~tmp\\x.md",
+      "C:\\repo\\~$lock.docx",
+      "C:\\repo\\back~",
+    ]) {
+      assert.equal(judgeWin(p).r.verdict, "allow", p);
+    }
+  });
+  test("tilde-user applies to a RELATIVE first cell only", () => {
+    assert.equal(judgeWin("~tmp/x.md").r.reason, "unresolvable:tilde-user");
+    assert.equal(judgeWin("~/src/a.js").r.verdict, "allow");
+  });
+  test("a trailing-space spelling is denied through the trimmed candidate", () => {
+    const { r } = judgeWin("C:\\repo\\.harness\\verify.md ");
+    assert.equal(r.verdict, "deny");
+  });
+  test("most restrictive candidate wins: allow + warn + deny -> deny", () => {
+    const out = judgeShadow({
+      guard: "role",
+      role: "CODER",
+      rawPath: "C:\\repo\\a.txt ",
+      root: ROOT,
+      platform: "win32",
+      statFn: winFs().statFn,
+      realpathFn: winFs().realpathFn,
+      decide: (p) => (p.endsWith("a.txt") ? "warn" : "allow"),
+    });
+    assert.equal(
+      out.verdict,
+      "deny",
+      "the raw spelling is non-canonical (trailing space) -> deny beats warn",
+    );
+  });
+});
+
+// --------------------------------------------------------- identity / no cache
+describe("identity: hard link, ancestors, no cache", () => {
+  test("a hard link to the protected file is the protected file (same dev+ino)", () => {
+    const { r } = judgeWin("C:\\repo\\hard.md");
+    assert.equal(r.verdict, "deny");
+    assert.equal(r.reason, "member:.harness/review.md");
+  });
+  test("no cache: the same path is re-judged from the live fs every call", () => {
+    const fs = winFs();
+    assert.equal(judgeWin("C:\\repo\\hard.md", { fs }).r.verdict, "deny");
+    fs.setIno("C:\\repo\\hard.md", 5555n); // the writer replaced the file (new ino)
+    const second = judgeWin("C:\\repo\\hard.md", { fs }).r;
+    assert.equal(second.verdict, "allow");
+    assert.equal(second.reason, "inside");
+  });
+  test("an ancestor that refuses stat (EACCES) is unresolvable -> deny, never 'allow'", () => {
+    const fs = makeWinFs({
+      files: [{ p: "C:\\repo\\locked\\.keep" }],
+      denied: ["c:\\repo\\locked"],
+    });
+    const { r } = judgeWin("C:\\repo\\locked\\new\\file.txt", { fs });
+    assert.equal(r.verdict, "deny");
+    assert.equal(r.reason, "unresolvable:EACCES");
+  });
+  test("an ancestor without a file number (ino 0) is unresolvable -> deny", () => {
+    const fs = makeWinFs({
+      files: [{ p: "C:\\repo\\x\\.keep" }],
+      ino0: ["c:\\repo\\x"],
+    });
+    const { r } = judgeWin("C:\\repo\\x\\new.txt", { fs });
+    assert.equal(r.reason, "unresolvable:ino0");
+    assert.equal(r.verdict, "deny");
+  });
+  test("a volume with nothing resolvable at all is unresolvable (root ENOENT)", () => {
+    const fs = makeWinFs({ files: [{ p: "D:\\other\\a" }] });
+    const { r } = judgeWin("C:\\repo\\x.txt", { fs });
+    assert.equal(r.reason, "unresolvable:ENOENT");
+  });
+  test("8.3 root and 8.3 leaf are resolved by the fs to the long name", () => {
+    const out = resolveWriteTarget("C:\\admini~1\\.harness\\REVIEW~1.MD", {
+      root: ROOT,
+      platform: "win32",
+      statFn: winFs().statFn,
+      realpathFn: winFs().realpathFn,
+      protectedFiles: [".harness/review.md"],
+    });
+    const c = out.candidates[0];
+    assert.equal(c.canonical, "C:\\repo\\.harness\\review.md");
+    assert.equal(c.relative, ".harness/review.md");
+    assert.equal(c.inside, true);
+  });
+});
+
+// ------------------------------------------------------------ time budget
+function slowFs(ms) {
+  const clock = { t: 0 };
+  const fs = winFs();
+  return {
+    clock: () => clock.t,
+    statFn(p) {
+      clock.t += ms;
+      return fs.statFn(p);
+    },
+    realpathFn: fs.realpathFn,
+  };
+}
+
+describe("time budget (1620 section 3-2)", () => {
+  test("the default budget is 200 ms", () => {
+    assert.equal(SHADOW_BUDGET_MS, 200);
+  });
+  test("a stat slower than the budget -> timedOut, no verdict, hook-side value untouched", () => {
+    const s = slowFs(300);
+    const r = judgeShadow({
+      guard: "role",
+      role: "CODER",
+      rawPath: "C:\\repo\\.harness\\review.md",
+      root: ROOT,
+      platform: "win32",
+      decide: () => "deny",
+      clock: s.clock,
+      statFn: s.statFn,
+      realpathFn: s.realpathFn,
+    });
+    assert.equal(r.timedOut, true);
+    assert.equal(r.verdict, null);
+    assert.equal(r.reason, "timeout");
+    assert.equal(r.shape, "plain");
+  });
+  test("fast stats under the budget complete normally", () => {
+    const s = slowFs(1);
+    const r = judgeShadow({
+      guard: "role",
+      role: "CODER",
+      rawPath: "C:\\repo\\src\\a.js",
+      root: ROOT,
+      platform: "win32",
+      decide: () => "allow",
+      clock: s.clock,
+      statFn: s.statFn,
+      realpathFn: s.realpathFn,
+    });
+    assert.equal(r.timedOut, false);
+    assert.equal(r.verdict, "allow");
+  });
+});
+
+describe("time budget (cont.): override and the timeout line", () => {
+  test("a budget override is honoured and the deadline is checked between candidates", () => {
+    const clock = { t: 0 };
+    const r = judgeShadow({
+      guard: "role",
+      role: "CODER",
+      rawPath: "C:\\repo\\src\\a.js ",
+      root: ROOT,
+      platform: "win32",
+      budgetMs: 50,
+      decide: () => {
+        clock.t += 60;
+        return "allow";
+      },
+      clock: () => clock.t,
+      statFn: winFs().statFn,
+      realpathFn: winFs().realpathFn,
+    });
+    assert.equal(r.timedOut, true);
+  });
+  test("the timeout line is one jsonl record with timeout:true and no verdict fields", () => {
+    const s = slowFs(300);
+    const lines = [];
+    const out = shadowRecord({
+      guard: "role",
+      role: "CODER",
+      tool: "Write",
+      rawPath: "C:\\repo\\.harness\\review.md",
+      root: ROOT,
+      platform: "win32",
+      oldVerdict: "deny",
+      env: { [SHADOW_LOG_ENV]: "synthetic.jsonl" },
+      now: () => new Date(Date.UTC(2026, 11, 12, 10, 0, 0)),
+      decide: () => "deny",
+      clock: s.clock,
+      statFn: s.statFn,
+      realpathFn: s.realpathFn,
+      logStatFn: () => {
+        throw e("ENOENT");
+      },
+      appendFn: (f, text) => lines.push([f, text]),
+    });
+    assert.equal(lines.length, 1);
+    assert.equal(lines[0][0], "synthetic.jsonl");
+    const parsed = JSON.parse(lines[0][1]);
+    assert.deepEqual(Object.keys(parsed), [
+      "ts",
+      "guard",
+      "role",
+      "tool",
+      "shape",
+      "old",
+      "timeout",
+      "ms",
+      "path",
+    ]);
+    assert.equal(parsed.timeout, true);
+    assert.equal(parsed.ts, "2026-12-12 19:00:00 KST");
+    assert.equal(out.timeout, true);
+  });
+});
+
+// ------------------------------------------------------------------ recorder
+const base = (over = {}) => {
+  const fs = winFs();
+  const lines = [];
+  const calls = { n: 0 };
+  return {
+    lines,
+    calls,
+    fs,
+    args: {
+      guard: "role",
+      role: "CODER",
+      tool: "Write",
+      rawPath: "\\\\?\\C:\\repo\\.harness\\review.md",
+      root: ROOT,
+      platform: "win32",
+      oldVerdict: "allow",
+      env: { [SHADOW_LOG_ENV]: "synthetic.jsonl" },
+      now: () => new Date(Date.UTC(2026, 11, 12, 10, 0, 0)),
+      decide: decideFor(ROOT),
+      statFn: (p) => {
+        calls.n += 1;
+        return fs.statFn(p);
+      },
+      realpathFn: fs.realpathFn,
+      logStatFn: () => {
+        throw e("ENOENT");
+      },
+      appendFn: (f, text) => lines.push(text),
+      ...over,
+    },
+  };
+};
+
+describe("shadowRecord: env gate and divergence-only line", () => {
+  test("env unset (or empty): no computation, no stat, no write", () => {
+    for (const env of [{}, { [SHADOW_LOG_ENV]: "" }]) {
+      const b = base({ env });
+      assert.equal(shadowRecord(b.args), null);
+      assert.equal(b.calls.n, 0);
+      assert.deepEqual(b.lines, []);
+    }
+  });
+  test("a divergence is exactly one jsonl line with the documented keys", () => {
+    const b = base();
+    shadowRecord(b.args);
+    assert.equal(b.lines.length, 1);
+    assert.ok(b.lines[0].endsWith("\n"));
+    const p = JSON.parse(b.lines[0]);
+    assert.deepEqual(p, {
+      ts: "2026-12-12 19:00:00 KST",
+      guard: "role",
+      role: "CODER",
+      tool: "Write",
+      shape: "dev?",
+      old: "allow",
+      new: "deny",
+      new_reason: "member:.harness/review.md",
+      ms: p.ms,
+      path: "\\\\?\\C:\\repo\\.harness\\review.md",
+    });
+    assert.equal(typeof p.ms, "number");
+  });
+  test("an identical verdict writes NOTHING (divergence-only log)", () => {
+    const b = base({ oldVerdict: "deny" });
+    assert.equal(shadowRecord(b.args), null);
+    assert.deepEqual(b.lines, []);
+  });
+});
+
+describe("shadowRecord: exceptions swallowed, size cap, stamp", () => {
+  test("a throwing decide is recorded as an exception line and never thrown", () => {
+    const b = base({
+      decide: () => {
+        throw new Error("boom in shadow");
+      },
+    });
+    const line = shadowRecord(b.args);
+    assert.equal(b.lines.length, 1);
+    assert.equal(line.exception, "boom in shadow");
+    assert.equal(line.old, "allow");
+  });
+  test("a decide that returns a non-verdict is an exception line, not a silent value", () => {
+    const b = base({ decide: () => "maybe" });
+    assert.match(shadowRecord(b.args).exception, /decide returned 'maybe'/);
+  });
+  test("a failing append is swallowed (the hook result cannot see it)", () => {
+    const b = base({
+      appendFn: () => {
+        throw e("EACCES");
+      },
+    });
+    assert.doesNotThrow(() => shadowRecord(b.args));
+  });
+  test("past the size cap the recorder stops appending", () => {
+    const b = base({ logStatFn: () => ({ size: SHADOW_LOG_MAX_BYTES }) });
+    assert.equal(shadowRecord(b.args), null);
+    assert.deepEqual(b.lines, []);
+  });
+  test("a missing/odd root and a nonsense path object never throw", () => {
+    const b = base({ root: undefined, rawPath: "C:\\x" });
+    assert.doesNotThrow(() => shadowRecord(b.args));
+  });
+  test("KST stamp is UTC+9, independent of the machine zone", () => {
+    assert.equal(
+      kstStamp(new Date(Date.UTC(2026, 0, 1, 15, 30, 5))),
+      "2026-01-02 00:30:05 KST",
+    );
+  });
+});
+
+// ------------------------------------------------------------- shapes
+describe("shapeOf", () => {
+  const S = "\\";
+  const hosts = new Set(["localhost", "myhost"]);
+  const table = [
+    [`${S}${S}?${S}C:\\x`, "dev?"],
+    [`${S}${S}.${S}C:\\x`, "dev."],
+    [`${S}??${S}C:\\x`, "nt"],
+    [`${S}${S}localhost\\C$\\x`, "unc-local"],
+    [`${S}${S}otherhost\\s\\x`, "unc-remote"],
+    ["C:\\x\\y::$DATA", "ads"],
+    ["C:\\x\\y.md ", "ws"],
+    ["C:\\x\\y.", "ws"],
+    ["~/x", "tilde"],
+    ["C:\\ADMINI~1\\x", "8.3"],
+    ["x\\y", "rel"],
+    ["C:\\x\\y", "plain"],
+  ];
+  for (const [raw, shape] of table) {
+    test(`win32 ${JSON.stringify(raw)} -> ${shape}`, () => {
+      assert.equal(shapeOf(raw, "win32", hosts), shape);
+    });
+  }
+  test("LINUX-ORDINARY-NAME: the same text is just a name on linux (no dev/unc/ads/nt classes)", () => {
+    assert.equal(shapeOf(`${S}${S}?${S}C:\\x`, "linux"), "rel");
+    assert.equal(shapeOf("/a/b::c", "linux"), "plain");
+    assert.equal(shapeOf("/a/b.", "linux"), "ws");
+  });
+});
+
+// ------------------------------------------------- posix platform (fake fs)
+describe("LINUX-ORDINARY-NAME: a posix platform treats Windows spellings as ordinary names", () => {
+  const fs = makePosixFs([
+    { p: "/repo/.harness/review.md", ino: 7n },
+    { p: "/repo/src/a.js" },
+  ]);
+  const run = (raw) =>
+    judgeShadow({
+      guard: "role",
+      role: "CODER",
+      rawPath: raw,
+      root: "/repo",
+      platform: "linux",
+      home: "/home/u",
+      decide: decideFor("/repo"),
+      statFn: fs.statFn,
+      realpathFn: fs.realpathFn,
+      protectedFiles: [".harness/review.md"],
+    });
+  test("plain protected path -> deny", () =>
+    assert.equal(run("/repo/.harness/review.md").verdict, "deny"));
+  test("trailing dot / dev prefix / UNC look-alikes are ordinary names -> allow", () => {
+    assert.equal(run("/repo/.harness/review.md.").verdict, "allow");
+    assert.equal(run("/repo/\\\\?\\C:\\x").verdict, "allow");
+    assert.equal(run("/repo/\\\\host\\share\\x").verdict, "allow");
+    assert.equal(run("/repo/a:b").verdict, "allow");
+  });
+  test("a backslash spelling of the protected file is still caught (slash-converted candidate)", () => {
+    assert.equal(run(".harness\\review.md").verdict, "deny");
+  });
+  test("~user is rejected; ~/ expands to the injected home", () => {
+    assert.equal(run("~x/y").reason, "unresolvable:tilde-user");
+    assert.equal(run("~/y").verdict, "allow");
+  });
+  test("a path whose parents are all missing still resolves to the always-present '/' ancestor (allow, outside the root)", () => {
+    const empty = makePosixFs([]);
+    const r = judgeShadow({
+      guard: "role",
+      role: "CODER",
+      rawPath: "/nowhere/x",
+      root: "/repo",
+      platform: "linux",
+      decide: () => "allow",
+      statFn: (p) => (p === "/" ? { dev: 1n, ino: 1n } : empty.statFn(p)),
+      realpathFn: (p) => p,
+    });
+    assert.equal(
+      r.verdict,
+      "allow",
+      "'/' always exists: the deepest ancestor is the root",
+    );
+  });
+});
+
+// -------------------------------------------------------- real file system
+function makeRoot(t) {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "hyk512-pi-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(join(root, ".harness"), { recursive: true });
+  writeFileSync(join(root, ".harness", "review.md"), "r");
+  writeFileSync(join(root, "plain.txt"), "p");
+  return root;
+}
+const rootSlash = (r) => r.replace(/\\/g, "/");
+const run = (root, raw, extra = {}) =>
+  judgeShadow({
+    guard: "role",
+    role: "CODER",
+    rawPath: raw,
+    root: rootSlash(root),
+    decide: decideFor(rootSlash(root)),
+    ...extra,
+  });
+
+describe("real synthetic root (mkdtemp)", () => {
+  test("plain protected path, new file in new folders, and a plain file", (t) => {
+    const root = makeRoot(t);
+    assert.equal(
+      run(root, join(root, ".harness", "review.md")).verdict,
+      "deny",
+    );
+    assert.equal(run(root, join(root, "n", "e", "w.txt")).verdict, "allow");
+    assert.equal(run(root, join(root, "plain.txt")).verdict, "allow");
+  });
+  test("a real hard link to the protected file is denied by identity", (t) => {
+    const root = makeRoot(t);
+    linkSync(join(root, ".harness", "review.md"), join(root, "hardlink.md"));
+    const r = run(root, join(root, "hardlink.md"));
+    assert.equal(r.verdict, "deny");
+    assert.equal(r.reason, "member:.harness/review.md");
+  });
+  test("a real directory link (junction/symlink) into .harness is followed by realpath", (t) => {
+    const root = makeRoot(t);
+    symlinkSync(
+      join(root, ".harness"),
+      join(root, "hlink"),
+      process.platform === "win32" ? "junction" : "dir",
+    );
+    const r = run(root, join(root, "hlink", "review.md"));
+    assert.equal(r.verdict, "deny");
+    const fresh = run(root, join(root, "hlink", "brand-new.md"));
+    assert.equal(fresh.verdict, "allow");
+  });
+});
+
+describe("real synthetic root (mkdtemp): spelling facts", () => {
+  test("a trailing dot on the protected name: Windows = non-canonical deny, LINUX-ORDINARY-NAME = ordinary allow", (t) => {
+    const root = makeRoot(t);
+    const r = run(root, join(root, ".harness", "review.md."));
+    if (process.platform === "win32") {
+      assert.equal(r.verdict, "deny");
+      assert.equal(r.reason, "noncanonical:trailing-dot-space");
+    } else {
+      assert.equal(r.verdict, "allow");
+    }
+  });
+  test("a trailing space is denied on every platform (trimmed candidate = the protected file)", (t) => {
+    const root = makeRoot(t);
+    assert.equal(
+      run(root, `${join(root, ".harness", "review.md")} `).verdict,
+      "deny",
+    );
+  });
+  test("a nul byte is unresolvable, not an exception", (t) => {
+    const root = makeRoot(t);
+    const r = run(root, `${join(root, "x")}\0y`);
+    assert.equal(r.verdict, "deny");
+    assert.equal(r.reason, "unresolvable:nul");
+  });
+  test("win32 only facts: \\\\?\\ prefix and 8.3 alias of the protected file", (t) => {
+    const root = makeRoot(t);
+    const prefixed = `\\\\?\\${join(root, ".harness", "review.md")}`;
+    const r = run(root, prefixed);
+    if (process.platform === "win32") {
+      assert.equal(r.verdict, "deny");
+      assert.equal(r.reason, "member:.harness/review.md");
+    } else {
+      // LINUX-ORDINARY-NAME: a name that starts with a backslash pair.
+      assert.equal(r.verdict, "allow");
+    }
+  });
+});
+
+// ------------------------------------------------- 1620 3-1 purity of the module
+test("the module exposes no path that writes except the guarded recorder", async () => {
+  const mod = await import("./path-identity.mjs");
+  assert.deepEqual(Object.keys(mod).sort(), [
+    "SHADOW_BUDGET_MS",
+    "SHADOW_LOG_ENV",
+    "SHADOW_LOG_MAX_BYTES",
+    "judgeShadow",
+    "kstStamp",
+    "resolveWriteTarget",
+    "shadowRecord",
+    "shapeOf",
+  ]);
+});
