@@ -210,12 +210,44 @@ function realpathOrNull(p) {
 // (`dev` or `ino` is 0): the caller falls back to the name judgement below.
 function fileIdentity(p) {
   try {
-    const s = statSync(p, { bigint: true });
+    const s = statImpl(p, { bigint: true });
     if (s.dev === 0n || s.ino === 0n) return null;
     return { dev: s.dev, ino: s.ino };
   } catch {
     return null;
   }
+}
+
+// HYK-512 slice 0: the stat function used by fileIdentity. The default is
+// node's statSync. The only way to replace it is this exported function, which
+// a test imports and calls in-process; the hook CLI, its stdin and the
+// environment cannot reach it (no env switch, by design).
+let statImpl = statSync;
+export function swapStatForTest(fn) {
+  const previous = statImpl;
+  statImpl = fn;
+  return previous;
+}
+
+// HYK-512 slice 0: true when `p` is a REMOTE UNC spelling -- `\\host\share...`,
+// `//host/share...`, `\\?\UNC\host\share...` or `\\.\UNC\host\share...` whose
+// host is not this machine (same reading of the spelling as peelPathAlias and
+// the same isLocalHost; decided on the name alone, no DNS and no network). The
+// OS must not be asked about such a path: stat on it would open an SMB
+// connection from the hook (and can block for seconds on an unreachable
+// address), so the caller judges it by name instead. Windows only: elsewhere
+// these are ordinary file names.
+function isRemoteUncSpelling(p) {
+  if (process.platform !== "win32") return false;
+  let s = p.replace(/\\/g, "/");
+  const unc = s.match(/^\/\/[?.]\/UNC\/(.*)$/i);
+  if (unc) {
+    s = `//${unc[1]}`;
+  } else if (/^\/\/[?.]\/|^\/\?\?\//.test(s)) {
+    return false;
+  }
+  const m = s.match(/^\/\/([^/]+)\/([^/]+)(\/.*)?$/);
+  return m !== null && !isLocalHost(m[1]);
 }
 
 // A path whose meaning does not depend on the current directory of whoever
@@ -231,6 +263,9 @@ function isFullyQualified(p) {
 // -> "same" (the OS says it is the cap file) | "different" (the OS says it is
 // another file) | null (no usable identity: decide by name instead).
 function judgeByIdentity(filePath, root) {
+  // HYK-512 slice 0: a remote UNC target is never stat'ed (no identity -> the
+  // caller falls back to the name judgement, the same width as when stat fails).
+  if (isRemoteUncSpelling(filePath)) return null;
   let capIdentity;
   try {
     capIdentity = fileIdentity(

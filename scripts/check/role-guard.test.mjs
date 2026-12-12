@@ -2069,3 +2069,223 @@ test("(66) stat fails -> the round-2 name judgement still peels prefixes and loc
     assert.equal(other.ok, true);
   });
 });
+
+// --- HYK-512 slice 0: a REMOTE UNC spelling (`\\host\share\...`, `//host/share/...`,
+// `\\?\UNC\host\share\...`, `\\.\UNC\host\share\...`, host is not this machine) is
+// judged by NAME ONLY for an unset / unknown role: the hook never stat's it, so it
+// never opens a connection to that host. Local UNC, drive, relative, `\??\` and
+// the known roles are exactly as before.
+//
+// Nothing below can reach a network: the stat function of role-guard.mjs is
+// replaced (swapStatForTest, in-process only) by a fake that records the path it
+// is given and answers ENOENT without asking the operating system; only the
+// synthetic cap file in the temp dir is stat'ed for real. Host names used here
+// (`fileserver`, 203.0.113.7) are only strings: they are never resolved or opened.
+import { statSync } from "node:fs";
+import { swapStatForTest } from "./role-guard.mjs";
+
+const IS_WINDOWS_HOST = process.platform === "win32";
+
+function withStatRoot(fn) {
+  const dir = realpathSync
+    .native(mkdtempSync(join(tmpdir(), "role-guard-512-")))
+    .replace(/\\/g, "/");
+  try {
+    mkdirSync(join(dir, "scripts/supervisor"), { recursive: true });
+    writeFileSync(join(dir, "scripts/supervisor", CAP_LEAF_FILE), "{}");
+    return fn(dir, `${dir}/scripts/supervisor/${CAP_LEAF_FILE}`);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+// Runs fn(calls) with the recording fake in place of stat; the seat is put back
+// in `finally`. `real` = the one path (the synthetic cap file) answered for real;
+// every other path is answered ENOENT without touching the OS. `real: null` =
+// every stat fails (the pure name judgement).
+function withStatSeat(real, fn) {
+  const calls = [];
+  const fake = (p, options) => {
+    calls.push(String(p));
+    if (real !== null && String(p) === real) return statSync(p, options);
+    const error = new Error("injected stat: the OS is not asked");
+    error.code = "ENOENT";
+    throw error;
+  };
+  const previous = swapStatForTest(fake);
+  try {
+    return fn(calls);
+  } finally {
+    swapStatForTest(previous);
+  }
+}
+
+// `share` + rest is written with `/`; every form turns it into its own spelling.
+const REMOTE_UNC_FORMS = [
+  ["plain backslash UNC", (h, r) => `\\\\${h}\\${r.replace(/\//g, "\\")}`],
+  ["plain slash UNC", (h, r) => `//${h}/${r}`],
+  ["\\\\?\\UNC\\", (h, r) => `\\\\?\\UNC\\${h}\\${r.replace(/\//g, "\\")}`],
+  ["\\\\.\\UNC\\", (h, r) => `\\\\.\\UNC\\${h}\\${r.replace(/\//g, "\\")}`],
+  [
+    "\\\\?\\unc\\ (lower case)",
+    (h, r) => `\\\\?\\unc\\${h}\\${r.replace(/\//g, "\\")}`,
+  ],
+  ["//?/UNC/ (slashes)", (h, r) => `//?/UNC/${h}/${r}`],
+];
+const REMOTE_UNC_HOSTS = ["fileserver", "203.0.113.7"];
+// [share + path, is the name judgement expected to deny it (cap file name or an
+// 8.3-looking segment: fail-closed width of mayBeCapByName)]
+const REMOTE_UNC_LEAVES = [
+  ["share/sub/notes.txt", false],
+  ["share/sub/concurrency-cap.json", true],
+  ["share/sub/CONCURRENCY-CAP.JSON", true],
+  ["share/PROGRA~1/x.txt", true],
+];
+
+test("(67) HYK-512 slice 0: a REMOTE UNC spelling x unset / empty / unknown role is judged by name only and is never stat'ed (4+2 spellings x 2 hosts x 4 names x 3 roles); known roles never stat at all", () => {
+  withStatRoot((dir, capPath) => {
+    let checked = 0;
+    for (const host of REMOTE_UNC_HOSTS) {
+      for (const [formName, build] of REMOTE_UNC_FORMS) {
+        for (const [rest, denied] of REMOTE_UNC_LEAVES) {
+          const filePath = build(host, rest);
+          for (const role of [undefined, "", "ADMIN"]) {
+            const label = `${formName} | ${filePath} | role=${JSON.stringify(role)}`;
+            const calls = [];
+            const result = withStatSeat(capPath, (seen) => {
+              const r = checkRoleWrite({ role, filePath, repoRoot: dir });
+              calls.push(...seen);
+              return r;
+            });
+            const targetCalls = calls.filter((c) => c !== capPath);
+            if (IS_WINDOWS_HOST) {
+              // (1) the target is never stat'ed
+              assert.deepEqual(targetCalls, [], label);
+              // (2) the verdict is the hand-written name judgement
+              if (denied) {
+                assert.equal(result.ok, false, label);
+                assert.ok(result.reason.includes(UNRESOLVED_TEXT), label);
+                assert.ok(result.reason.includes(`'${filePath}'`), label);
+                assert.ok(result.reason.includes(`('${role ?? ""}')`), label);
+              } else {
+                assert.deepEqual(
+                  result,
+                  {
+                    ok: true,
+                    reason: `role-guard: '${filePath}' is outside the repo root; not regulated`,
+                  },
+                  label,
+                );
+              }
+            } else {
+              // Not Windows: these are ordinary file names, so the stat of the
+              // received name is exactly as before (once, after the cap file).
+              assert.deepEqual(targetCalls, [filePath], label);
+            }
+            // (3) same width as the existing name judgement: the verdict equals
+            // the verdict when every stat fails.
+            const nameOnly = withStatSeat(null, () =>
+              checkRoleWrite({ role, filePath, repoRoot: dir }),
+            );
+            assert.deepEqual(result, nameOnly, label);
+            checked += 1;
+          }
+        }
+        // known roles: the unset/unknown-role branch is not entered, no stat at all
+        for (const role of ["CODER", "ORCH"]) {
+          const filePath = build(host, "share/sub/notes.txt");
+          const calls = [];
+          const result = withStatSeat(capPath, (seen) => {
+            const r = checkRoleWrite({ role, filePath, repoRoot: dir });
+            calls.push(...seen);
+            return r;
+          });
+          assert.deepEqual(calls, [], `${role} | ${filePath}`);
+          assert.equal(result.ok, true, `${role} | ${filePath}`);
+        }
+      }
+    }
+    assert.equal(checked, 2 * 6 * 4 * 3);
+    // control (keeps the zero above from being vacuous): the same fake sees the
+    // stat of an ordinary path, after the cap file, once.
+    const calls = [];
+    withStatSeat(capPath, (seen) => {
+      checkRoleWrite({
+        role: undefined,
+        filePath: `${dir}/scripts/check/brand-new.mjs`,
+        repoRoot: dir,
+      });
+      calls.push(...seen);
+    });
+    assert.deepEqual(calls, [capPath, `${dir}/scripts/check/brand-new.mjs`]);
+  });
+});
+
+test("(68) HYK-512 slice 0: spellings that are NOT remote UNC stay as they are -- the received string is stat'ed once, right after the cap file (local UNC x 6, local non-drive share, drive, relative, \\\\?\\ \\\\.\\ \\??\\, \\??\\UNC\\ (not in this slice), Volume GUID, drive-relative)", () => {
+  withStatRoot((dir, capPath) => {
+    const back = dir.replace(/\//g, "\\");
+    const drive = back[0];
+    const rest = back.slice(2);
+    const leaf = "\\scripts\\check\\brand-new.mjs";
+    const own = hostname();
+    const forms = [
+      ["local UNC localhost", `\\\\localhost\\${drive}$${rest}${leaf}`],
+      ["local UNC loopback IP", `\\\\127.0.0.1\\${drive}$${rest}${leaf}`],
+      ["local UNC own host name", `\\\\${own}\\${drive}$${rest}${leaf}`],
+      [
+        "local UNC \\\\?\\UNC\\localhost",
+        `\\\\?\\UNC\\localhost\\${drive}$${rest}${leaf}`,
+      ],
+      [
+        "local UNC \\\\.\\UNC\\127.0.0.1",
+        `\\\\.\\UNC\\127.0.0.1\\${drive}$${rest}${leaf}`,
+      ],
+      [
+        "local UNC slashes",
+        `//localhost/${drive}$${rest.replace(/\\/g, "/")}/scripts/check/brand-new.mjs`,
+      ],
+      ["local UNC non-drive share", "\\\\localhost\\myshare\\notes.txt"],
+      ["drive path (backslashes)", `${back}${leaf}`],
+      ["drive path (slashes)", `${dir}/scripts/check/brand-new.mjs`],
+      ["relative path", "scripts\\check\\brand-new.mjs"],
+      ["\\\\?\\ drive", `\\\\?\\${back}${leaf}`],
+      ["\\\\.\\ drive", `\\\\.\\${back}${leaf}`],
+      ["\\??\\ drive", `\\??\\${back}${leaf}`],
+      [
+        "\\??\\UNC\\ (a different spelling, not part of this slice)",
+        "\\??\\UNC\\fileserver\\share\\notes.txt",
+      ],
+      [
+        "\\\\?\\Volume{GUID}",
+        "\\\\?\\Volume{12345678-1234-1234-1234-123456789abc}\\data\\notes.txt",
+      ],
+      ["drive-relative C:x", "C:scripts\\check\\brand-new.mjs"],
+    ];
+    for (const [name, filePath] of forms) {
+      for (const role of [undefined, "", "ADMIN"]) {
+        const label = `${name} | ${filePath} | role=${JSON.stringify(role)}`;
+        const calls = [];
+        withStatSeat(capPath, (seen) => {
+          checkRoleWrite({ role, filePath, repoRoot: dir });
+          calls.push(...seen);
+        });
+        assert.deepEqual(calls, [capPath, filePath], label);
+      }
+    }
+    assert.equal(forms.length, 16);
+  });
+});
+
+test("(69) HYK-512 slice 0: the stat seat -- swap returns the function that was in place, the default in place is node's statSync (no cell left a fake behind), and a fake that is put back leaves the default again", () => {
+  const fake = () => {
+    throw new Error("never called");
+  };
+  const previous = swapStatForTest(fake);
+  try {
+    assert.equal(previous, statSync);
+  } finally {
+    assert.equal(swapStatForTest(previous), fake);
+  }
+  const again = swapStatForTest(previous);
+  assert.equal(again, previous);
+});
