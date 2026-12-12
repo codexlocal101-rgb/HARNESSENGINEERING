@@ -2252,10 +2252,6 @@ test("(68) HYK-512 slice 0: spellings that are NOT remote UNC stay as they are -
       ["\\\\.\\ drive", `\\\\.\\${back}${leaf}`],
       ["\\??\\ drive", `\\??\\${back}${leaf}`],
       [
-        "\\??\\UNC\\ (a different spelling, not part of this slice)",
-        "\\??\\UNC\\fileserver\\share\\notes.txt",
-      ],
-      [
         "\\\\?\\Volume{GUID}",
         "\\\\?\\Volume{12345678-1234-1234-1234-123456789abc}\\data\\notes.txt",
       ],
@@ -2272,7 +2268,7 @@ test("(68) HYK-512 slice 0: spellings that are NOT remote UNC stay as they are -
         assert.deepEqual(calls, [capPath, filePath], label);
       }
     }
-    assert.equal(forms.length, 16);
+    assert.equal(forms.length, 15);
   });
 });
 
@@ -2288,4 +2284,279 @@ test("(69) HYK-512 slice 0: the stat seat -- swap returns the function that was 
   }
   const again = swapStatForTest(previous);
   assert.equal(again, previous);
+});
+
+// --- HYK-512 slice 0 round 2 (owner ruling 1920 section 1): the hook stats only
+// a spelling that is KNOWN to stay on this machine (a drive, a device-prefixed
+// drive, a volume GUID, a UNC whose host is this machine, a cwd-relative path);
+// every other spelling -- a name that means this PC but is not in the local-host
+// list (integer IP, trailing-dot host, ipv6-literal, ...), host-only forms,
+// `\??\UNC\`, GLOBALROOT, doubled or extra separators -- is judged by NAME alone
+// with no stat, and that name judgement drops the trailing dots and spaces of
+// the leaf the way Win32 does. Same safety as the cells above: every UNC-shaped
+// string goes only to the recording fake, never to the operating system.
+const ALIAS_HOSTS = [
+  "2130706433",
+  "localhost.",
+  "0--1.ipv6-literal.net",
+  `${hostname()}.`,
+  "0x7f000001",
+];
+// [path under the share, is the name judgement expected to deny it]
+const ALIAS_LEAVES = [
+  ["scripts/supervisor/concurrency-cap.json", true],
+  ["scripts/supervisor/concurrency-cap.json.", true],
+  ["scripts/supervisor/concurrency-cap.json ", true],
+  ["scripts/supervisor/concurrency-cap.json. .", true],
+  ["scripts/supervisor/CONCURRENCY-CAP.JSON.", true],
+  ["scripts/supervisor/concurrency-cap.json/.", true],
+  ["scripts./supervisor/concurrency-cap.json", true],
+  ["scripts/supervisor./concurrency-cap.json.", true],
+  ["scripts/supervisor/CONCUR~1.JSO.", true],
+  ["scripts/supervisor/notes.txt", false],
+  ["scripts/supervisor/notes.txt.", false],
+  ["scripts/supervisor/notes.txt ", false],
+  ["scripts./supervisor./notes.txt", false],
+  ["scripts/supervisor/concurrency-cap.json.bak", false],
+  ["scripts/supervisor/my-concurrency-cap.json.", false],
+];
+
+// Windows: the target is never stat'ed and the verdict is the hand-written name
+// judgement; elsewhere these are ordinary names, stat'ed once as before.
+function assertNameOnly(role, filePath, dir, capPath, denied) {
+  const label = `${filePath} | role=${JSON.stringify(role)}`;
+  const calls = [];
+  const result = withStatSeat(capPath, (seen) => {
+    const r = checkRoleWrite({ role, filePath, repoRoot: dir });
+    calls.push(...seen);
+    return r;
+  });
+  const targetCalls = calls.filter((c) => c !== capPath);
+  if (IS_WINDOWS_HOST) {
+    assert.deepEqual(targetCalls, [], label);
+    if (denied) {
+      assert.equal(result.ok, false, label);
+      assert.ok(result.reason.includes(UNRESOLVED_TEXT), label);
+      assert.ok(result.reason.includes(`'${filePath}'`), label);
+    } else {
+      assert.deepEqual(
+        result,
+        {
+          ok: true,
+          reason: `role-guard: '${filePath}' is outside the repo root; not regulated`,
+        },
+        label,
+      );
+    }
+  } else {
+    assert.deepEqual(targetCalls, [filePath], label);
+  }
+  const nameOnly = withStatSeat(null, () =>
+    checkRoleWrite({ role, filePath, repoRoot: dir }),
+  );
+  assert.deepEqual(result, nameOnly, label);
+}
+
+test("(70) HYK-512 slice 0 r2: a name that means THIS PC but is not in the local-host list (integer IP, trailing-dot host, ipv6-literal, own name + dot, hex IP) is judged by name only -- never stat'ed -- and a leaf spelled with a trailing dot / space / dot segment is still the cap file (5 hosts x 6 spellings x 15 leaves x 3 roles)", () => {
+  withStatRoot((dir, capPath) => {
+    let checked = 0;
+    for (const host of ALIAS_HOSTS) {
+      for (const [, build] of REMOTE_UNC_FORMS) {
+        for (const [leaf, denied] of ALIAS_LEAVES) {
+          const share = `${dir[0]}$${dir.slice(2)}/${leaf}`;
+          const filePath = build(host, share);
+          for (const role of [undefined, "", "ADMIN"]) {
+            assertNameOnly(role, filePath, dir, capPath, denied);
+            checked += 1;
+          }
+        }
+      }
+    }
+    assert.equal(checked, 5 * 6 * 15 * 3);
+    // control (keeps the zero above from being vacuous): the same fake sees a
+    // THIS-PC spelling that IS in the list, stat'ed once after the cap file.
+    const own = `\\\\localhost\\${dir[0]}$${dir.slice(2).replace(/\//g, "\\")}\\scripts\\check\\brand-new.mjs`;
+    const calls = [];
+    withStatSeat(capPath, (seen) => {
+      checkRoleWrite({ role: undefined, filePath: own, repoRoot: dir });
+      calls.push(...seen);
+    });
+    assert.deepEqual(calls, [capPath, own]);
+  });
+});
+
+// [name, builds the spelling from (host, "share/sub/leaf")]
+const P22_SHAPES = [
+  ["\\??\\UNC\\", (h, r) => `\\??\\UNC\\${h}\\${r.replace(/\//g, "\\")}`],
+  [
+    "\\\\?\\GLOBALROOT\\Device\\Mup\\",
+    (h, r) => `\\\\?\\GLOBALROOT\\Device\\Mup\\${h}\\${r.replace(/\//g, "\\")}`,
+  ],
+  [
+    "\\\\.\\GLOBALROOT\\Device\\Mup\\",
+    (h, r) => `\\\\.\\GLOBALROOT\\Device\\Mup\\${h}\\${r.replace(/\//g, "\\")}`,
+  ],
+  ["doubled separator", (h, r) => `\\\\${h}\\\\${r.replace(/\//g, "\\")}`],
+  [
+    "three leading backslashes",
+    (h, r) => `\\\\\\${h}\\${r.replace(/\//g, "\\")}`,
+  ],
+];
+const P22_HOST_ONLY = [
+  (h) => `\\\\${h}`,
+  (h) => `\\\\${h}\\`,
+  (h) => `\\\\?\\UNC\\${h}`,
+  (h) => `\\\\?\\UNC\\${h}\\`,
+];
+
+test("(71) HYK-512 slice 0 r2: the spellings outside the four remote forms -- host only, \\??\\UNC\\, GLOBALROOT\\Device\\Mup, doubled separator, three leading backslashes -- are never stat'ed either (3 hosts incl. localhost) and are judged closed by name", () => {
+  withStatRoot((dir, capPath) => {
+    let checked = 0;
+    for (const host of ["fileserver", "203.0.113.7", "localhost"]) {
+      for (const [shapeName, build] of P22_SHAPES) {
+        // `\??\UNC\localhost\share` names THIS PC: it is on the stat list (72)
+        if (host === "localhost" && shapeName === "\\??\\UNC\\") continue;
+        for (const [rest, denied] of [
+          ["share/sub/notes.txt", false],
+          ["share/sub/concurrency-cap.json", true],
+          ["share/sub/concurrency-cap.json.", true],
+          ["share/sub/concurrency-cap.json ", true],
+        ]) {
+          for (const role of [undefined, "", "ADMIN"]) {
+            assertNameOnly(role, build(host, rest), dir, capPath, denied);
+            checked += 1;
+          }
+        }
+      }
+      for (const build of P22_HOST_ONLY) {
+        for (const role of [undefined, "", "ADMIN"]) {
+          assertNameOnly(role, build(host), dir, capPath, false);
+          checked += 1;
+        }
+      }
+    }
+    assert.equal(checked, 2 * (5 * 4 * 3 + 4 * 3) + (4 * 4 * 3 + 4 * 3));
+    // known roles never stat at all, whatever the spelling
+    for (const role of ["CODER", "ORCH"]) {
+      const calls = [];
+      withStatSeat(capPath, (seen) => {
+        checkRoleWrite({
+          role,
+          filePath: "\\\\\\fileserver\\share\\notes.txt",
+          repoRoot: dir,
+        });
+        calls.push(...seen);
+      });
+      assert.deepEqual(calls, [], role);
+    }
+  });
+});
+
+test("(72) HYK-512 slice 0 r2: the allow-list has one deciding part -- the host: the same spelling with this PC's own host (localhost / 127.0.0.1 / own name) is stat'ed once after the cap file, with an alias host it is never stat'ed; drive, device-prefixed drive, volume GUID and \\??\\UNC\\<this PC> stay stat'ed; a drive path with a trailing dot is decided by the real file identity", () => {
+  withStatRoot((dir, capPath) => {
+    const drive = dir[0];
+    const rest = dir.slice(2).replace(/\//g, "\\");
+    const tail = "\\scripts\\check\\brand-new.mjs";
+    const shapes = [
+      (h) => `\\\\${h}\\${drive}$${rest}${tail}`,
+      (h) => `\\\\?\\UNC\\${h}\\${drive}$${rest}${tail}`,
+      (h) => `\\\\.\\UNC\\${h}\\${drive}$${rest}${tail}`,
+      (h) => `\\??\\UNC\\${h}\\${drive}$${rest}${tail}`,
+      (h) => `\\\\?\\unc\\${h}\\${drive}$${rest}${tail}`,
+      (h) =>
+        `//${h}/${drive}$${rest.replace(/\\/g, "/")}${tail.replace(/\\/g, "/")}`,
+    ];
+    let checked = 0;
+    for (const build of shapes) {
+      for (const host of ["localhost", "LOCALHOST", "127.0.0.1", hostname()]) {
+        const filePath = build(host);
+        const calls = [];
+        withStatSeat(capPath, (seen) => {
+          checkRoleWrite({ role: undefined, filePath, repoRoot: dir });
+          calls.push(...seen);
+        });
+        assert.deepEqual(calls, [capPath, filePath], filePath);
+        checked += 1;
+      }
+      for (const host of ALIAS_HOSTS) {
+        const filePath = build(host);
+        const calls = [];
+        withStatSeat(capPath, (seen) => {
+          checkRoleWrite({ role: undefined, filePath, repoRoot: dir });
+          calls.push(...seen);
+        });
+        assert.deepEqual(
+          calls.filter((c) => c !== capPath),
+          IS_WINDOWS_HOST ? [] : [filePath],
+          filePath,
+        );
+        checked += 1;
+      }
+    }
+    assert.equal(checked, 6 * (4 + 5));
+    // the other known-local shapes: a drive, a device-prefixed drive, a volume
+    // GUID, a drive-relative and a cwd-relative path -- stat'ed once as before
+    const back = dir.replace(/\//g, "\\");
+    for (const filePath of [
+      `${back}${tail}`,
+      `\\\\?\\${back}${tail}`,
+      `\\\\.\\${back}${tail}`,
+      `\\??\\${back}${tail}`,
+      `//?/${dir}/scripts/check/brand-new.mjs`,
+      "\\\\?\\Volume{12345678-1234-1234-1234-123456789abc}\\data\\notes.txt",
+      "\\\\.\\Volume{12345678-1234-1234-1234-123456789abc}\\data\\notes.txt",
+      "scripts\\check\\brand-new.mjs",
+      "\\scripts\\check\\brand-new.mjs",
+    ]) {
+      const calls = [];
+      withStatSeat(capPath, (seen) => {
+        checkRoleWrite({ role: undefined, filePath, repoRoot: dir });
+        calls.push(...seen);
+      });
+      assert.deepEqual(calls, [capPath, filePath], filePath);
+    }
+    // real identity (no fake, the real stat of a local synthetic file): a hard
+    // link to the cap file under ANOTHER name is the cap file -- only the stat
+    // can say so, which is why the known-local spellings keep the stat.
+    const linkPath = `${dir}/scripts/supervisor/cap-link.json`;
+    linkSync(capPath, linkPath);
+    for (const filePath of [
+      linkPath,
+      `${back}\\scripts\\supervisor\\cap-link.json`,
+    ]) {
+      const real = checkRoleWrite({
+        role: undefined,
+        filePath,
+        repoRoot: dir,
+      });
+      assert.equal(real.ok, false, filePath);
+    }
+  });
+});
+
+test("(73) HYK-512 slice 0 r2: a folder segment spelled with a trailing dot or space needs no rule of its own -- the name judgement reads only the leaf and the 8.3 test, so every folder spelling gives the same verdict as the plain one (leaf = cap name denied, leaf = ordinary allowed)", () => {
+  withStatRoot((dir, capPath) => {
+    const folders = [
+      "scripts/supervisor",
+      "scripts./supervisor",
+      "scripts/supervisor.",
+      "scripts/supervisor ",
+      "scripts. ./supervisor. .",
+      "scripts /supervisor",
+    ];
+    let checked = 0;
+    for (const host of ALIAS_HOSTS) {
+      for (const folder of folders) {
+        for (const [leaf, denied] of [
+          [CAP_LEAF_FILE, true],
+          ["notes.txt", false],
+        ]) {
+          const filePath = `\\\\${host}\\${dir[0]}$${dir.slice(2).replace(/\//g, "\\")}\\${folder.replace(/\//g, "\\")}\\${leaf}`;
+          assertNameOnly(undefined, filePath, dir, capPath, denied);
+          checked += 1;
+        }
+      }
+    }
+    assert.equal(checked, 5 * 6 * 2);
+  });
 });

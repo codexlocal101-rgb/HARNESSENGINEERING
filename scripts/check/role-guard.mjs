@@ -144,9 +144,22 @@ function peelPathAlias(slashed) {
 // asked, so the decision is made on the name alone, failing closed: a leaf
 // that is the cap file's name, or any segment that looks like an 8.3 short
 // name (`NAME~1`), may be the cap file -> treat it as the cap file.
-function mayBeCapByName(p) {
+// HYK-512 slice 0 round 2: for a spelling that was never stat'ed
+// (`dropWin32Tail`), Win32 drops the trailing dots and spaces of a name before
+// the file system sees it (`concurrency-cap.json.` and `concurrency-cap.json `
+// open the cap file), so they are dropped here before the compare; a segment
+// made only of dots / spaces (`.`, `..`) names nothing, so the leaf is the last
+// segment that still has a name. Folder segments are read only by the 8.3 test
+// below, which a trailing dot or space cannot hide, so a folder spelled with a
+// trailing dot or space needs no rule of its own. A spelling that WAS stat'ed
+// keeps the literal compare: the identity decided, and behind `\\?\` the
+// trailing dot is part of the name (another file).
+function mayBeCapByName(p, dropWin32Tail = false) {
   const segments = p.split("/").filter(Boolean);
-  const leaf = (segments[segments.length - 1] ?? "").toLowerCase();
+  const named = dropWin32Tail
+    ? segments.map((s) => s.replace(/[. ]+$/, "")).filter(Boolean)
+    : segments;
+  const leaf = (named[named.length - 1] ?? "").toLowerCase();
   return (
     leaf === CAP_FILE_RELATIVE.split("/").pop() ||
     segments.some((s) => /~\d/.test(s))
@@ -229,25 +242,43 @@ export function swapStatForTest(fn) {
   return previous;
 }
 
-// HYK-512 slice 0: true when `p` is a REMOTE UNC spelling -- `\\host\share...`,
-// `//host/share...`, `\\?\UNC\host\share...` or `\\.\UNC\host\share...` whose
-// host is not this machine (same reading of the spelling as peelPathAlias and
-// the same isLocalHost; decided on the name alone, no DNS and no network). The
-// OS must not be asked about such a path: stat on it would open an SMB
-// connection from the hook (and can block for seconds on an unreachable
-// address), so the caller judges it by name instead. Windows only: elsewhere
-// these are ordinary file names.
-function isRemoteUncSpelling(p) {
-  if (process.platform !== "win32") return false;
-  let s = p.replace(/\\/g, "/");
-  const unc = s.match(/^\/\/[?.]\/UNC\/(.*)$/i);
-  if (unc) {
-    s = `//${unc[1]}`;
-  } else if (/^\/\/[?.]\/|^\/\?\?\//.test(s)) {
+// HYK-512 slice 0 round 2: the ONE allow-list for "may the OS be asked about
+// this spelling". Only a spelling that is KNOWN from its text alone to stay on
+// this machine is stat'ed; every other spelling -- a remote or alias host, a
+// host-only form, `\??\UNC\` to a remote host, GLOBALROOT, doubled or extra
+// separators, any device form that is not a drive or a volume GUID, anything
+// that does not parse -- is judged by name with no stat and no realpath,
+// failing closed (a stat on it would open an SMB connection from the hook and
+// can block for seconds). Decided on the name alone: no DNS, no network; host
+// names are only compared with this PC's own names (isLocalHost).
+// Known local: (1) a drive (`C:\x`, `C:x`), also behind a device prefix
+// (`\\?\C:`, `\\.\C:`, `\??\C:`), or a volume GUID (`\\?\Volume{...}`);
+// (2) `\\host\share...` (also `\\?\UNC\`, `\\.\UNC\`, `\??\UNC\`) whose host is
+// this machine; (3) no drive and no host (relative, `\x`) while this process's
+// own working directory is on a drive letter. A drive letter can be a mapped
+// network drive and Node cannot tell without asking the network: stated limit.
+// Windows only: elsewhere these are ordinary file names.
+function isKnownLocalSpelling(p) {
+  if (process.platform !== "win32") return true;
+  const s = p.replace(/\\/g, "/");
+  if (/^[a-zA-Z]:/.test(s)) return true;
+  const hostIsThisPc = (unc) => {
+    const m = unc.match(/^\/\/([^/]+)\/([^/]+)(?:\/|$)/);
+    return m !== null && isLocalHost(m[1]);
+  };
+  if (/^(?:\/\/[?.]|\/\?\?)\//.test(s)) {
+    const unc = s.match(/^(?:\/\/[?.]|\/\?\?)\/UNC\/(.*)$/i);
+    if (unc) return hostIsThisPc(`//${unc[1]}`);
+    return /^(?:\/\/[?.]|\/\?\?)\/(?:[a-zA-Z]:|Volume\{[0-9a-fA-F-]+\}(?:\/|$))/i.test(
+      s,
+    );
+  }
+  if (s.startsWith("//")) return hostIsThisPc(s);
+  try {
+    return /^[a-zA-Z]:[\\/]/.test(process.cwd());
+  } catch {
     return false;
   }
-  const m = s.match(/^\/\/([^/]+)\/([^/]+)(\/.*)?$/);
-  return m !== null && !isLocalHost(m[1]);
 }
 
 // A path whose meaning does not depend on the current directory of whoever
@@ -263,9 +294,6 @@ function isFullyQualified(p) {
 // -> "same" (the OS says it is the cap file) | "different" (the OS says it is
 // another file) | null (no usable identity: decide by name instead).
 function judgeByIdentity(filePath, root) {
-  // HYK-512 slice 0: a remote UNC target is never stat'ed (no identity -> the
-  // caller falls back to the name judgement, the same width as when stat fails).
-  if (isRemoteUncSpelling(filePath)) return null;
   let capIdentity;
   try {
     capIdentity = fileIdentity(
@@ -289,6 +317,13 @@ function judgeByIdentity(filePath, root) {
 // -> "same" (really the cap file) | "unresolved" (could not be decided, so it
 // may be the cap file) | null (a different file).
 function judgeCapTarget(filePath, root) {
+  // HYK-512 slice 0 round 2: a spelling that is not KNOWN to be local is never
+  // stat'ed and never realpath'ed; the name alone decides, failing closed.
+  if (!isKnownLocalSpelling(filePath)) {
+    return mayBeCapByName(filePath.replace(/\\/g, "/"), true)
+      ? "unresolved"
+      : null;
+  }
   const byIdentity = judgeByIdentity(filePath, root);
   if (byIdentity === "same") return "same";
   if (byIdentity === "different") return null;
