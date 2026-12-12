@@ -245,6 +245,10 @@ describe("(가) the 14 spellings of the protected file resolve to deny", () => {
     assert.equal(r.verdict, "deny");
     assert.equal(r.reason, "inside");
   });
+});
+
+describe("(가) legitimate writes are not falsely denied", () => {
+  const S = "\\";
   test("legitimate writes stay allow (dev prefix, 8.3 root, new nested folders)", () => {
     assert.equal(
       judgeWin(`${S}${S}.${S}C:\\repo\\src\\a.js`).r.verdict,
@@ -256,6 +260,11 @@ describe("(가) the 14 spellings of the protected file resolve to deny", () => {
       "allow",
     );
     assert.equal(judgeWin("D:\\elsewhere\\x.txt").r.verdict, "allow");
+    assert.equal(
+      judgeWin(`${S}${S}localhost\\C$\\repo\\src\\a.js`).r.verdict,
+      "allow",
+      "a local UNC spelling of a legitimate file is mapped to the drive, not denied as remote",
+    );
   });
 });
 
@@ -489,6 +498,12 @@ describe("candidate union and the E4 tilde rule", () => {
   test("tilde-user applies to a RELATIVE first cell only", () => {
     assert.equal(judgeWin("~tmp/x.md").r.reason, "unresolvable:tilde-user");
     assert.equal(judgeWin("~/src/a.js").r.verdict, "allow");
+  });
+  test("a RELATIVE leading-space spelling is denied through the trimmed candidate (nothing else masks it)", () => {
+    const { r } = judgeWin(" .harness/review.md");
+    assert.equal(r.verdict, "deny");
+    assert.equal(r.reason, "member:.harness/review.md");
+    assert.equal(judgeWin(" src/a.js").r.verdict, "allow");
   });
   test("a trailing-space spelling is denied through the trimmed candidate", () => {
     const { r } = judgeWin("C:\\repo\\.harness\\verify.md ");

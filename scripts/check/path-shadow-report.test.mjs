@@ -136,6 +136,18 @@ test("the report text: one summary line + one line per divergence/timeout/except
   );
 });
 
+test("warn is not a deny: allow->warn is a divergence but neither new_deny nor new_allow; warn->allow is new_allow", () => {
+  const up = summarize(L(div({ old: "allow", new: "warn" })));
+  assert.equal(up.diverged, 1);
+  assert.equal(up.newDeny, 0);
+  assert.equal(up.newAllow, 0);
+  const down = summarize(L(div({ old: "warn", new: "allow" })));
+  assert.equal(down.newDeny, 0);
+  assert.equal(down.newAllow, 1);
+  const toDeny = summarize(L(div({ old: "warn", new: "deny" })));
+  assert.equal(toDeny.newDeny, 1);
+});
+
 test("a line that is JSON but not a record is broken, not counted", () => {
   const s = summarize('[1,2]\n"x"\n{"guard":"role"}\n');
   assert.equal(s.lines, 0);
