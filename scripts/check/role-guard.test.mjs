@@ -3407,7 +3407,45 @@ test("(85) HYK-512 slice 0 r4: when Node would open a spelling differently from 
   });
 });
 
-test("(86) HYK-512 slice 0 r4: the fold only ever CLOSES -- a spelling whose received text is not on the list stays denied even when its fold lands on a local name (a remote host that `..` erases again), with nothing stat'ed; round 3 denied all of them", () => {
+test("(86) HYK-512 slice 0 r4: the form Node opens must itself be on this PC -- a spelling with no fixed shape (relative, `C:x`, a lone `\\`, `\\??\\`) is opened under the working directory, so a stand-in Node that opens it on another host (a hook whose working directory is a network share) makes it denied outright; with the real function back in place it is stat'ed once", () => {
+  withStatRoot((dir, capPath) => {
+    const back = dir.replace(/\//g, "\\");
+    const rows = [
+      "scripts\\check\\brand-new.mjs",
+      "\\scripts\\check\\brand-new.mjs",
+      "./scripts/check/brand-new.mjs",
+      "C:scripts\\check\\brand-new.mjs",
+      `\\??\\${back}\\scripts\\check\\brand-new.mjs`,
+    ];
+    const real = swapNamespacedPathForTest((p) => p);
+    const opensOnAnotherHost = (p) =>
+      `\\\\?\\UNC\\${R4_HOST}\\share\\${p.replace(/^[\\/]+/, "")}`;
+    swapNamespacedPathForTest(opensOnAnotherHost);
+    try {
+      for (const filePath of rows) {
+        for (const role of R3_ROLES) {
+          assertNameOnly(role, filePath, dir, capPath);
+        }
+      }
+    } finally {
+      assert.equal(swapNamespacedPathForTest(real), opensOnAnotherHost);
+    }
+    for (const filePath of rows) {
+      for (const role of R3_ROLES) {
+        assertStatedOnce(
+          role,
+          filePath,
+          dir,
+          capPath,
+          `${filePath} | real function | role=${JSON.stringify(role)}`,
+        );
+      }
+    }
+    assert.equal(swapNamespacedPathForTest(real), real);
+  });
+});
+
+test("(87) HYK-512 slice 0 r4: the fold only ever CLOSES -- a spelling whose received text is not on the list stays denied even when its fold lands on a local name (a remote host that `..` erases again), with nothing stat'ed; round 3 denied all of them", () => {
   withStatRoot((dir, capPath) => {
     const back = dir.replace(/\//g, "\\");
     const rows = [
