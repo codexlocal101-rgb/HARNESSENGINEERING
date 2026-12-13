@@ -81,22 +81,31 @@ if (invokedDirectly) {
   }).trim();
   const { rc, line } = reportAmbientSweep({ markerPath, head });
   console.log(line);
-  // HYK-368-ci-skip-observe-1 (shadow): AFTER the line above (its bytes and
-  // the exit code are unchanged), print the skipped-cell notices read from
-  // the runner logs. Dynamic import inside try/catch on purpose: even a
-  // missing/broken observer module must never change this step's result --
-  // it is reported as one notice instead. argv[3] = optional log dir
-  // (default `.harness`, relative to the checkout root this step runs in).
+  // HYK-368-ci-skip-observe-1 + HYK-368-skip-red-2-1 (gate): AFTER the line
+  // above (its bytes are unchanged), print the skipped-cell annotations read
+  // from the runner logs, and fold the observer's verdict into this step's
+  // exit code: the step is red when the sweep verdict is red OR the observer
+  // says red (a NOT-registered skip, a failed cross-check, or an observer that
+  // cannot tell). The sweep's own verdict (`rc` above) is untouched. The
+  // dynamic import stays inside try/catch so that a missing or broken observer
+  // module is reported as ONE ::error line -- and is red, the closed side --
+  // instead of an uncaught crash with no annotation. argv[3] = optional log
+  // dir (default `.harness`, relative to the checkout root this step runs in).
+  // No initial value on purpose: every path below assigns it, and anything
+  // other than exactly 0 is red.
+  let observerRc;
   try {
     const { observeSkips } = await import("./ci-skip-observe.mjs");
-    const { lines } = observeSkips(
+    const observed = observeSkips(
       process.argv[3] ? { dir: process.argv[3] } : {},
     );
-    for (const observed of lines) console.log(observed);
+    for (const line of observed.lines) console.log(line);
+    observerRc = observed.rc === 0 ? 0 : 1;
   } catch (err) {
     console.log(
-      `::notice title=ci-skip-observe::OBSERVATION UNAVAILABLE -- observer failed to load or run (${err?.name ?? "Error"})`,
+      `::error title=ci-skip-observe::OBSERVATION UNAVAILABLE -- observer failed to load or run (${err?.name ?? "Error"}) -- red on purpose: this step cannot tell which skips are legitimate. Check that scripts/check/ci-skip-observe.mjs and scripts/check/ci-legit-skips.json exist next to this script and that \`node scripts/check/ci-skip-observe.mjs .harness\` runs`,
     );
+    observerRc = 1;
   }
-  process.exit(rc);
+  process.exit(rc !== 0 || observerRc !== 0 ? 1 : 0);
 }
