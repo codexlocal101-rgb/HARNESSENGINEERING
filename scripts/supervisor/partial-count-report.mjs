@@ -146,6 +146,7 @@ export const DEFAULT_ALLOWLIST_PATH =
 // --extra-repo-root(반복 가능) · --archive-root · --archive-scan-max-depth
 // 로 바꿀 수 있다(parseCliArgs 참고).
 export const DEFAULT_EXTRA_REPO_ROOTS = Object.freeze([
+  // abs-path-ok(production-default): the editor repo is consumed-denominator source 2 (read-only scan of its worktrees' .harness/receipts) -- the report scope depends on this value; change it per run with --extra-repo-root
   "C:/Users/Administrator/Documents/모바일마크다운에디터",
 ]);
 export const DEFAULT_ARCHIVE_ROOT = "D:/문서관리/하네스-관제실/아카이브";
