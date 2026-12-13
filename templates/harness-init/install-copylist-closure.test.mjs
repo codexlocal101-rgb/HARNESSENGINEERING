@@ -1141,6 +1141,60 @@ describe("closure algorithm self-test (synthetic fixtures)", () => {
   });
 });
 
+// HYK-512 slice 1 (shadow): the four write hooks load ./path-identity.mjs with
+// a dynamic import() inside try/catch (a missing module must never reach a hook
+// result, and several existing tests copy a hook next to path-normalize.mjs
+// only). The static regex above cannot see a dynamic import, so the list has to
+// carry the module -- and its report tool -- by name; this cell pins that.
+describe("HYK-512 shadow: lazy hook edge to path-identity.mjs is carried by name", () => {
+  const HOOKS = [
+    "role-guard.mjs",
+    "pm-guard.mjs",
+    "done-line-write-guard.mjs",
+    "report-style-guard.mjs",
+  ];
+  test("each of the four hooks lazily imports ./path-identity.mjs, and the static closure regex does not see it (documented blind spot)", () => {
+    for (const hook of HOOKS) {
+      const src = readFileSync(path.join(CHECK_DIR, hook), "utf8");
+      assert.match(src, /await import\("\.\/path-identity\.mjs"\)/, hook);
+      const refs = extractRelativeRefs(path.join(CHECK_DIR, hook), "check");
+      assert.equal(
+        refs.some((r) => r.name === "path-identity.mjs"),
+        false,
+        `${hook}: a STATIC import would be visible here; the lazy one is not`,
+      );
+    }
+  });
+  test("ENFORCEMENT_CHECK_FILES carries path-identity, path-shadow-report and their tests", () => {
+    for (const name of [
+      "path-identity.mjs",
+      "path-identity.test.mjs",
+      "path-shadow-report.mjs",
+      "path-shadow-report.test.mjs",
+    ]) {
+      assert.ok(ENFORCEMENT_CHECK_FILES.includes(name), name);
+      assert.ok(
+        existsSync(path.join(CHECK_DIR, name)),
+        `${name} must exist on disk`,
+      );
+    }
+  });
+  test("path-identity.mjs and path-shadow-report.mjs import node builtins only (nothing else to copy)", () => {
+    for (const name of ["path-identity.mjs", "path-shadow-report.mjs"]) {
+      const src = readFileSync(path.join(CHECK_DIR, name), "utf8");
+      const specs = [...src.matchAll(/^import[^;]*?from\s+"([^"]+)";/gms)].map(
+        (m) => m[1],
+      );
+      assert.ok(specs.length > 0, name);
+      assert.deepEqual(
+        specs.filter((s) => !s.startsWith("node:")),
+        [],
+        name,
+      );
+    }
+  });
+});
+
 // Single-directory helper for the synthetic self-test above only (the real
 // findClosureViolations is always two-directory/cross-aware now; this
 // mirrors its original single-directory shape against throwaway fixtures).

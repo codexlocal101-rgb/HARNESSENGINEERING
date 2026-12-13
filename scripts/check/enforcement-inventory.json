@@ -63,6 +63,7 @@
       ],
       "expected_bad": "CODER writes .harness/review.md (or any role writing outside its own lane) -> exit 2, reason on stderr",
       "expected_good": "CODER writes a file in its own lane -> exit 0",
+      "hyk512_shadow_note": "HYK-512 slice 1: the expected behavior above (exit code, stdout, stderr) is unchanged. After the verdict is final the entry point also computes a location+identity judgement (scripts/check/path-identity.mjs) and, only when env HARNESS_PATH_SHADOW_LOG is set, appends a divergence / timeout line -- see the path-shadow entry.",
       "failure_exit": 2,
       "uncertain_exit": 0,
       "owner": "ORCH",
@@ -99,6 +100,7 @@
       "hyk267_layer_note": "This matcher (and pm-guard.mjs's own LINEAR_WRITE_TOOL_RE) is the 2nd-layer, name-matching defense, principled-incomplete by construction -- it only lists mcp__ prefixes for connectors known today (linear-server, claude_ai_Linear as of HYK-273/HYK-267). The 1st layer is keeping the session's MCP config empty at launch so no mcp__* tool exists to call; that layer lives in the session's launch line, not in this manifest, and this checker cannot verify it. Do not read a passing selfcheck against this matcher as 'Linear writes are blocked' -- read it as 'the connectors we know about today are blocked.'",
       "expected_bad": "HARNESS_ROLE=PM writes inside the repo or a non-control-room path, or calls a save_/create_/delete_ tool under mcp__linear-server__ or mcp__claude_ai_Linear__ -> exit 2",
       "expected_good": "HARNESS_ROLE=PM writes inside the control room / scratchpad -> exit 0",
+      "hyk512_shadow_note": "HYK-512 slice 1: the expected behavior above (exit code, stdout, stderr) is unchanged. For HARNESS_ROLE=PM only, after the verdict is final the entry point also computes a location+identity judgement (scripts/check/path-identity.mjs) and, only when env HARNESS_PATH_SHADOW_LOG is set, appends a divergence / timeout line -- see the path-shadow entry.",
       "failure_exit": 2,
       "uncertain_exit": 0,
       "owner": "ORCH",
@@ -480,6 +482,7 @@
       "uncertain_exit": 0,
       "owner": "ORCH",
       "claude_only": true,
+      "hyk512_shadow_note": "HYK-512 slice 1: the expected behavior above (exit code, stdout, stderr) is unchanged. After the verdict is final the entry point also computes a location+identity judgement (scripts/check/path-identity.mjs) and, only when env HARNESS_PATH_SHADOW_LOG is set, appends a divergence / timeout line -- see the path-shadow entry.",
       "self_registration_note": "HYK-143 사이클1 자기 등재, same convention as reject-streak/selfcheck-freshness above -- this checker audits its own manifest presence the same way it audits every other check.",
       "invocation_note": "PreToolUse hook (Write/Edit matcher), same substrate as role-guard. HYK-160 라이더ⓐ (07-18): install_targets was left [] after the HYK-143 round even though the .claude/settings.local.json PreToolUse wiring was actually completed (verify-2, 07-18 독립 확인) -- this entry now reflects the real wiring, closing that ledger/reality drift.",
       "portability": {
@@ -728,6 +731,21 @@
       "owner": "ORCH",
       "claude_only": false,
       "self_registration_note": "HYK-183-skipreview-count-1 self-registration, same convention as quality-check/nul-byte-guard above. This check is intentionally classified as a reporting/observability tool, not an enforcement gate -- review-gate.mjs's skip-review trailer logic and threshold were explicitly out of scope for this track (task instruction: count usage, do not add a new block)."
+    },
+    {
+      "id": "path-shadow",
+      "substrate": "manual",
+      "script": "scripts/check/path-shadow-report.mjs",
+      "test": "scripts/check/path-shadow-report.test.mjs",
+      "install_targets": [],
+      "expected_bad": "n/a -- this is an OBSERVER (shadow), not a gate. It never blocks a write, commit, PR or CI run and ALWAYS exits 0: `node scripts/check/path-shadow-report.mjs --log <file>` only reads the jsonl shadow log that the four write hooks' entry points (role-guard, pm-guard, done-line-write-guard, report-style-guard) append to when env HARNESS_PATH_SHADOW_LOG is set, and prints one summary line plus one line per divergence / time-budget skip / shadow exception. The hooks' own verdicts (exit code, stdout, stderr) are the OLD ones and are unchanged; the new location+identity judgement (scripts/check/path-identity.mjs) is computed after the old verdict is final and its result is only recorded.",
+      "expected_good": "n/a -- a missing/unreadable log or no --log argument prints ONE explanatory line (never a silent zero); an empty log prints all-zero counts; a broken jsonl line is counted as `broken`, not dropped silently. The log holds divergences, timeouts and exceptions only, so `calls` and `same` print as `na` (the number of agreeing calls is not recorded).",
+      "failure_exit": null,
+      "uncertain_exit": null,
+      "owner": "ORCH",
+      "claude_only": false,
+      "self_registration_note": "HYK-512-path-shadow-1-1 self-registration (OBSERVER convention, same as ci-skip-observe and skip-review-usage). Slice 1 of HYK-512 (owner rulings 1358 section 3-2 and 1620 sections 2-3): record, from the live hooks, how often a location(realpath)+file-identity judgement would have decided differently from the current string-spelling judgement, before any enforcement (slice 2, a separate PR carrying these values). Honesty: the sample only comes from seats that run these hooks (the main-checkout root seat and the control-room seat; worker seats have no role-guard installed, HYK-513); a remote UNC path is never stat'ed so a UNC alias of this very machine that is not an administrative-share spelling is judged `remote`; one synchronous stat cannot be interrupted (the 200 ms budget is checked between steps); the `\\\\?\\` and `\\??\\` leak cells are synthetic because Node cannot open `\\??\\` while the writer can; Linux and Node 20 (CI) were not run on this machine. See docs/enforcement-known-gaps.md gap#117.",
+      "invocation_note": "Not hook-installed as a device: the hooks' entry points call scripts/check/path-identity.mjs (dynamic import inside try/catch) only when HARNESS_PATH_SHADOW_LOG is set; putting that variable into the main-checkout and control-room settings is a separate, human-approved step. This report tool is run by hand."
     },
     {
       "id": "ci-fail-annotate",

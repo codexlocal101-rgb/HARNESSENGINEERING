@@ -134,11 +134,30 @@ if (invokedDirectly) {
     process.exit(0);
   }
 
-  const result = checkDoneLineWrite({
-    filePath,
-    toolInput,
-    repoRoot: repoRoot(),
-  });
+  const root = repoRoot();
+  const result = checkDoneLineWrite({ filePath, toolInput, repoRoot: root });
+  // HYK-512 slice 1 (shadow): verdict above is final; compute-only + record.
+  // Loaded lazily inside try/catch (a missing/broken module never reaches the
+  // hook result; copies of this file without it keep working).
+  try {
+    if (process.env.HARNESS_PATH_SHADOW_LOG) {
+      const { shadowRecord } = await import("./path-identity.mjs");
+      shadowRecord({
+        guard: "done",
+        role: process.env.HARNESS_ROLE,
+        tool: toolName,
+        rawPath: filePath,
+        root,
+        oldVerdict: result.ok ? "allow" : "deny",
+        decide: (p) =>
+          checkDoneLineWrite({ filePath: p, toolInput, repoRoot: root }).ok
+            ? "allow"
+            : "deny",
+      });
+    }
+  } catch {
+    // shadow side only: never reaches the hook result.
+  }
   if (result.ok) {
     process.exit(0);
   }

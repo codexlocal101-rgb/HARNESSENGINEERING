@@ -421,12 +421,43 @@ if (invokedDirectly) {
     process.exit(0);
   }
 
+  const root = repoRoot();
   const result = checkRoleWrite({
     role: process.env.HARNESS_ROLE,
     filePath,
-    repoRoot: repoRoot(),
+    repoRoot: root,
     toolInput,
   });
+  // HYK-512 slice 1 (shadow): the verdict above is final and untouched. The
+  // new location+identity judgement is only computed and, when
+  // HARNESS_PATH_SHADOW_LOG is set, a divergence/timeout line is recorded.
+  // Loaded lazily inside try/catch so a missing or broken module can never
+  // reach the hook result (and copies of this file that lack it keep working).
+  const verdictOf = (r) => (!r.ok ? "deny" : r.warn ? "warn" : "allow");
+  try {
+    if (process.env.HARNESS_PATH_SHADOW_LOG) {
+      const { shadowRecord } = await import("./path-identity.mjs");
+      shadowRecord({
+        guard: "role",
+        role: process.env.HARNESS_ROLE,
+        tool: toolName,
+        rawPath: filePath,
+        root,
+        oldVerdict: verdictOf(result),
+        decide: (p) =>
+          verdictOf(
+            checkRoleWrite({
+              role: process.env.HARNESS_ROLE,
+              filePath: p,
+              repoRoot: root,
+              toolInput,
+            }),
+          ),
+      });
+    }
+  } catch {
+    // shadow side only: never reaches the hook result.
+  }
   if (result.warn) {
     console.error(result.reason);
   }

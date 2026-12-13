@@ -234,12 +234,44 @@ if (invokedDirectly) {
   }
   const toolInput = hookInput.tool_input || {};
   const filePath = toolInput.file_path || toolInput.notebook_path;
+  const root = repoRoot();
   const result = checkReportStyle({
     toolName: hookInput.tool_name,
     filePath,
     toolInput,
-    repoRoot: repoRoot(),
+    repoRoot: root,
   });
+  // HYK-512 slice 1 (shadow): verdict above is final; compute-only + record.
+  // Loaded lazily inside try/catch (a missing/broken module never reaches the
+  // hook result; copies of this file without it keep working).
+  if (
+    process.env.HARNESS_PATH_SHADOW_LOG &&
+    typeof filePath === "string" &&
+    filePath.length > 0
+  ) {
+    try {
+      const { shadowRecord } = await import("./path-identity.mjs");
+      shadowRecord({
+        guard: "style",
+        role: process.env.HARNESS_ROLE,
+        tool: hookInput.tool_name,
+        rawPath: filePath,
+        root,
+        oldVerdict: result.status === "BLOCK" ? "deny" : "allow",
+        decide: (p) =>
+          checkReportStyle({
+            toolName: hookInput.tool_name,
+            filePath: p,
+            toolInput,
+            repoRoot: root,
+          }).status === "BLOCK"
+            ? "deny"
+            : "allow",
+      });
+    } catch {
+      // shadow side only: never reaches the hook result.
+    }
+  }
   if (result.status === "BLOCK") {
     console.error(result.reason);
     process.exit(2);
