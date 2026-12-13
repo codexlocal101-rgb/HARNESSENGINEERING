@@ -846,7 +846,7 @@ function pmHookRunEnv({ filePath, extra, dropTemp }) {
   return { status: r.status, stderr: r.stderr };
 }
 
-test("(T9) the real hook entry point reads the temp root from ITS environment: inside -> exit 0, hole -> exit 2, no temp variables -> only the control room passes", () => {
+test("(T9) the real hook entry point reads the temp root from ITS environment: inside -> exit 0, hole -> exit 2, unusable temp variables -> only the control room passes", () => {
   withSyntheticTemp(({ top, root, claude }) => {
     const e = { TEMP: root, TMP: root, TMPDIR: root };
     const inside = `${fwd(claude)}/sess/a.md`;
@@ -858,15 +858,21 @@ test("(T9) the real hook entry point reads the temp root from ITS environment: i
     const refused = pmHookRunEnv({ filePath: hole, extra: e, dropTemp: true });
     assert.equal(refused.status, 2);
     assert.match(refused.stderr, /PM may not write/);
+    // "Unreadable" is made with explicit values that point nowhere: on Windows
+    // the OS puts a default TEMP back into a child whose environment lacks
+    // one, so merely dropping the variables would not test this branch there.
+    const nowhere = join(top, "no-such-temp-root");
+    const unusable = { TEMP: nowhere, TMP: nowhere, TMPDIR: nowhere };
     assert.equal(
-      pmHookRunEnv({ filePath: inside, extra: {}, dropTemp: true }).status,
+      pmHookRunEnv({ filePath: inside, extra: unusable, dropTemp: true })
+        .status,
       2,
-      "root unreadable -> temp allow closed",
+      "root unresolvable -> temp allow closed",
     );
     assert.equal(
       pmHookRunEnv({
         filePath: `${CONTROL_ROOM_ROOT}/STATUS.md`,
-        extra: {},
+        extra: unusable,
         dropTemp: true,
       }).status,
       0,
