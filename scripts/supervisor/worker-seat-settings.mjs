@@ -26,6 +26,17 @@
 // constrain, and an old worktree may not have the file at all. The path is
 // always an argument -- this file contains no machine path.
 //
+// Routine cleanup (HYK-513-seat-hook-prep-1, review P2-4): the launcher names
+// each seat's file `<Role>-<PID>.json` in one folder and never deletes it. When
+// THIS call writes a file whose own name has that exact form, it also deletes
+// sibling files in the same folder that (a) match `^(CODER|REVIEW|VERIFY|PM)-
+// <digits>.json$` exactly, (b) are regular files (a link or folder is left
+// alone) and (c) have a modification time older than 14 days. The file just
+// written, every other name form, subfolders and every other folder are never
+// touched. A cleanup problem is never an error: it cannot change the exit code
+// or stop a seat from starting. One extra stdout line is printed only when
+// something was deleted.
+//
 // Honest limits: the file content does not depend on the role (the role
 // reaches the hooks through env HARNESS_ROLE at run time, set by the
 // launcher); the role is validated so a typo cannot silently produce a file.
@@ -33,6 +44,7 @@
 
 import {
   mkdirSync,
+  readdirSync,
   renameSync,
   rmSync,
   statSync,
@@ -44,6 +56,9 @@ import { getEngineAttr, getKnownEngines } from "../check/engine-profile.mjs";
 export const SEAT_ROLES = Object.freeze(["CODER", "REVIEW", "VERIFY", "PM"]);
 export const SEAT_MODES = Object.freeze(["shadow", "enforce"]);
 export const SEAT_MATCHER = "Edit|Write|MultiEdit|NotebookEdit";
+export const SEAT_SETTINGS_NAME_RE =
+  /^(?:CODER|REVIEW|VERIFY|PM)-[0-9]+\.json$/;
+export const SEAT_SETTINGS_MAX_AGE_MS = 14 * 24 * 60 * 60 * 1000;
 
 const SHADOW_SCRIPT = "scripts/check/worker-hook-shadow.mjs";
 const ENFORCE_SCRIPTS = Object.freeze([
@@ -156,6 +171,34 @@ function writeAtomically(target, text) {
   }
 }
 
+// -> number of files deleted. Never throws (a cleanup problem is not an
+// error). Only runs when the file just written has the launcher's own name
+// form, so an arbitrary --out folder is never swept.
+export function pruneStaleSeatSettings(writtenPath, nowMs = Date.now()) {
+  let removed = 0;
+  try {
+    const written = path.resolve(writtenPath);
+    if (!SEAT_SETTINGS_NAME_RE.test(path.basename(written))) return 0;
+    const dir = path.dirname(written);
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (!entry.isFile() || !SEAT_SETTINGS_NAME_RE.test(entry.name)) continue;
+      const full = path.join(dir, entry.name);
+      if (full === written) continue;
+      try {
+        if (nowMs - statSync(full).mtimeMs <= SEAT_SETTINGS_MAX_AGE_MS)
+          continue;
+        rmSync(full, { force: true });
+        removed += 1;
+      } catch {
+        // one file that cannot be inspected or deleted: leave it, go on
+      }
+    }
+  } catch {
+    // folder unreadable: nothing to clean, never an error
+  }
+  return removed;
+}
+
 // -> { exitCode, stdout, stderr }. Argument and file problems come back as
 // exitCode 1; only a non-usage fault (e.g. a broken engine registry) throws,
 // and the CLI entry maps that to exit 1 too.
@@ -197,9 +240,14 @@ export function generateSeatSettings(argv) {
     }
     const settings = buildSeatSettings({ judgeRoot, mode: args.mode });
     writeAtomically(args.out, `${JSON.stringify(settings, null, 2)}\n`);
+    const pruned = pruneStaleSeatSettings(args.out);
     return {
       exitCode: 0,
-      stdout: `worker-seat-settings: wrote ${args.out} (role=${args.role} mode=${args.mode} engine=${args.engine})\n`,
+      stdout:
+        `worker-seat-settings: wrote ${args.out} (role=${args.role} mode=${args.mode} engine=${args.engine})\n` +
+        (pruned > 0
+          ? `worker-seat-settings: pruned ${pruned} stale seat settings file(s) (older than 14 days)\n`
+          : ""),
       stderr: "",
     };
   } catch (err) {

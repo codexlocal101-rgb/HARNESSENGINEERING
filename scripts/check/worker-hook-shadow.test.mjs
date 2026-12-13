@@ -32,6 +32,7 @@ import {
   SHADOW_WRITE_TOOLS,
   buildErrorRecord,
   buildShadowRecord,
+  isAbsoluteLogPath,
   reasonCode,
 } from "./worker-hook-shadow.mjs";
 import { checkRoleWrite } from "./role-guard.mjs";
@@ -559,4 +560,131 @@ test("error record shape and the recorder's tool set (hand-written)", () => {
   );
   assert.equal(SHADOW_LOG_ENV, "HARNESS_HOOK_SHADOW_LOG");
   assert.equal(SHADOW_MAX_LOG_BYTES, 5 * 1024 * 1024);
+});
+
+// ------------------------------------- HYK-513-seat-hook-prep-1: absolute log path
+
+// A relative / drive-relative / `~` log path would resolve against the hook's
+// cwd (the worker's worktree) and create a file there. The recorder must skip:
+// no file, no judgement, exactly one stderr line, exit 0, stdout empty. The
+// expected values below are hand-written, not read back from the recorder.
+// The same four values are "not absolute" on Windows AND on POSIX (a file
+// literally named `C:x.jsonl` would be relative there), so no platform branch.
+const NOT_ABSOLUTE_LOGS = [
+  ["relative name", "rel-shadow.jsonl"],
+  ["dot-relative", "./sub/rel-shadow.jsonl"],
+  ["drive-relative C:x", "C:rel-shadow.jsonl"],
+  ["tilde-leading", "~/rel-shadow.jsonl"],
+];
+
+for (const [label, value] of NOT_ABSOLUTE_LOGS) {
+  test(`non-absolute log path (${label}): nothing created, one stderr line, exit 0, stdout empty`, () => {
+    const cwdBefore = readdirSync(repoDir).sort();
+    const sandboxBefore = readdirSync(sandbox).sort();
+    const r = runRecorder({
+      stdin: writePayload(["src", "a.mjs"]),
+      log: value,
+    });
+    assert.equal(r.status, 0);
+    assert.equal(r.stdout, "");
+    assert.equal(
+      r.stderr,
+      `worker-hook-shadow: log path is not absolute (${JSON.stringify(value)}) -- record skipped\n`,
+    );
+    assert.equal(r.stderr.trim().split("\n").length, 1);
+    // the cwd (= the synthetic worktree) and the sandbox root are unchanged
+    assert.deepEqual(readdirSync(repoDir).sort(), cwdBefore);
+    assert.deepEqual(readdirSync(sandbox).sort(), sandboxBefore);
+    assert.equal(existsSync(path.join(repoDir, path.basename(value))), false);
+    assert.equal(existsSync(path.join(repoDir, "sub")), false);
+  });
+}
+
+test("non-absolute log path: the guards are not even called (no judgement); absolute path is the control", () => {
+  const marker = path.join(sandbox, "guard-called.marker");
+  const script = judgeTree(
+    "marker-judge",
+    `import { writeFileSync } from "node:fs";\n` +
+      `export function checkRoleWrite() { writeFileSync(${JSON.stringify(marker)}, "x"); return { ok: true, reason: "x" }; }\n`,
+  );
+  const r1 = runRecorder({
+    stdin: writePayload(["src", "a.mjs"]),
+    log: "rel-shadow.jsonl",
+    script,
+  });
+  assert.equal(r1.status, 0, r1.stderr);
+  assert.equal(r1.stdout, "");
+  assert.match(r1.stderr, /log path is not absolute/);
+  assert.equal(
+    existsSync(marker),
+    false,
+    "guard must not run for a refused path",
+  );
+
+  const log = freshLog();
+  const r2 = runRecorder({
+    stdin: writePayload(["src", "a.mjs"]),
+    log,
+    script,
+  });
+  assert.equal(r2.status, 0, r2.stderr);
+  assert.equal(r2.stdout, "");
+  assert.equal(r2.stderr, "");
+  assert.equal(
+    existsSync(marker),
+    true,
+    "control: guard runs for an absolute path",
+  );
+  assert.equal(lines(log).length, 1);
+});
+
+test("absolute log path (control): one record, same bytes-shape as before the change", () => {
+  const log = freshLog();
+  const r = runRecorder({ stdin: writePayload(["src", "a.mjs"]), log });
+  assert.equal(r.status, 0);
+  assert.equal(r.stdout, "");
+  assert.equal(r.stderr, "");
+  const rec = JSON.parse(lines(log)[0]);
+  assert.equal(rec.verdict, "allow");
+  assert.equal(rec.v1_exit, 0);
+});
+
+test("isAbsoluteLogPath: hand-written table, one expectation set per platform", () => {
+  const windows = process.platform === "win32";
+  const table = [
+    // [value, absolute on Windows, absolute on POSIX]
+    ["C:\\logs\\a.jsonl", true, false],
+    ["C:/logs/a.jsonl", true, false],
+    ["\\\\host\\share\\a.jsonl", true, false],
+    ["//host/share/a.jsonl", true, true],
+    ["/logs/a.jsonl", false, true],
+    ["\\logs\\a.jsonl", false, false],
+    ["C:a.jsonl", false, false],
+    ["a.jsonl", false, false],
+    ["./a.jsonl", false, false],
+    ["../a.jsonl", false, false],
+    ["~/a.jsonl", false, false],
+    ["", false, false],
+  ];
+  for (const [value, onWindows, onPosix] of table) {
+    // both columns are checked on any host through the `platform` argument ...
+    assert.equal(
+      isAbsoluteLogPath(value, "win32"),
+      onWindows,
+      `win32 ${JSON.stringify(value)}`,
+    );
+    assert.equal(
+      isAbsoluteLogPath(value, "linux"),
+      onPosix,
+      `linux ${JSON.stringify(value)}`,
+    );
+    // ... and the default (no argument) is the column of the host running this
+    assert.equal(
+      isAbsoluteLogPath(value),
+      windows ? onWindows : onPosix,
+      JSON.stringify(value),
+    );
+  }
+  assert.equal(isAbsoluteLogPath(undefined), false);
+  assert.equal(isAbsoluteLogPath(42), false);
 });

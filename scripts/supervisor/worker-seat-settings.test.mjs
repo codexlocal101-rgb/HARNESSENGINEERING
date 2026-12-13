@@ -27,6 +27,7 @@ import {
   readFileSync,
   realpathSync,
   rmSync,
+  utimesSync,
   writeFileSync,
 } from "node:fs";
 import os from "node:os";
@@ -776,4 +777,434 @@ test("enforce commands refuse (exit 2) when the hook script cannot run, shadow d
       else assert.notEqual(r.status, 2, `${mode} must never block: ${c}`);
     }
   }
+});
+
+// ---------------------------- HYK-513-seat-hook-prep-1: routine cleanup (P2-4)
+
+// A folder shaped like the launcher's `seat-settings\` folder. Expected survivors
+// are written out by hand below; the "old" mtimes are planted relative to the
+// real clock at run time (the CLI child reads the same real clock).
+const DAY_S = 24 * 60 * 60;
+
+function plantFile(dir, name, ageDays, body = "{}\n") {
+  const file = path.join(dir, name);
+  writeFileSync(file, body);
+  const t = Math.floor(Date.now() / 1000) - Math.round(ageDays * DAY_S);
+  utimesSync(file, t, t);
+  return file;
+}
+
+function cleanupFolder(label) {
+  const dir = path.join(sandbox, `cleanup-${label}`);
+  mkdirSync(dir, { recursive: true });
+  return dir;
+}
+
+test("cleanup: stale <Role>-<digits>.json files are deleted; every other name, kind and folder is untouched", () => {
+  const dir = cleanupFolder("main");
+  plantFile(dir, "CODER-111.json", 30); // stale, exact name form -> deleted
+  plantFile(dir, "REVIEW-222.json", 15); // stale -> deleted
+  plantFile(dir, "VERIFY-333.json", 13); // 13 days: younger than the cap -> kept
+  plantFile(dir, "PM-444.json", 0); // fresh -> kept
+  plantFile(dir, "ORCH-555.json", 60); // role not in the seat list -> kept
+  plantFile(dir, "CODER-6a.json", 60); // not all digits -> kept
+  plantFile(dir, "CODER-7.json.tmp-123", 60); // temp-file name form -> kept
+  plantFile(dir, "coder-8.json", 60); // lower-case role -> kept
+  plantFile(dir, "notes.txt", 60); // other file -> kept
+  plantFile(dir, "CODER-12.json.bak", 60); // other suffix -> kept
+  mkdirSync(path.join(dir, "CODER-9.json")); // a DIRECTORY with the name form -> kept
+  writeFileSync(path.join(dir, "CODER-9.json", "inner.json"), "{}\n");
+  // make the directory itself 60 days old: only its KIND keeps it alive
+  const oldT = Math.floor(Date.now() / 1000) - 60 * DAY_S;
+  utimesSync(path.join(dir, "CODER-9.json"), oldT, oldT);
+  const sub = path.join(dir, "sub");
+  mkdirSync(sub);
+  plantFile(sub, "CODER-10.json", 60); // a subfolder is never entered -> kept
+  const neighbour = cleanupFolder("neighbour");
+  plantFile(neighbour, "CODER-11.json", 60); // another folder -> kept
+
+  const out = path.join(dir, "CODER-999.json");
+  const r = runCli(
+    cliArgs({ role: "CODER", engine: "claude", mode: "shadow", out }),
+  );
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stderr, "");
+  const outLines = r.stdout.trimEnd().split("\n");
+  assert.equal(outLines.length, 2);
+  assert.match(outLines[0], /^worker-seat-settings: wrote .*CODER-999\.json /);
+  assert.equal(
+    outLines[1],
+    "worker-seat-settings: pruned 2 stale seat settings file(s) (older than 14 days)",
+  );
+  assert.deepEqual(readdirSync(dir).sort(), [
+    "CODER-12.json.bak",
+    "CODER-6a.json",
+    "CODER-7.json.tmp-123",
+    "CODER-9.json",
+    "CODER-999.json",
+    "ORCH-555.json",
+    "PM-444.json",
+    "VERIFY-333.json",
+    "coder-8.json",
+    "notes.txt",
+    "sub",
+  ]);
+  assert.deepEqual(readdirSync(path.join(dir, "CODER-9.json")), ["inner.json"]);
+  assert.deepEqual(readdirSync(sub), ["CODER-10.json"]);
+  assert.deepEqual(readdirSync(neighbour), ["CODER-11.json"]);
+  assert.deepEqual(
+    JSON.parse(readFileSync(out, "utf8")),
+    expectedSettings("shadow"),
+  );
+});
+
+test("cleanup: nothing stale -> the success output is the single unchanged line", () => {
+  const dir = cleanupFolder("nothing-stale");
+  plantFile(dir, "PM-1.json", 1);
+  const out = path.join(dir, "REVIEW-2.json");
+  const r = runCli(
+    cliArgs({ role: "REVIEW", engine: "claude", mode: "shadow", out }),
+  );
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout.trimEnd().split("\n").length, 1);
+  assert.match(
+    r.stdout,
+    /^worker-seat-settings: wrote .*REVIEW-2\.json \(role=REVIEW mode=shadow engine=claude\)\n$/,
+  );
+  assert.deepEqual(readdirSync(dir).sort(), ["PM-1.json", "REVIEW-2.json"]);
+});
+
+test("cleanup: an --out whose own name is not the launcher's name form sweeps nothing", () => {
+  const dir = cleanupFolder("other-name");
+  plantFile(dir, "CODER-1.json", 90);
+  const out = path.join(dir, "custom-settings.json");
+  const r = runCli(
+    cliArgs({ role: "CODER", engine: "claude", mode: "shadow", out }),
+  );
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout.trimEnd().split("\n").length, 1);
+  assert.deepEqual(readdirSync(dir).sort(), [
+    "CODER-1.json",
+    "custom-settings.json",
+  ]);
+});
+
+test("cleanup: the codex no-op and a failed run delete nothing", () => {
+  const dir = cleanupFolder("no-write");
+  plantFile(dir, "CODER-1.json", 90);
+  const codex = runCli(
+    cliArgs({
+      role: "CODER",
+      engine: "codex",
+      mode: "shadow",
+      out: path.join(dir, "CODER-2.json"),
+    }),
+  );
+  assert.equal(codex.status, 0, codex.stderr);
+  const failed = runCli(
+    cliArgs({
+      role: "CODER",
+      engine: "claude",
+      mode: "shadow",
+      judgeRoot: path.join(sandbox, "empty-judge-root"),
+      out: path.join(dir, "CODER-3.json"),
+    }),
+  );
+  assert.equal(failed.status, 1);
+  assert.deepEqual(readdirSync(dir), ["CODER-1.json"]);
+});
+
+test("cleanup: the file being rewritten is never its own victim (stale same-name file is replaced, not deleted)", () => {
+  const dir = cleanupFolder("same-name");
+  const out = plantFile(dir, "PM-777.json", 90, "old\n");
+  const r = runCli(
+    cliArgs({ role: "PM", engine: "claude", mode: "shadow", out }),
+  );
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout.trimEnd().split("\n").length, 1);
+  assert.deepEqual(
+    JSON.parse(readFileSync(out, "utf8")),
+    expectedSettings("shadow"),
+  );
+});
+
+test("pruneStaleSeatSettings: the 14-day boundary is exclusive (injected clock, whole-second mtime)", async () => {
+  const m = await import("./worker-seat-settings.mjs");
+  assert.equal(m.SEAT_SETTINGS_MAX_AGE_MS, 14 * 24 * 60 * 60 * 1000);
+  const dir = cleanupFolder("boundary");
+  const t = 1_700_000_000; // whole seconds: mtimeMs is exact on every filesystem
+  const old = path.join(dir, "CODER-1.json");
+  writeFileSync(old, "{}\n");
+  utimesSync(old, t, t);
+  const written = path.join(dir, "PM-2.json");
+  writeFileSync(written, "{}\n");
+  // exactly 14 days old -> kept ; one millisecond more -> deleted
+  assert.equal(
+    m.pruneStaleSeatSettings(written, t * 1000 + m.SEAT_SETTINGS_MAX_AGE_MS),
+    0,
+  );
+  assert.equal(existsSync(old), true);
+  assert.equal(
+    m.pruneStaleSeatSettings(
+      written,
+      t * 1000 + m.SEAT_SETTINGS_MAX_AGE_MS + 1,
+    ),
+    1,
+  );
+  assert.equal(existsSync(old), false);
+  assert.equal(existsSync(written), true);
+  // even when the injected clock makes the just-written file look 40 days old,
+  // it is never its own victim
+  assert.equal(
+    m.pruneStaleSeatSettings(written, Date.now() + 40 * 24 * 60 * 60 * 1000),
+    0,
+  );
+  assert.equal(existsSync(written), true);
+  // an unreadable / missing folder is not an error
+  assert.equal(
+    m.pruneStaleSeatSettings(path.join(dir, "no-such", "CODER-3.json")),
+    0,
+  );
+});
+
+// -------------- HYK-513-seat-hook-prep-1: the patch document's unit blocks
+
+// The patch document (docs/control-room-patches/HYK-513-seat-hook-settings.md)
+// carries the launcher patch as machine-extractable units. These cells run the
+// repo's own apply tool (control-room-patch-apply.mjs, as a child process) on a
+// SYNTHETIC launcher copy -- never the real control-room file -- then run the
+// document's revert units on the result and compare bytes.
+const PATCH_DOC = path.join(
+  REPO_ROOT,
+  "docs",
+  "control-room-patches",
+  "HYK-513-seat-hook-settings.md",
+);
+const PATCH_APPLY = path.join(
+  REPO_ROOT,
+  "scripts",
+  "check",
+  "control-room-patch-apply.mjs",
+);
+const BEFORE_SHA256 =
+  "b009f9eab4778f61e50455fde8e75765adb027b472008ce2fc23c235b46a76fc";
+const ORIGINAL_CLAUDE_LINE =
+  "  claude --model $claudeModel --effort $claudeEffort --dangerously-skip-permissions --append-system-prompt $rule";
+
+// Same shape around the two anchors as the real launcher (the anchor sentences
+// and their neighbours), everything else shortened. Written by hand.
+function syntheticLauncher(eol) {
+  return [
+    "param(",
+    '  [string]$Role = "CODER",',
+    '  [string]$Engine = ""',
+    ")",
+    "$JudgeRoot = 'C:\\synthetic\\main'",
+    "function Get-JudgeCli([string]$rel) { return (Join-Path $JudgeRoot $rel) }",
+    '$launchRulesCli = Get-JudgeCli "scripts/supervisor/worker-launch-rules.mjs"',
+    "try {",
+    '  Write-Host "registry"',
+    "} catch {",
+    '  Write-Warning "HYK-464: synthetic registry failure"',
+    "}",
+    "",
+    'if ($Engine -eq "codex") {',
+    "  codex --model $codexModel -a never",
+    "} else {",
+    '  $env:CLAUDE_CONFIG_DIR = "C:\\synthetic\\claude"',
+    "  $claudeModel = $Model",
+    "  $claudeEffort = $Effort",
+    ORIGINAL_CLAUDE_LINE,
+    "}",
+    "",
+  ].join(eol);
+}
+
+function fenceBodies(docText, tag) {
+  const re = new RegExp("```" + tag + "\\r?\\n([\\s\\S]*?)\\r?\\n```", "g");
+  return [...docText.matchAll(re)].map((m) => m[1]);
+}
+
+function runApply(docFile, sourceFile, outFile) {
+  return spawnSync(
+    process.execPath,
+    [PATCH_APPLY, "--doc", docFile, "--source", sourceFile, "--out", outFile],
+    { encoding: "utf8", env: cleanEnv(), timeout: 30000 },
+  );
+}
+
+let unitCounter = 0;
+function unitPath(name) {
+  return path.join(sandbox, "units", `${unitCounter++}-${name}`);
+}
+
+// doc text whose revert fences are re-tagged as unit fences (the apply tool
+// only extracts the unit tag)
+function revertAsUnitDoc(docText, transform = (b) => b) {
+  return fenceBodies(docText, "control-room-patch-revert")
+    .map(transform)
+    .map((b) => "```control-room-patch-unit\n" + b + "\n```")
+    .join("\n\n");
+}
+
+function applyThenRevert(eol, mutateRevertBody) {
+  const original = unitPath(`launcher-${eol === "\r\n" ? "crlf" : "lf"}.ps1`);
+  mkdirSync(path.dirname(original), { recursive: true });
+  writeFileSync(original, syntheticLauncher(eol));
+  const applied = unitPath("applied.ps1");
+  const a = runApply(PATCH_DOC, original, applied);
+  assert.equal(a.status, 0, a.stdout + a.stderr);
+  const revertDoc = unitPath("revert-doc.md");
+  writeFileSync(
+    revertDoc,
+    revertAsUnitDoc(readFileSync(PATCH_DOC, "utf8"), mutateRevertBody),
+  );
+  const reverted = unitPath("reverted.ps1");
+  const v = runApply(revertDoc, applied, reverted);
+  return { original, applied, reverted, apply: a, revert: v };
+}
+
+for (const [label, eol] of [
+  ["LF", "\n"],
+  ["CRLF", "\r\n"],
+]) {
+  test(`patch units (${label} launcher): apply -> markers, switch and else-line as written; revert -> bytes equal to the original`, () => {
+    const { original, applied, reverted, revert } = applyThenRevert(eol);
+    const before = readFileSync(original);
+    const text = readFileSync(applied, "utf8");
+    const count = (needle) => text.split(needle).length - 1;
+    // begin / end marker lines, once each, for both units
+    for (const marker of [
+      "# >>> HYK-513 seat hooks (shadow) begin",
+      "# <<< HYK-513 seat hooks (shadow) end",
+      "# >>> HYK-513 seat hooks (shadow) claude-line begin",
+      "# <<< HYK-513 seat hooks (shadow) claude-line end",
+    ]) {
+      assert.equal(count(marker), 1, marker);
+    }
+    // line endings stay uniform: no bare LF in a CRLF file, no CR in an LF file
+    if (eol === "\r\n") assert.equal(/(?<!\r)\n/.test(text), false);
+    else assert.equal(text.includes("\r"), false);
+    // switch: read -> cleared -> default-off variable -> guarded by exactly "1"
+    const iRead = text.indexOf(
+      "$seatHookSwitch = $env:HARNESS_SEAT_HOOK_TEST_SEAT",
+    );
+    const iClear = text.indexOf("Remove-Item Env:HARNESS_SEAT_HOOK_TEST_SEAT");
+    const iNull = text.indexOf("$seatSettingsPath = $null");
+    const iIf = text.indexOf('if ($seatHookSwitch -eq "1") {');
+    assert.ok(
+      iRead >= 0 && iRead < iClear && iClear < iNull && iNull < iIf,
+      "switch order",
+    );
+    assert.equal(count("HARNESS_HOOK_SHADOW_LOG = "), 1);
+    assert.ok(
+      text.indexOf("HARNESS_HOOK_SHADOW_LOG = ") > iIf,
+      "log env only inside the switch branch",
+    );
+    // claude line: --settings sits BEFORE --append-system-prompt, only when a path exists
+    const withHooks = text
+      .split(eol)
+      .find((l) => l.includes("--settings $seatSettingsPath"));
+    assert.ok(
+      withHooks.indexOf("--settings") <
+        withHooks.indexOf("--append-system-prompt"),
+    );
+    // switch off -> the else-branch line is byte-for-byte the original claude line (indented)
+    assert.ok(
+      text.includes(`  } else {${eol}  ${ORIGINAL_CLAUDE_LINE}${eol}  }${eol}`),
+      "else-branch carries the original line unchanged",
+    );
+    // revert: the document's own revert units give the original bytes back
+    assert.equal(revert.status, 0, revert.stdout + revert.stderr);
+    assert.equal(Buffer.compare(readFileSync(reverted), before), 0);
+    assert.notEqual(Buffer.compare(readFileSync(applied), before), 0);
+    // the apply tool never wrote to its source
+    assert.equal(Buffer.compare(readFileSync(original), before), 0);
+  });
+}
+
+test("patch units: the document itself -- two unit fences, two revert fences, SHA and switch facts", () => {
+  const doc = readFileSync(PATCH_DOC, "utf8");
+  const units = fenceBodies(doc, "control-room-patch-unit");
+  const reverts = fenceBodies(doc, "control-room-patch-revert");
+  assert.equal(units.length, 2);
+  assert.equal(reverts.length, 2);
+  assert.deepEqual(
+    units.map((u) => u.split("\n")[0]),
+    ["id: hyk513-seat-hooks-block", "id: hyk513-seat-hooks-claude-line"],
+  );
+  assert.deepEqual(
+    reverts.map((u) => u.split("\n")[0]),
+    [
+      "id: hyk513-seat-hooks-block-revert",
+      "id: hyk513-seat-hooks-claude-line-revert",
+    ],
+  );
+  const facts = fenceBodies(doc, "text")[0];
+  assert.equal(
+    facts,
+    [
+      "unit-set: hyk513-seat-hooks-shadow",
+      `before_sha256: ${BEFORE_SHA256}`,
+      "switch_env: HARNESS_SEAT_HOOK_TEST_SEAT",
+      "switch_default: off",
+    ].join("\n"),
+  );
+  // the same SHA is in the document's own table and in the one-line backup/revert commands
+  assert.ok(doc.includes(`\`${BEFORE_SHA256}\``));
+  assert.ok(doc.includes(BEFORE_SHA256.toUpperCase()));
+  assert.ok(
+    doc.includes(
+      "Copy-Item -LiteralPath .\\orca-worker-seat.ps1 -Destination .\\orca-worker-seat.ps1.pre-hyk513",
+    ),
+  );
+  assert.ok(
+    doc.includes(
+      "Copy-Item -LiteralPath .\\orca-worker-seat.ps1.pre-hyk513 -Destination .\\orca-worker-seat.ps1 -Force",
+    ),
+  );
+  // the units never mention the real control-room folder
+  assert.equal(
+    units.concat(reverts).join("\n").includes("하네스-관제실"),
+    false,
+  );
+});
+
+test("patch units: a drifted launcher is refused (anchor missing / anchor not unique) and nothing is written", () => {
+  const drifted = unitPath("drifted.ps1");
+  mkdirSync(path.dirname(drifted), { recursive: true });
+  writeFileSync(
+    drifted,
+    syntheticLauncher("\n").replace(
+      " --append-system-prompt $rule",
+      " --append-system-prompt $ruleX",
+    ),
+  );
+  const out1 = unitPath("drifted-out.ps1");
+  const r1 = runApply(PATCH_DOC, drifted, out1);
+  assert.equal(r1.status, 3);
+  assert.match(r1.stderr, /ANCHOR_NOT_FOUND/);
+  assert.equal(existsSync(out1), false);
+
+  const twice = unitPath("twice.ps1");
+  writeFileSync(twice, syntheticLauncher("\n") + syntheticLauncher("\n"));
+  const out2 = unitPath("twice-out.ps1");
+  const r2 = runApply(PATCH_DOC, twice, out2);
+  assert.equal(r2.status, 4);
+  assert.match(r2.stderr, /ANCHOR_NOT_UNIQUE/);
+  assert.equal(existsSync(out2), false);
+});
+
+test("patch units: a revert document with one line missing does NOT give the original back (the byte comparison is not vacuous)", () => {
+  const dropLine = (body) =>
+    body
+      .split("\n")
+      .filter(
+        (l) => !l.startsWith("Remove-Item Env:HARNESS_SEAT_HOOK_TEST_SEAT"),
+      )
+      .join("\n");
+  const { revert } = applyThenRevert("\n", dropLine);
+  // the anchor of the revert unit no longer matches the applied text -> refused
+  assert.notEqual(revert.status, 0);
+  assert.match(revert.stderr, /ANCHOR_NOT_FOUND/);
 });
