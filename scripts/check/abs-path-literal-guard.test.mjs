@@ -1,10 +1,11 @@
-// abs-path-literal-guard.test.mjs -- HYK-476 slice A + B-1.
+// abs-path-literal-guard.test.mjs -- HYK-476 slice A + B-1 + B-2.
 //
 // Synthetic inputs only: source text held in strings, and throw-away git
 // repositories under os.tmpdir(). The real repository's full-scan values are
-// NEVER asserted here (they are recorded in the round's result file; the
-// guard is report-only in this change). Absolute-path text is assembled from
-// parts so this file itself carries no absolute-path literal.
+// NEVER asserted here (they are recorded in the round's result file). B-2: the
+// changed-files scan is red (exit 1 + `::error` lines), the full scan stays
+// report-only. Absolute-path text is assembled from parts so this file itself
+// carries no absolute-path literal.
 //
 // Child processes: only `node <guard>` and `git` -- there is no child
 // `node --test` here, so no reporter / Node-version dependent output is read.
@@ -27,6 +28,8 @@ import {
   escapeData,
   escapeProperty,
   formatReport,
+  parseNameStatusZ,
+  resolveChangedFilesZ,
   runCli,
   scanSource,
 } from "./abs-path-literal-guard.mjs";
@@ -452,7 +455,7 @@ describe("report formatting", () => {
     );
     assert.equal(rep.lines.filter((l) => l.startsWith("::notice")).length, 1);
   });
-  test("without report-only a violation exits 1 and prints plain file:line lines", () => {
+  test("without report-only a V1 exits 1: one ::error naming file, line, what flowed and the two ways to fix; one summary ::error; stdout", () => {
     const rep = formatReport(
       buildResult([["a/b.mjs", `readFileSync(${L});`]]),
       {
@@ -461,10 +464,79 @@ describe("report formatting", () => {
       },
     );
     assert.equal(rep.exitCode, 1);
-    assert.match(rep.lines[0], /^a\/b\.mjs:1: V1: /);
-    assert.equal(rep.stream, "stderr");
+    assert.equal(rep.stream, "stdout");
+    const errors = rep.lines.filter((l) => l.startsWith("::error"));
+    assert.equal(errors.length, 2, rep.lines.join("\n"));
+    assert.match(
+      errors[0],
+      /^::error file=a\/b\.mjs,line=1,title=abs-path-literal-guard V1::/,
+    );
+    assert.match(
+      errors[0],
+      /absolute-path literal used directly in a fs \/ child_process call or cwd:/,
+    );
+    assert.match(errors[0], /fails \(ENOENT\) on CI/);
+    assert.match(
+      errors[0],
+      /\(1\) replace the literal with a SYNTHETIC root \(a temp folder, or a path the test builds itself\)/,
+    );
+    assert.match(
+      errors[0],
+      /\(2\) .*`\/\/ abs-path-ok\(<kind>\): <reason, 10\+ characters>` on this line or the line directly above/,
+    );
+    assert.match(
+      errors[0],
+      /kind = synthetic \| frozen-fixture \| env-gated \| production-default/,
+    );
+    assert.match(
+      errors[1],
+      /^::error title=abs-path-literal-guard::1 violation\(s\) in the files this change touched -- .*RED on purpose \(HYK-476 B-2\).*The full-repository scan stays notice-only\..*docs\/enforcement-known-gaps\.md gap#118\. mode=ci files=1 V1=1 /,
+    );
   });
-  test("without report-only and no violation exits 0 (a stale marker only warns)", () => {
+});
+
+describe("report formatting -- red wording for V2, marker, read error, stale marker", () => {
+  test("a V2 error names the constant and the line it was declared on", () => {
+    const rep = formatReport(
+      buildResult([["a/b.mjs", `const X = ${L};\nstatSync(X);`]]),
+      { reportOnly: false, mode: "ci" },
+    );
+    assert.equal(rep.exitCode, 1);
+    const first = rep.lines[0];
+    assert.match(
+      first,
+      /^::error file=a\/b\.mjs,line=2,title=abs-path-literal-guard V2::constant X \(absolute-path literal, line 1\) flows into a fs \/ child_process call or cwd:\./,
+    );
+  });
+  test("an invalid marker is a violation whose fix text is about the marker, not the literal", () => {
+    const rep = formatReport(
+      buildResult([
+        ["a/b.mjs", `readFileSync(${L}); // abs-path-ok(synthetic): short`],
+      ]),
+      { reportOnly: false, mode: "ci" },
+    );
+    assert.equal(rep.exitCode, 1);
+    const marker = rep.lines.find((l) =>
+      l.includes("title=abs-path-literal-guard marker-invalid"),
+    );
+    assert.ok(marker, rep.lines.join("\n"));
+    assert.match(marker, /^::error file=a\/b\.mjs,line=1,/);
+    assert.match(marker, /reason too short \(5 < 10\)/);
+    assert.match(marker, /Fix the marker: kind must be one of synthetic/);
+  });
+  test("an unreadable changed file is red (it cannot be vouched for)", () => {
+    const result = buildResult([]);
+    result.errors = [
+      { file: "x/y.mjs", error: "failed to read or scan (boom)" },
+    ];
+    const rep = formatReport(result, { reportOnly: false, mode: "ci" });
+    assert.equal(rep.exitCode, 1);
+    assert.match(
+      rep.lines[0],
+      /^::error file=x\/y\.mjs,line=1,title=abs-path-literal-guard read-error::failed to read or scan \(boom\)\. The guard could not read or scan this changed file/,
+    );
+  });
+  test("without report-only and no violation exits 0 (a stale marker only warns, as a ::warning)", () => {
     const rep = formatReport(
       buildResult([
         [
@@ -475,6 +547,11 @@ describe("report formatting", () => {
       { reportOnly: false, mode: "ci" },
     );
     assert.equal(rep.exitCode, 0);
+    assert.match(
+      rep.lines[0],
+      /^::warning file=a\.mjs,line=1,title=abs-path-literal-guard stale-marker::/,
+    );
+    assert.equal(rep.lines.filter((l) => l.startsWith("::error")).length, 0);
   });
 });
 
@@ -511,6 +588,12 @@ describe("report formatting -- caps, internal errors, escaping", () => {
     );
     const strict = formatReport(bad, { reportOnly: false, mode: "ci" });
     assert.equal(strict.exitCode, 1);
+    assert.equal(strict.lines.length, 1);
+    assert.match(
+      strict.lines[0],
+      /^::error title=abs-path-literal-guard::internal error -- boom%0Asecond line 100%25 -- fail-closed: the guard could not finish, so this changed-files step is RED instead of silently passing\./,
+    );
+    assert.match(strict.lines[0], /docs\/enforcement-known-gaps\.md gap#118/);
   });
   test("workflow-command escaping", () => {
     assert.equal(escapeData("a%b\r\nc"), "a%25b%0D%0Ac");
@@ -541,8 +624,15 @@ describe("report formatting -- caps, internal errors, escaping", () => {
       run: boom,
     });
     assert.equal(strict, 1);
-    assert.match(errs[0], /internal error -- synthetic failure -- fail-closed/);
+    assert.match(
+      lines.at(-1),
+      /^::error title=abs-path-literal-guard::internal error -- synthetic failure -- fail-closed: /,
+    );
+    assert.deepEqual(errs, []);
   });
+});
+
+describe("self exclusion", () => {
   test("the guard's own two files are the exact exclusion list", () => {
     assert.deepEqual([...SELF_EXCLUDED_FILES].sort(), [
       "scripts/check/abs-path-literal-guard.mjs",
@@ -650,13 +740,24 @@ describe("CLI in a synthetic git repository -- ci mode", () => {
     }
   });
 
-  test("ci mode without --report-only exits 1 and names file:line on stderr", () => {
+  test("ci mode without --report-only exits 1 and prints ::error lines naming file and line on stdout", () => {
     prepare();
     try {
       const r = runGuard(dir, ["--mode", "ci", "--base-sha", base]);
       assert.equal(r.status, 1);
-      assert.match(r.stderr, /src\/bad\.mjs:3: V2: /);
-      assert.match(r.stderr, /src\/bad\.mjs:4: V1: /);
+      assert.equal(r.stderr, "");
+      assert.match(
+        r.stdout,
+        /^::error file=src\/bad\.mjs,line=3,title=abs-path-literal-guard V2::/m,
+      );
+      assert.match(
+        r.stdout,
+        /^::error file=src\/bad\.mjs,line=4,title=abs-path-literal-guard V1::/m,
+      );
+      assert.match(
+        r.stdout,
+        /^::error title=abs-path-literal-guard::2 violation\(s\) in the files this change touched/m,
+      );
     } finally {
       cleanup();
     }
@@ -688,7 +789,10 @@ describe("CLI in a synthetic git repository -- staged, full and exclusions", () 
       git(dir, ["add", "a.mjs"]);
       const staged = runGuard(dir, ["--mode", "staged"]);
       assert.equal(staged.status, 1);
-      assert.match(staged.stderr, /a\.mjs:3: V2: /);
+      assert.match(
+        staged.stdout,
+        /^::error file=a\.mjs,line=3,title=abs-path-literal-guard V2::/m,
+      );
       const stagedRo = runGuard(dir, ["--mode", "staged", "--report-only"]);
       assert.equal(stagedRo.status, 0);
       assert.match(stagedRo.stdout, /::warning file=a\.mjs,line=3,/);
@@ -781,60 +885,413 @@ describe("CLI in a synthetic git repository -- internal errors", () => {
   });
 });
 
-// ---- the CI step is report-only without swallowing -------------------------
-describe("enforce.yml step: report-only without swallowing", () => {
-  const yml = readFileSync(ENFORCE_YML, "utf8");
-  const lines = yml.split("\n");
-  const start = lines.findIndex((l) =>
-    /^\s*- name: abs-path-literal-guard/.test(l),
-  );
-  const prevName = lines.findIndex((l) =>
+// ---- changed-file list built with -z (non-ASCII names, rename, delete) -------
+const HANGUL = String.fromCodePoint(0xd55c, 0xae00); // two Hangul syllables
+const BAD_ONE = src(
+  'import { readFileSync } from "node:fs";',
+  `readFileSync(${lit(slashPath("direct.md"))});`,
+  "",
+);
+const ZCALL_CI = (base) => [
+  "diff",
+  "-z",
+  "--name-status",
+  "--diff-filter=ACMR",
+  `${base}...HEAD`,
+];
+
+describe("parseNameStatusZ -- the NUL-separated name-status parser", () => {
+  test("plain add / modify rows, a name with a space, an empty listing", () => {
+    assert.deepEqual(parseNameStatusZ("M\0src/a.mjs\0A\0dir/b c.mjs\0"), [
+      "src/a.mjs",
+      "dir/b c.mjs",
+    ]);
+    assert.deepEqual(parseNameStatusZ(""), []);
+  });
+  test("a non-ASCII name arrives raw, not quoted or octal-escaped", () => {
+    assert.deepEqual(parseNameStatusZ(`A\0src/${HANGUL}.mjs\0`), [
+      `src/${HANGUL}.mjs`,
+    ]);
+  });
+  test("a name holding a double quote, a tab and a newline is kept byte for byte", () => {
+    const odd = 'we"ird\tna\nme.mjs';
+    assert.deepEqual(parseNameStatusZ(`M\0${odd}\0`), [odd]);
+  });
+  test("rename (R100) and copy (C75) rows take the NEW path (two paths per row)", () => {
+    assert.deepEqual(
+      parseNameStatusZ(
+        `R100\0old.mjs\0new ${HANGUL}.mjs\0C75\0a.mjs\0b.mjs\0M\0m.mjs\0`,
+      ),
+      [`new ${HANGUL}.mjs`, "b.mjs", "m.mjs"],
+    );
+  });
+  test("a delete row is skipped even if the filter let it through", () => {
+    assert.deepEqual(parseNameStatusZ("D\0gone.mjs\0M\0keep.mjs\0"), [
+      "keep.mjs",
+    ]);
+  });
+  test("a malformed run throws instead of guessing (missing path, empty path, lone rename path)", () => {
+    for (const bad of ["M\0", "M\0\0", "R100\0only-one.mjs\0", "R100\0"]) {
+      assert.throws(
+        () => parseNameStatusZ(bad),
+        /malformed git diff -z output/,
+        JSON.stringify(bad),
+      );
+    }
+  });
+});
+
+describe("resolveChangedFilesZ -- git arguments and fail-closed results", () => {
+  test("ci mode asks git for exactly `diff -z --name-status --diff-filter=ACMR <base>...HEAD`", () => {
+    const calls = [];
+    const r = resolveChangedFilesZ({
+      mode: "ci",
+      baseSha: "abc123",
+      gitDiff: (args) => {
+        calls.push(args);
+        return `M\0x.mjs\0`;
+      },
+    });
+    assert.deepEqual(calls, [ZCALL_CI("abc123")]);
+    assert.deepEqual(r, { ok: true, files: ["x.mjs"] });
+  });
+  test("staged mode asks git for exactly `diff --cached -z --name-status --diff-filter=ACMR`", () => {
+    const calls = [];
+    resolveChangedFilesZ({
+      mode: "staged",
+      gitDiff: (args) => {
+        calls.push(args);
+        return "";
+      },
+    });
+    assert.deepEqual(calls, [
+      ["diff", "--cached", "-z", "--name-status", "--diff-filter=ACMR"],
+    ]);
+  });
+  test("missing / all-zero base SHA, unknown mode, git failure and unparsable output are all ok:false", () => {
+    const never = () => assert.fail("git must not be called");
+    for (const baseSha of [
+      undefined,
+      "",
+      "0000000000000000000000000000000000000000",
+    ]) {
+      const r = resolveChangedFilesZ({ mode: "ci", baseSha, gitDiff: never });
+      assert.equal(r.ok, false, String(baseSha));
+      assert.match(r.reason, /CI base SHA missing or null/);
+    }
+    const unknown = resolveChangedFilesZ({ mode: "weird", gitDiff: never });
+    assert.equal(unknown.ok, false);
+    assert.match(unknown.reason, /unknown mode "weird"/);
+    const boom = resolveChangedFilesZ({
+      mode: "ci",
+      baseSha: "abc",
+      gitDiff: () => {
+        throw new Error("exploded");
+      },
+    });
+    assert.equal(boom.ok, false);
+    assert.match(
+      boom.reason,
+      /git diff against base SHA abc failed -- fail-closed \(exploded\)/,
+    );
+    const garbled = resolveChangedFilesZ({
+      mode: "staged",
+      gitDiff: () => "R100\0lonely\0",
+    });
+    assert.equal(garbled.ok, false);
+    assert.match(
+      garbled.reason,
+      /git diff --cached failed -- fail-closed \(malformed git diff -z output/,
+    );
+  });
+});
+
+describe("CLI in a synthetic git repository -- non-ASCII, renamed and deleted files", () => {
+  test("control: git's default (non -z) listing quotes a Hangul name -- the hole the -z path closes", () => {
+    dir = makeRepo();
+    try {
+      put(dir, "src/clean.mjs", CLEAN);
+      const base0 = commitAll(dir, "base");
+      put(dir, `src/${HANGUL}.mjs`, BAD_ONE);
+      commitAll(dir, "change");
+      const quoted = execFileSync(
+        "git",
+        [
+          "-c",
+          "core.quotepath=true",
+          "diff",
+          "--name-status",
+          "--diff-filter=ACMR",
+          `${base0}...HEAD`,
+        ],
+        { cwd: dir, encoding: "utf8" },
+      );
+      assert.match(quoted, /^A\t"src\/(\\\d{3})+\.mjs"$/m, quoted);
+      assert.doesNotMatch(quoted, new RegExp(HANGUL));
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("ci mode: a Hangul-named violating .mjs is scanned and red, next to a name with a space and a plain name", () => {
+    dir = makeRepo();
+    try {
+      put(dir, "src/clean.mjs", CLEAN);
+      const base0 = commitAll(dir, "base");
+      put(dir, `src/${HANGUL}.mjs`, BAD_ONE);
+      put(dir, "src/plain bad.mjs", BAD_ONE);
+      put(dir, "src/ascii-bad.mjs", BAD_ONE);
+      put(dir, "src/clean2.mjs", CLEAN);
+      commitAll(dir, "change");
+      const strict = runGuard(dir, ["--mode", "ci", "--base-sha", base0]);
+      assert.equal(strict.status, 1, strict.stdout);
+      for (const name of [`${HANGUL}.mjs`, "plain bad.mjs", "ascii-bad.mjs"]) {
+        assert.ok(
+          strict.stdout.includes(
+            `::error file=src/${name},line=2,title=abs-path-literal-guard V1::`,
+          ),
+          `${name}: ${strict.stdout}`,
+        );
+      }
+      assert.match(
+        strict.stdout,
+        /::error title=abs-path-literal-guard::3 violation\(s\)/,
+      );
+      assert.match(strict.stdout, /files=4 V1=3 /);
+      const ro = runGuard(dir, [
+        "--mode",
+        "ci",
+        "--base-sha",
+        base0,
+        "--report-only",
+      ]);
+      assert.equal(ro.status, 0, ro.stderr);
+      assert.match(ro.stdout, /files=4 V1=3 V2=0 V3=0 .*violations=3 errors=0/);
+    } finally {
+      cleanup();
+    }
+  });
+});
+
+describe("CLI in a synthetic git repository -- non-ASCII names, clean and staged", () => {
+  test("ci mode: a clean Hangul-named .mjs is scanned (files counted) and stays green", () => {
+    dir = makeRepo();
+    try {
+      put(dir, "src/clean.mjs", CLEAN);
+      const base0 = commitAll(dir, "base");
+      put(dir, `src/${HANGUL}.mjs`, CLEAN);
+      commitAll(dir, "change");
+      const r = runGuard(dir, ["--mode", "ci", "--base-sha", base0]);
+      assert.equal(r.status, 0, r.stdout);
+      assert.match(r.stdout, /files=1 V1=0 V2=0 V3=0 /);
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("staged mode: a staged Hangul-named violation is red", () => {
+    dir = makeRepo();
+    try {
+      put(dir, "src/clean.mjs", CLEAN);
+      commitAll(dir, "base");
+      put(dir, `src/${HANGUL}.mjs`, BAD_ONE);
+      git(dir, ["add", "-A"]);
+      const r = runGuard(dir, ["--mode", "staged"]);
+      assert.equal(r.status, 1, r.stdout);
+      assert.ok(
+        r.stdout.includes(
+          `::error file=src/${HANGUL}.mjs,line=2,title=abs-path-literal-guard V1::`,
+        ),
+        r.stdout,
+      );
+    } finally {
+      cleanup();
+    }
+  });
+});
+
+describe("CLI in a synthetic git repository -- renamed and deleted files", () => {
+  test("a renamed file is scanned under its NEW name (R row); a deleted violating file is not scanned (D row)", () => {
+    dir = makeRepo();
+    try {
+      const body =
+        Array.from({ length: 40 }, (_, i) => `export const v${i} = ${i};`).join(
+          "\n",
+        ) + "\n";
+      put(dir, `src/${HANGUL}-old.mjs`, body);
+      put(dir, "src/doomed.mjs", BAD_ONE);
+      const base0 = commitAll(dir, "base");
+      git(dir, ["mv", `src/${HANGUL}-old.mjs`, `src/${HANGUL}-new.mjs`]);
+      put(dir, `src/${HANGUL}-new.mjs`, body + BAD_ONE.split("\n")[1] + "\n");
+      git(dir, ["rm", "-q", "src/doomed.mjs"]);
+      commitAll(dir, "rename + delete");
+      const names = execFileSync(
+        "git",
+        [
+          "diff",
+          "-z",
+          "--name-status",
+          "--diff-filter=ACMR",
+          `${base0}...HEAD`,
+        ],
+        { cwd: dir, encoding: "utf8" },
+      );
+      assert.match(
+        names,
+        /^R\d+\0/,
+        "git must report the move as a rename row",
+      );
+      const r = runGuard(dir, ["--mode", "ci", "--base-sha", base0]);
+      assert.equal(r.status, 1, r.stdout);
+      assert.ok(
+        r.stdout.includes(
+          `::error file=src/${HANGUL}-new.mjs,line=41,title=abs-path-literal-guard V1::`,
+        ),
+        r.stdout,
+      );
+      assert.doesNotMatch(r.stdout, /doomed/);
+      assert.match(r.stdout, /files=1 V1=1 /);
+    } finally {
+      cleanup();
+    }
+  });
+
+  test("a change set that only deletes a violating file is green with files=0", () => {
+    dir = makeRepo();
+    try {
+      put(dir, "src/doomed.mjs", BAD_ONE);
+      const base0 = commitAll(dir, "base");
+      git(dir, ["rm", "-q", "src/doomed.mjs"]);
+      commitAll(dir, "delete");
+      const r = runGuard(dir, ["--mode", "ci", "--base-sha", base0]);
+      assert.equal(r.status, 0, r.stdout);
+      assert.match(r.stdout, /files=0 V1=0 V2=0 /);
+    } finally {
+      cleanup();
+    }
+  });
+});
+
+// ---- the CI step: red changed-files scan, notice-only full scan, EXACT text --
+// B-2: the old test refused a list of swallowing WORDS (`|| true`, `set +e`,
+// ...), so `|| echo ..` and `shell: bash {0}` slipped through (review 1R P2-2).
+// This is an ALLOW-LIST: every non-blank, non-comment line of the step (its
+// indentation included) must be one of the lines below, in this order. Anything
+// else -- a swallowing suffix on a command, an extra key such as `shell:`,
+// `continue-on-error:`, `if:`, `env:`, a third command -- is a failure.
+const EXPECTED_STEP_LINES = [
+  "      - name: abs-path-literal-guard -- out-of-repo absolute path literal scan (HYK-476 B-2: changed files = RED, full scan = notice only)",
+  "        run: |",
+  '          node scripts/check/abs-path-literal-guard.mjs --mode ci --base-sha "${{ steps.quality_base.outputs.sha }}"',
+  "          node scripts/check/abs-path-literal-guard.mjs --mode full --report-only",
+];
+
+// The step's own lines: from its `- name:` line to the line before the next
+// `- name:` / the end of the file; blank lines and `#` comment lines dropped.
+function stepLinesOf(ymlText, nameRe) {
+  const lines = ymlText.split("\n").map((l) => l.replace(/\r$/, ""));
+  const start = lines.findIndex((l) => nameRe.test(l));
+  if (start === -1) return null;
+  let end = lines.length;
+  for (let i = start + 1; i < lines.length; i++) {
+    if (/^\s*- name:/.test(lines[i])) {
+      end = i;
+      break;
+    }
+  }
+  return lines
+    .slice(start, end)
+    .filter((l) => l.trim() !== "" && !l.trim().startsWith("#"));
+}
+
+const STEP_NAME_RE = /^\s*- name: abs-path-literal-guard/;
+
+const yml = readFileSync(ENFORCE_YML, "utf8");
+
+describe("enforce.yml step: red changed-files scan, notice-only full scan, exact allow-list", () => {
+  const ymlLines = yml.split("\n");
+  const start = ymlLines.findIndex((l) => STEP_NAME_RE.test(l));
+  const prevName = ymlLines.findIndex((l) =>
     /^\s*- name: live-harness-scratch-guard/.test(l),
   );
-  const end = (() => {
-    for (let i = start + 1; i < lines.length; i++) {
-      if (/^\s*- name:/.test(lines[i])) return i;
-    }
-    return lines.length;
-  })();
-  const step = lines.slice(start, end).join("\n");
 
-  test("the step exists exactly once, named with report-only and HYK-476", () => {
+  test("the step exists exactly once", () => {
     assert.ok(start > 0, "step not found");
-    assert.equal(
-      lines.filter((l) => /^\s*- name: abs-path-literal-guard/.test(l)).length,
-      1,
-    );
-    assert.match(lines[start], /report-only/);
-    assert.match(lines[start], /HYK-476/);
+    assert.equal(ymlLines.filter((l) => STEP_NAME_RE.test(l)).length, 1);
   });
   test("it sits directly after the live-harness-scratch-guard step", () => {
     assert.ok(prevName > 0 && prevName < start);
-    const between = lines
+    const between = ymlLines
       .slice(prevName + 1, start)
       .filter((l) => /^\s*- name:/.test(l));
     assert.deepEqual(between, []);
   });
-  test("it runs the ci-mode scan and the full count, both with --report-only", () => {
-    assert.match(
-      step,
-      /node scripts\/check\/abs-path-literal-guard\.mjs --mode ci --base-sha "\$\{\{ steps\.quality_base\.outputs\.sha \}\}" --report-only/,
-    );
-    assert.match(
-      step,
-      /node scripts\/check\/abs-path-literal-guard\.mjs --mode full --report-only/,
-    );
+  test("its lines are EXACTLY the allow-list: ci scan without --report-only (red), full scan with it (notice only)", () => {
+    assert.deepEqual(stepLinesOf(yml, STEP_NAME_RE), EXPECTED_STEP_LINES);
   });
-  test("no swallowing: no continue-on-error, no || true / : , no ; exit 0, no set +e, no if:", () => {
-    for (const bad of [
-      /continue-on-error/,
-      /\|\|\s*(true|:|exit\s+0)/,
-      /;\s*exit\s+0/,
-      /set\s+\+e/,
-      /^\s*if:/m,
-      /\|\s*(cat|tee)\b/,
-    ]) {
-      assert.doesNotMatch(step, bad);
-    }
+  test("the allow-list itself: the ci line has no --report-only, the full line has it", () => {
+    assert.doesNotMatch(EXPECTED_STEP_LINES[2], /--report-only/);
+    assert.match(EXPECTED_STEP_LINES[3], / --mode full --report-only$/);
   });
+});
+
+describe("enforce.yml step: swallowing mutants are rejected by the allow-list", () => {
+  // The old word list could not see these; each variant is built from the real
+  // step text and must now be REJECTED by the allow-list comparison.
+  const isCiLine = (l) => /abs-path-literal-guard\.mjs --mode ci /.test(l);
+  const isFullLine = (l) => /abs-path-literal-guard\.mjs --mode full /.test(l);
+  const isNameLine = (l) => STEP_NAME_RE.test(l);
+  const MUTANTS = [
+    [
+      "W1 --report-only put back on the ci line",
+      isCiLine,
+      (l) => [`${l} --report-only`],
+    ],
+    [
+      "W2 `|| echo` after the ci line",
+      isCiLine,
+      (l) => [`${l} || echo swallowed`],
+    ],
+    [
+      "W3 `shell: bash {0}` (no -e) under the step name",
+      isNameLine,
+      (l) => [l, "        shell: bash {0}"],
+    ],
+    [
+      "W4 `continue-on-error: true` under the step name",
+      isNameLine,
+      (l) => [l, "        continue-on-error: true"],
+    ],
+    [
+      "W5 `set +e` before the ci line",
+      isCiLine,
+      (l) => ["          set +e", l],
+    ],
+    [
+      "W6 `if: always()` under the step name",
+      isNameLine,
+      (l) => [l, "        if: always()"],
+    ],
+    ["W7 `; exit 0` after the full line", isFullLine, (l) => [`${l}; exit 0`]],
+    ["W8 a third command line", isFullLine, (l) => [l, "          echo extra"]],
+  ];
+  for (const [name, hit, edit] of MUTANTS) {
+    test(`mutant ${name} is rejected by the allow-list`, () => {
+      let touched = 0;
+      const mutated = yml
+        .split("\n")
+        .flatMap((raw) => {
+          const l = raw.replace(/\r$/, "");
+          if (!hit(l)) return [l];
+          touched++;
+          return edit(l);
+        })
+        .join("\n");
+      assert.equal(touched, 1, "the mutation must hit exactly one line");
+      assert.notDeepEqual(
+        stepLinesOf(mutated, STEP_NAME_RE),
+        EXPECTED_STEP_LINES,
+      );
+    });
+  }
 });

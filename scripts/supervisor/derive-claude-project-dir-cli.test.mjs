@@ -87,6 +87,7 @@ test("computeProjectDirName: 빈 입력/미상 타입은 WORKTREE_PATH_MISSING",
 });
 
 test("CLI 프로세스: 성공 시 stdout에 이름 한 줄(개행 1개) + 종료코드 0", () => {
+  // abs-path-ok(synthetic): argv text for a pure string->name CLI (regex replace, no fs call) -- the path is never opened
   const out = execFileSync(process.execPath, [CLI_PATH, FIXTURE_INPUT], {
     encoding: "utf8",
   });
@@ -96,6 +97,7 @@ test("CLI 프로세스: 성공 시 stdout에 이름 한 줄(개행 1개) + 종�
 test("CLI 프로세스: --json은 worktree·projectDirName을 담은 한 줄 JSON을 낸다", () => {
   const out = execFileSync(
     process.execPath,
+    // abs-path-ok(synthetic): argv text for a pure string->name CLI (regex replace, no fs call) -- the path is never opened
     [CLI_PATH, FIXTURE_INPUT, "--json"],
     { encoding: "utf8" },
   );
@@ -126,12 +128,14 @@ test("CLI 프로세스: 인자 없음 -> 비-0 종료코드 + stderr, stdout은 
 test("CLI 프로세스: --repo-root/--worktree 플래그도 동일하게 동작한다", () => {
   const viaFlag = execFileSync(
     process.execPath,
+    // abs-path-ok(synthetic): argv text for a pure string->name CLI (regex replace, no fs call) -- the path is never opened
     [CLI_PATH, "--repo-root", FIXTURE_INPUT],
     { encoding: "utf8" },
   );
   assert.equal(viaFlag, FIXTURE_EXPECTED + "\n");
   const viaWorktreeFlag = execFileSync(
     process.execPath,
+    // abs-path-ok(synthetic): argv text for a pure string->name CLI (regex replace, no fs call) -- the path is never opened
     [CLI_PATH, "--worktree", FIXTURE_INPUT],
     { encoding: "utf8" },
   );

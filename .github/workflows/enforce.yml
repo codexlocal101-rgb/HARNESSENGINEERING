@@ -175,13 +175,14 @@ jobs:
       - name: live-harness-scratch-guard -- changed-files live-worktree-.harness-scratch pattern scan (HYK-394, mirrors local pre-commit)
         run: node scripts/check/live-harness-scratch-guard.mjs --mode ci --base-sha "${{ steps.quality_base.outputs.sha }}"
 
-      # HYK-476 B-1: report-only. The script prints ::warning lines and one
-      # ::notice and exits 0 BY ITSELF, also on an internal error -- so the
-      # step carries no error-swallowing wrapper at all, and the job result is
-      # the same as without this step. Turning it red is a later slice (B-2).
-      - name: abs-path-literal-guard -- out-of-repo absolute path literal scan (report-only, HYK-476 -- warnings and a notice only, the script exits 0 by itself)
+      # HYK-476 B-2: the changed-files scan is RED (no --report-only: any
+      # violation, unreadable file or internal error exits 1 and prints
+      # ::error lines naming file, line and the two ways to fix it); the
+      # full-repo scan stays report-only (::warning lines + one ::notice, exit
+      # 0 by itself). The step carries no error-swallowing wrapper at all.
+      - name: abs-path-literal-guard -- out-of-repo absolute path literal scan (HYK-476 B-2: changed files = RED, full scan = notice only)
         run: |
-          node scripts/check/abs-path-literal-guard.mjs --mode ci --base-sha "${{ steps.quality_base.outputs.sha }}" --report-only
+          node scripts/check/abs-path-literal-guard.mjs --mode ci --base-sha "${{ steps.quality_base.outputs.sha }}"
           node scripts/check/abs-path-literal-guard.mjs --mode full --report-only
 
       - name: gitleaks secret scan

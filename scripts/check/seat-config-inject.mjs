@@ -161,6 +161,7 @@ export function ensureRoleGuardHookSettings(settingsLocalPath) {
 // §4 "네 좌석 설정을 스스로 바꾸지 마라" -- this module edits an EXISTING
 // worker config, it does not synthesize one).
 export function ensureSafetyKeys(configSettingsPath) {
+  // abs-path-ok(production-default): the path arrives from the CLI as join(--config-dir || DEFAULT_CONFIG_DIR, "settings.json"); the default must equal the launcher's own CLAUDE_CONFIG_DIR (orca-worker-seat.ps1:34), tests pass --config-dir / a temp folder
   if (!existsSync(configSettingsPath)) {
     return {
       ok: false,
@@ -182,6 +183,7 @@ export function ensureSafetyKeys(configSettingsPath) {
   if (changed) {
     try {
       writeFileSync(
+        // abs-path-ok(production-default): same settings.json path as the existsSync check above (CLI --config-dir || DEFAULT_CONFIG_DIR) -- the live worker config is written ON PURPOSE, only when a safety key differs
         configSettingsPath,
         JSON.stringify(settings, null, 2) + "\n",
         "utf8",

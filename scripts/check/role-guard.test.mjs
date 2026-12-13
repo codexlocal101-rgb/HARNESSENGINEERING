@@ -635,8 +635,10 @@ test("(42) unset/unknown role x cap file spelled several ways is denied (backsla
   // compare, so every spelling below is decided by the NAME judgement on the dev
   // PC and on Linux CI alike. The identity judgement is the next test (42b).
   const winRoot = "C:/Users/hyk476-absent-root/HARNESSENGINEERING";
+  // abs-path-ok(synthetic): deliberately ABSENT synthetic root -- existsSync only asserts it is missing, nothing is read, written or created
   assert.equal(existsSync(winRoot), false, "synthetic root must not exist");
   assert.equal(
+    // abs-path-ok(synthetic): same absent synthetic root (no cap file under it) -- existsSync only asserts the file is missing
     existsSync(`${winRoot}/scripts/supervisor/concurrency-cap.json`),
     false,
     "synthetic root must have no cap file (so the identity judgement cannot run)",
