@@ -479,15 +479,16 @@ test("HYK-474 B check CLI: `--override-path` WITHOUT `--override-root` as a chil
 });
 
 // ===========================================================================
-// HYK-474 조각 B 3R (검토 1R P1-1 · 판정 1822 §3-1 · §3-2) -- 실제 CLI 자식 프로세스에서
-// 파일 «신원» 두 층을 지키는 칸 + 뿌리 없는 내림 무시. 입력 = 글자 접기로만 같은
-// «쌍둥이 뿌리»(KELVIN SIGN U+212A 는 toLowerCase 로 'k' 와 같고 NTFS 는 다른 폴더로 둔다).
-// 신원 층(M2 · M2b)을 지운 판은 이 입력에서 올림 3 을 적용한다(검토 1R 의 C31 · C49).
+// HYK-474 조각 B 3R (검토 1R P1-1 · 판정 1822 §3-1 · §3-2) → 6R(판정 2020 §1) -- 실제 CLI
+// 자식 프로세스에서 「쌍둥이 뿌리」를 지키는 칸 + 뿌리 없는 내림 무시. 입력 = 글자 접기로만
+// 같은 «쌍둥이 뿌리»(KELVIN SIGN U+212A 는 toLowerCase 로 'k' 와 같고 NTFS 는 다른 폴더로
+// 둔다). 공용 모듈의 inside 는 접어서 비교해 이 입력을 «뿌리 안» 으로 본다 -- 어댑터의 «정확
+// 접두 한 줄»을 지운 판은 이 입력에서 올림 3 을 적용한다(쌍둥이 7칸 중 이 파일 2칸).
 //
-// ⚠️ 정직 한계 -- 변이를 «가르는 곳은 Windows 뿐»이다: Linux 의 foldPath 는 소문자로
-// 접지 않아 쌍둥이를 문자열 층이 먼저 거부한다(칸은 값 REF_OUTSIDE_ROOT 만 단언).
-// 리눅스에서 «문자열은 같고 신원만 다른» 입력은 단일 마운트로는 못 만든다(어댑터 시험의
-// 3R 절 주석). 하드 링크는 못 가린다 · ORCH 는 보내는함에 쓸 수 있다.
+// ⚠️ 정직 한계 -- 변이를 «가르는 곳은 쌍둥이가 실제로 두 폴더가 되는 파일시스템뿐»이다
+// (Windows NTFS 는 켈빈 쌍둥이가 두 폴더다 · Linux 는 〔추론〕 · 어댑터 시험 6R 절의 가상
+// 파일시스템 칸이 posix 규칙을 값으로 고정한다). 하드 링크는 못 가린다 · ORCH 는 보내는함에
+// 쓸 수 있다.
 // ===========================================================================
 import { statSync, realpathSync, symlinkSync } from "node:fs";
 
@@ -508,7 +509,7 @@ function makeKelvinTwinRoot(dir, mode) {
   const b = statSync(twinTop, { bigint: true });
   assert.ok(
     a.dev !== b.dev || a.ino !== b.ino,
-    "the twin must be a DIFFERENT folder (this filesystem folds U+212A -- the cell cannot isolate the identity layer here)",
+    "the twin must be a DIFFERENT folder (this filesystem folds U+212A -- the cell cannot isolate the exact-prefix line here)",
   );
   if (mode === "file") {
     mkdirSync(join(root, "보내는함"));
@@ -518,7 +519,7 @@ function makeKelvinTwinRoot(dir, mode) {
         kelvinFold(realpathSync.native(twinFile)).startsWith(
           `${kelvinFold(realpathSync.native(join(root, "보내는함")))}/`,
         ),
-        "Windows precondition: the twin path must PASS the case-folded string layer (else this cell does not isolate the identity layer)",
+        "Windows precondition: the twin path must PASS the case-folded comparison (else this cell does not isolate the exact-prefix line)",
       );
     }
     return { root, ref: twinFile };
@@ -533,20 +534,17 @@ function makeKelvinTwinRoot(dir, mode) {
     assert.equal(
       kelvinFold(folderReal.slice(0, folderReal.lastIndexOf("\\"))),
       kelvinFold(realpathSync.native(root)),
-      "Windows precondition: the junction target's parent must PASS the case-folded string layer (else this cell does not isolate the identity layer)",
+      "Windows precondition: the junction target's parent must PASS the case-folded comparison (else this cell does not isolate the exact-prefix line)",
     );
   }
   return { root, ref: join(root, "보내는함", "ruling.md") };
 }
 
 for (const [mode, layer] of [
-  ["file", "M2 · chainReachesFolder (parent-chain file identity)"],
-  [
-    "junction",
-    "M2b · genuineRootFolder (the 보내는함 folder's parent identity = the root's)",
-  ],
+  ["file", "twin cell T6 · exact-prefix line L11, file form"],
+  ["junction", "twin cell T7 · exact-prefix line L11, junction form"],
 ]) {
-  test(`HYK-474 3R check CLI (child process) [mutation ${layer} -- discriminates on WINDOWS ONLY; Linux: value cell only]: KELVIN-twin root ${mode === "file" ? "file" : "junction"} as the raise evidence -> override=REF_OUTSIDE_ROOT applied=2`, () => {
+  test(`HYK-474 6R check CLI (child process) [${layer} -- discriminates where the twin is a real second folder (Windows NTFS; Linux by inference)]: KELVIN-twin root ${mode === "file" ? "file" : "junction"} as the raise evidence -> override=REF_OUTSIDE_ROOT applied=2`, () => {
     withSyntheticRoom(POLICY_CAP_BODY, ({ dir, overridePath }) => {
       const x = makeKelvinTwinRoot(dir, mode);
       const nowMs = Date.now();
@@ -617,11 +615,11 @@ test("HYK-474 3R check CLI (child process) (owner ruling 1822 §3-2): value 0 + 
 });
 
 // ===========================================================================
-// HYK-474 조각 B 4R (검토 2R P1-2 · 판정 2157 §1) -- 실제 CLI 자식 프로세스에서 폴더 «이름»
-// 층을 지키는 칸. 어댑터 `genuineRootFolder` 의 «realpath 마지막 칸 이름 = 보내는함» 검사
-// (변이 M7)는 «뿌리의 보내는함 이 같은 뿌리의 다른 폴더로 가는 링크»를 막는 유일한 층이다
-// (부모 신원 · 부모 문자열은 둘 다 뿌리와 같다). 검토 입력 C50 = 같은 뿌리의 받는함으로
-// 가는 링크 · C51 = 같은 뿌리의 다른 폴더(기타)로 가는 링크. 그 검사만 지운 판은 이 입력에서
+// HYK-474 조각 B 4R (검토 2R P1-2 · 판정 2157 §1) → 6R -- 실제 CLI 자식 프로세스에서 폴더
+// «이름» 층을 지키는 칸. 어댑터의 «뿌리 바로 아래 첫 마디 = 허용 폴더 이름(글자 그대로)»
+// 한 줄(층 L12)은 «뿌리의 보내는함 이 같은 뿌리의 다른 폴더로 가는 링크»를 막는 유일한
+// 층이다(realpath 가 뿌리 안이라 inside · 정확 접두는 통과한다). 검토 입력 C50 = 같은 뿌리의
+// 받는함으로 가는 링크 · C51 = 같은 뿌리의 다른 폴더(기타)로 가는 링크. 그 줄만 지운 판은 이 입력에서
 // 올림 3 을 적용한다(검토 2R 탐침) -- 아래 칸이 그 판을 빨강으로 만든다.
 // 디렉터리 심볼릭(리눅스 · 권한 불필요) / 정션(Windows) 둘 다 같은 판정이다.
 // ⚠️ 정직 한계: 하드 링크는 못 가린다 · ORCH 는 보내는함에도 쓸 수 있다.
@@ -646,13 +644,13 @@ function makeLinkedOutboxRoot(dir, targetName) {
   assert.equal(
     kelvinFold(dirnameN(real)),
     kelvinFold(realpathSync.native(root)),
-    "the link target's parent passes the string layer (only the NAME layer is left)",
+    "the link target's parent is the root (only the folder-NAME line is left)",
   );
   const a = statSync(dirnameN(real), { bigint: true });
   const b = statSync(root, { bigint: true });
   assert.ok(
     a.dev === b.dev && a.ino === b.ino,
-    "the link target's parent passes the identity layer (only the NAME layer is left)",
+    "the link target's parent is the same folder as the root (only the folder-NAME line is left)",
   );
   return { root, ref: join(root, "보내는함", "note.md") };
 }
@@ -661,7 +659,7 @@ for (const [probe, targetName] of [
   ["C50 -- 보내는함 -> the same root's 받는함", "받는함"],
   ["C51 -- 보내는함 -> another folder (기타) of the same root", "기타"],
 ]) {
-  test(`HYK-474 4R check CLI (child process) [mutation M7 · folder NAME check; ${probe}]: a link outbox is not a genuine outbox -> override=REF_OUTSIDE_ROOT applied=2`, () => {
+  test(`HYK-474 4R check CLI (child process) [layer L12 · first-cell folder NAME line; ${probe}]: a link outbox is not a genuine outbox -> override=REF_OUTSIDE_ROOT applied=2`, () => {
     withSyntheticRoom(POLICY_CAP_BODY, ({ dir, overridePath }) => {
       const x = makeLinkedOutboxRoot(dir, targetName);
       const nowMs = Date.now();

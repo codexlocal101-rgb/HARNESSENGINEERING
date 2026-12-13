@@ -38,8 +38,9 @@
 //   폴백하지 않는다 -- 그 폴백이 곧 되살아난 코드 상수다(한용 14:47
 //   확정, coder-task.md §2).
 
-import { readFileSync, realpathSync, statSync } from "node:fs";
-import path from "node:path";
+import { readFileSync, statSync } from "node:fs";
+// HYK-474 조각 B 6R: 「아래」 판정의 위치 + 신원은 공용 모듈이 한다(이 파일에 자체 층 없음).
+import { resolveWriteTarget } from "../check/path-identity.mjs";
 
 export const CONCURRENCY_CAP_REASON = Object.freeze({
   INVALID_ARGUMENTS: "INVALID_ARGUMENTS",
@@ -440,19 +441,35 @@ function checkReason(doc, repo, refExists) {
 //      «실재 파일»이어야 하고, «내림 · 같은 값»은 `<뿌리>/보내는함/` 또는
 //      `<뿌리>/받는함/` 아래여야 한다.
 //
-// «아래」 판정 = 문자열이 아니라 운영체제 파일 신원(판정 1247 §3): reason_ref 를
-// 받은 그대로 stat(bigint) 한 신원과, 그 파일의 «실제 부모 사슬»(realpath 로 링크를
-// 푼 뒤 한 칸씩 올라가며 stat)이 `<뿌리>/<폴더>` 의 신원(dev + ino)에 닿는지로 본다.
-// 거기에 풀어 낸 경로 문자열 비교(win32 는 대소문자 무시)를 «덧대어» 둘 다 맞아야 한다.
-// 신원을 못 쓰는 파일시스템(ino 0)은 문자열 비교만 남는다. 풀기 · stat 실패 = 무시.
+// «아래」 판정 (HYK-474 조각 B 6R · 판정 1820 §2 · 2020 §1) -- 이 파일은 신원 층을
+// «따로 들고 있지 않는다». 공용 모듈 `../check/path-identity.mjs` 의 `resolveWriteTarget`
+// 이 «위치(realpath) + 파일 신원(ino 0 이면 못 얻음)» 을 판정하고, 이 파일은 그 답을
+// 읽기만 한다:
+//   ⑴ reason_ref 가 실존 «일반 파일» · 뿌리가 «폴더» (stat · 이 파일이 한다)
+//   ⑵ 뿌리와 reason_ref 를 둘 다 공용 모듈에 넘긴다 -- 후보 «전부» kind = local 이고
+//      뿌리 안(inside)이어야 한다. 신원을 못 얻음(ino 0 · 조상 stat 오류 · 시간 초과 ·
+//      throw · 원격 · 비정규 이름) = 거부(사유 줄에 이유).
+//   ⑶ ★정확 접두 한 줄(판정 2020 §1): 모듈이 돌려준 근거의 canonical 이 뿌리의 canonical
+//      + 구분자(win32 `\` · 그 밖 `/`)로 «대소문자 그대로» 시작해야 한다. 모듈의 inside 는
+//      소문자로 접어 비교하므로(쓰기 훅 «막을 목록» 에는 안전한 쪽) «받아 줄 목록» 인 이
+//      판정에서는 접으면 같아 보이는 다른 폴더(켈빈 기호 쌍둥이 따위)를 뿌리 안으로 받아
+//      버린다 -- 이 한 줄이 그 길을 닫는다(좁히기만 한다).
+//   ⑷ 뿌리 바로 아래 첫 마디가 허용 폴더 이름(올림 = `보내는함` · 내림 = `보내는함` 또는
+//      `받는함`)과 «글자 그대로» 같고 그 아래에 파일이 있어야 한다.
+// 공용 모듈은 이 라운드에서 한 줄도 바꾸지 않았다.
 //
 // 정직 한계: 하드 링크는 못 가린다(같은 파일 신원이 뿌리 안과 밖 두 곳에 이름을 가질
 // 수 있고 이 검사는 «열린 경로의 위치»를 본다 · 판정 0620 §3-1). ORCH 는 `보내는함`
-// 에도 쓸 수 있다 -- 위조 방지가 아니다(role 도 ORCH 가 적는 글자다).
+// 에도 쓸 수 있다 -- 위조 방지가 아니다(role 도 ORCH 가 적는 글자다). 공용 모듈의 두 번째
+// 소비자라서 모듈 API 가 바뀌면(HYK-512 강제 조각) 이 파일 시험도 움직인다.
 // ===========================================================================
 const INBOX_SEGMENT = "받는함";
 const REQUIRED_ROLE = "ORCH";
-const WIN32 = process.platform === "win32";
+// 공용 모듈 판정 «한 번»(뿌리 1 + 근거 1 각각)에 주는 시간 예산(ms). 실측: 통역 보내는함
+// 936 + 받는함 3906 실파일의 판정 최대 1.31 ms(5R §2) -- 그 약 1500 배. 모듈 기본값(200 ms ·
+// 쓰기 훅의 짧은 예산)보다 크게 둔 까닭: 이 호출은 어드미션 CLI 한 번에 한 번이고, 느린 공유
+// 폴더에서 근거가 «시간 초과로 거부» 되면 올림이 조용히 무시된다(브레이크는 늘 쓸 수 있다).
+export const EVIDENCE_BUDGET_MS = 2000;
 
 // `\\?\` · `\\.\`(명명 파이프 `\\.\pipe\x` 포함) · `\??\` · 슬래시 짝.
 const DEVICE_PREFIX = /^(?:[\\/]{2}[?.][\\/]|[\\/]\?\?[\\/])/;
@@ -467,100 +484,112 @@ export function isUnsafeRefPath(refPath) {
   return refPath.replace(/^[A-Za-z]:/, "").includes(":");
 }
 
-function fileIdentity(st) {
-  return st.ino === 0n ? null : { dev: st.dev, ino: st.ino };
-}
-function sameIdentity(a, b) {
-  return a !== null && b !== null && a.dev === b.dev && a.ino === b.ino;
-}
-function foldPath(p) {
-  const s = p.replace(/\\/g, "/").replace(/\/+$/, "");
-  return WIN32 ? s.toLowerCase() : s;
-}
-function isStrictlyUnder(childReal, parentReal) {
-  return foldPath(childReal).startsWith(`${foldPath(parentReal)}/`);
+// 공용 모듈이 «지금 판정을 못 내렸다» 고 말하는 후보 한 개의 사유 줄(원격 · 신원 못 얻음
+// (ino 0 · 조상 stat 오류) · 비정규 이름). kind 가 local 이면 null.
+function unusableCandidate(c) {
+  if (c.kind === "local") return null;
+  return `${c.kind}${c.reason ? `: ${c.reason}` : ""}`;
 }
 
-// 뿌리의 `<폴더>` 가 «진짜 그 이름의 폴더로서 뿌리 바로 아래에 있는가»(정션이
-// 뿌리 밖으로 나가는 길 차단) -> {real, stat} | null
-function genuineRootFolder(root, rootReal, rootStat, folder) {
+const outsideFailure = (detail) => ({
+  ok: false,
+  status: CAP_OVERRIDE_STATUS.REF_OUTSIDE_ROOT,
+  detail,
+});
+
+// ⑴ stat: reason_ref 는 일반 파일 · 뿌리는 폴더. 문제가 있으면 사유 줄, 없으면 null.
+function statProblem(refPath, root, statFn) {
   try {
-    const folderPath = path.join(root, folder);
-    const stat = statSync(folderPath, { bigint: true });
-    if (!stat.isDirectory()) return null;
-    const real = realpathSync.native(folderPath);
-    if (foldPath(path.basename(real)) !== foldPath(folder)) return null;
-    const parentStat = statSync(path.dirname(real), { bigint: true });
-    const parentId = fileIdentity(parentStat);
-    const rootId = fileIdentity(rootStat);
-    if (
-      parentId !== null &&
-      rootId !== null &&
-      !sameIdentity(parentId, rootId)
-    ) {
-      return null;
+    if (!statFn(refPath, { bigint: true }).isFile()) {
+      return "reason_ref is not a regular file";
     }
-    if (foldPath(path.dirname(real)) !== foldPath(rootReal)) return null;
-    return { real, stat };
-  } catch {
-    return null;
-  }
-}
-
-// 파일의 «실제» 부모 사슬(링크를 푼 뒤)에 폴더 신원이 있는가.
-function chainReachesFolder(refReal, folder) {
-  const target = fileIdentity(folder.stat);
-  if (target === null) return true; // 신원 불가 -> 문자열 비교(호출 쪽)만 남는다
-  let p = path.dirname(refReal);
-  for (;;) {
-    try {
-      if (sameIdentity(fileIdentity(statSync(p, { bigint: true })), target)) {
-        return true;
-      }
-    } catch {
-      return false;
+    if (!statFn(root, { bigint: true }).isDirectory()) {
+      return "evidence root is not a folder";
     }
-    const up = path.dirname(p);
-    if (up === p) return false;
-    p = up;
-  }
-}
-
-// verifyRefUnderRoot(refPath, root, folders) -> {ok:true} | {ok:false, status, detail}
-export function verifyRefUnderRoot(refPath, root, folders) {
-  const outside = (detail) => ({
-    ok: false,
-    status: CAP_OVERRIDE_STATUS.REF_OUTSIDE_ROOT,
-    detail,
-  });
-  let refReal;
-  let rootReal;
-  let rootStat;
-  try {
-    if (!statSync(refPath, { bigint: true }).isFile()) {
-      return outside("reason_ref is not a regular file");
-    }
-    refReal = realpathSync.native(refPath);
-    rootStat = statSync(root, { bigint: true });
-    if (!rootStat.isDirectory())
-      return outside("evidence root is not a folder");
-    rootReal = realpathSync.native(root);
   } catch (err) {
-    return outside(
-      `reason_ref / evidence root could not be resolved (${err && err.code ? err.code : "error"})`,
+    return `reason_ref / evidence root could not be resolved (${err && err.code ? err.code : "error"})`;
+  }
+  return null;
+}
+
+// ⑵ 공용 모듈 판정(뿌리 · 근거 각각 한 번) -> {rootCs, refCs} | {detail}
+function judgeWithModule(refPath, root, io) {
+  const opts = { root, budgetMs: EVIDENCE_BUDGET_MS };
+  for (const key of ["statFn", "realpathFn", "platform", "clock"]) {
+    if (io[key] !== undefined) opts[key] = io[key];
+  }
+  try {
+    return {
+      rootCs: resolveWriteTarget(root, opts).candidates,
+      refCs: resolveWriteTarget(refPath, opts).candidates,
+    };
+  } catch (err) {
+    return {
+      detail:
+        err && err.message === "over budget"
+          ? `path judgement ran over its time budget (${EVIDENCE_BUDGET_MS} ms)`
+          : "path judgement failed",
+    };
+  }
+}
+
+// 후보 «전부» 가 local 이어야 한다(아니면 사유 줄 · 있으면 undefined).
+function identityProblem(cs) {
+  return cs.length === 0
+    ? "no candidate"
+    : cs.map(unusableCandidate).find((s) => s !== null);
+}
+
+// ⑶ ⑷ 정확 접두 + 첫 마디. canonical 은 모듈이 돌려준 «실제 경로» 다.
+function underRootExactly(rootCs, refCs, folders, sep) {
+  const folderSet = new Set(folders);
+  for (const r of rootCs) {
+    const rootBase = r.canonical.replace(/[\\/]+$/, "");
+    const rootCellCount = rootBase.split(sep).length;
+    const exact = `${rootBase}${sep}`;
+    for (const c of refCs) {
+      // ★정확 접두 한 줄(판정 2020 §1): 근거 canonical 이 뿌리 canonical + 구분자로 «대소문자
+      // 그대로» 시작해야 한다(모듈의 inside 는 접어서 비교한다).
+      if (!c.canonical.startsWith(exact)) return false;
+      // 뿌리 바로 아래 첫 마디 = 허용 폴더 이름(글자 그대로) · 그 아래에 파일 이름이 더 있다
+      // (마디 수로 자른다 -- 위 접두 한 줄과 «독립» 이라 그 한 줄만 지우면 그 한 줄만 빠진다).
+      const rest = c.canonical.split(sep).slice(rootCellCount);
+      if (rest.length < 2 || !folderSet.has(rest[0])) return false;
+    }
+  }
+  return true;
+}
+
+// verifyRefUnderRoot(refPath, root, folders, io?) -> {ok:true} | {ok:false, status, detail}
+// io(시험 주입 · 운영 호출자는 안 넘긴다): {statFn, realpathFn, platform, clock} -- 공용 모듈에
+// 그대로 전달된다(같은 이름 · 같은 뜻).
+export function verifyRefUnderRoot(refPath, root, folders, io = {}) {
+  const statFn = io.statFn ?? statSync;
+  const problem = statProblem(refPath, root, statFn);
+  if (problem !== null) return outsideFailure(problem);
+  const judged = judgeWithModule(refPath, root, io);
+  if (judged.detail !== undefined) return outsideFailure(judged.detail);
+  const { rootCs, refCs } = judged;
+  const rootBad = identityProblem(rootCs);
+  if (rootBad !== undefined) {
+    return outsideFailure(
+      `evidence root has no usable file identity (${rootBad})`,
     );
   }
-  for (const name of folders) {
-    const folder = genuineRootFolder(root, rootReal, rootStat, name);
-    if (folder === null) continue;
-    if (
-      isStrictlyUnder(refReal, folder.real) &&
-      chainReachesFolder(refReal, folder)
-    ) {
-      return { ok: true };
-    }
+  const refBad = identityProblem(refCs);
+  if (refBad !== undefined) {
+    return outsideFailure(`reason_ref has no usable file identity (${refBad})`);
   }
-  return outside(
+  const sep = (io.platform ?? process.platform) === "win32" ? "\\" : "/";
+  // 뿌리는 모듈이 «뿌리 자신»(inside · relative 빈 문자열)으로 풀어야 한다. 근거 쪽 «안에 있는가» 는
+  // 모듈의 접은 inside 를 읽지 않는다 -- 정확 접두(underRootExactly)가 그보다 «더 좁은» 판정이라
+  // inside 를 같이 읽어도 결과가 달라지는 입력이 없다(그 읽기를 지운 변이가 칸 전부 초록이었다 ·
+  // 죽은 층이라 뺐다).
+  const rootIsItself = rootCs.every((c) => c.relative === "");
+  if (rootIsItself && underRootExactly(rootCs, refCs, folders, sep)) {
+    return { ok: true };
+  }
+  return outsideFailure(
     `reason_ref is not a real file under the evidence root's ${folders.join(" / ")} folder (links and case are resolved first)`,
   );
 }

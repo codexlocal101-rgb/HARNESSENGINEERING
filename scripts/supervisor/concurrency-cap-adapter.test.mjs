@@ -925,12 +925,14 @@ import {
   symlinkSync,
   linkSync,
   mkdirSync as mkdirSyncB,
+  readdirSync as readdirSyncB,
   writeFileSync as writeFileSyncB,
   mkdtempSync as mkdtempSyncB,
   rmSync as rmSyncB,
 } from "node:fs";
 import { execFileSync } from "node:child_process";
 import {
+  EVIDENCE_BUDGET_MS,
   isUnsafeRefPath,
   verifyRefUnderRoot,
 } from "./concurrency-cap-adapter.mjs";
@@ -1431,25 +1433,24 @@ test("HYK-474 B evidence: a root-less raise never gets past the verdict ORDER --
 });
 
 // ===========================================================================
-// HYK-474 조각 B 3R (검토 1R P1-1 · 판정 1822 §3-1 · §3-2) -- 파일 «신원» 두 층을
-// 지키는 칸 + 뿌리 없는 내림 무시.
+// HYK-474 조각 B 3R (검토 1R P1-1 · 판정 1822 §3-1 · §3-2) → 6R(판정 2020 §1) --
+// 「글자 접기로만 같은 쌍둥이 뿌리」 칸 + 뿌리 없는 내림 무시.
 //
-// 두 층 = ① `chainReachesFolder`(근거 파일의 «실제 부모 사슬»이 `<뿌리>/<폴더>` 와
-// 같은 파일 신원(dev+ino)에 닿는가) ② `genuineRootFolder` 안의 «폴더 부모 신원 = 뿌리
-// 신원» 검사. 문자열 층(realpath 문자열 접기 비교)과 겹치므로 «둘 다 지워도» 2R 의
-// 칸 전부가 초록이었다(검토 1R). 아래 두 칸은 «문자열 층은 통과시키고 신원 층만
-// 거부하는» 입력을 만든다 = 글자 접기로만 같은 «쌍둥이 뿌리»(KELVIN SIGN U+212A 는
-// toLowerCase 로 'k' 와 같다 · NTFS 는 서로 다른 폴더로 둔다).
+// 입력 = 글자 접기로만 같은 «쌍둥이 뿌리»(KELVIN SIGN U+212A 는 toLowerCase 로 'k' 와
+// 같다 · NTFS 는 서로 다른 폴더로 둔다). 공용 모듈의 inside 는 소문자로 접어 비교하므로
+// 이 입력을 «뿌리 안» 으로 본다 -- 어댑터의 «정확 접두 한 줄»(근거 canonical 이 뿌리
+// canonical + 구분자로 대소문자 그대로 시작하는가 · 판정 2020 §1)만이 거부한다. 그 한 줄
+// 을 지우는 변이가 아래 칸 전부(어댑터 3 · admission 자식 2 · cap-check 자식 2 = 쌍둥이 7칸)를
+// 빨강으로 만든다(결과 파일 ⓓ 표).
 //
-// ⚠️ 정직 한계 -- 변이를 «가르는 곳은 Windows 뿐»이다:
-//  * Windows(NTFS · foldPath 가 소문자로 접는다): 쌍둥이 경로가 문자열 층을 통과하므로
-//    신원 층을 지우면(M2 · M2b) 칸이 빨강이 된다. 칸이 «실제로 문자열 층을 통과시키는가»는
-//    칸 안에서 값으로 확인한다(그 확인이 깨지면 칸이 비어 있다는 뜻이라 빨강).
-//  * Linux(foldPath 는 소문자로 접지 않는다): 쌍둥이는 문자열 층이 먼저 거부한다 -- 칸은
-//    값(REF_OUTSIDE_ROOT)을 단언하지만 신원 층 변이를 가르지 못한다. 리눅스에서 «문자열은
-//    같고 신원만 다른» 입력은 한 프로세스 안의 단일 마운트로는 만들 수 없다(realpath 가
-//    정규 문자열을 돌려주므로 문자열이 같으면 같은 폴더다 · 바인드 마운트 · 대소문자 구분
-//    폴더 속성은 권한 · 기능이 필요해 안 만들었다 · 〔추론〕 실제 리눅스 실행 0).
+// ⚠️ 정직 한계 -- 변이를 «가르는 곳은 쌍둥이가 실제로 두 폴더가 되는 파일시스템뿐»이다:
+//  * Windows(NTFS): 켈빈 쌍둥이는 두 폴더이고 공용 모듈이 «뿌리 안» 으로 본다 -- 한 줄을 지우면
+//    칸이 빨강이 된다. 칸이 «실제로 모듈의 접기를 통과시키는가» 는 칸 안에서 값으로 확인한다
+//    (그 확인이 깨지면 칸이 비어 있다는 뜻이라 빨강).
+//  * Linux(대소문자 구분 · 켈빈 쌍둥이는 당연히 두 폴더): 모듈은 플랫폼과 무관하게 접어 비교한다
+//    (path-identity.mjs `fold`) -- 같은 입력이 모듈에서 inside 로 나오고 같은 한 줄이 거부한다
+//    〔추론 -- 이 기계에서 리눅스 실행 0 · CI 가 첫 값〕. 합성 가상 파일시스템 칸(아래 6R 절)이
+//    posix 규칙(`/` 구분자 · 대소문자 구분)을 플랫폼 주입으로 이 기계에서도 값으로 고정한다.
 // =========================================================================
 import { statSync as statSyncK, realpathSync as realpathSyncK } from "node:fs";
 import { sep as pathSepK } from "node:path";
@@ -1474,7 +1475,7 @@ function makeKelvinTwin(base, mode) {
   const b = statSyncK(twinTop, { bigint: true });
   assert.ok(
     a.dev !== b.dev || a.ino !== b.ino,
-    "the twin must be a DIFFERENT folder from the real root's parent (this filesystem folds U+212A -- the cell cannot isolate the identity layer here)",
+    "the twin must be a DIFFERENT folder from the real root's parent (this filesystem folds U+212A -- the cell cannot isolate the exact-prefix line here)",
   );
   const out = { root, twinFile, ref: twinFile, realFile: null };
   if (mode === "file") {
@@ -1487,7 +1488,7 @@ function makeKelvinTwin(base, mode) {
         foldWin(realpathSyncK.native(twinFile)).startsWith(
           `${foldWin(realpathSyncK.native(outbox))}/`,
         ),
-        "Windows precondition: the twin path must PASS the case-folded string layer (else this cell does not isolate the identity layer)",
+        "Windows precondition: the twin path must PASS the case-folded comparison (else this cell does not isolate the exact-prefix line)",
       );
     }
   } else {
@@ -1498,7 +1499,7 @@ function makeKelvinTwin(base, mode) {
       assert.equal(
         foldWin(folderReal.slice(0, folderReal.lastIndexOf(pathSepK))),
         foldWin(realpathSyncK.native(root)),
-        "Windows precondition: the junction target's parent must PASS the case-folded string layer (else this cell does not isolate the identity layer)",
+        "Windows precondition: the junction target's parent must PASS the case-folded comparison (else this cell does not isolate the exact-prefix line)",
       );
     }
   }
@@ -1514,7 +1515,7 @@ function withKelvinTwin(mode, fn) {
   }
 }
 
-test("HYK-474 3R evidence [mutation M2 · chainReachesFolder identity -- discriminates on WINDOWS ONLY; on Linux the string layer rejects first, value cell only]: a KELVIN-SIGN twin root's 보내는함 file is OUTSIDE the real root -> REF_OUTSIDE_ROOT (raise and lowering), the real file is APPLIED", () => {
+test("HYK-474 6R evidence [twin cell T1 · exact-prefix line L11 -- discriminates where the twin is a real second folder (Windows NTFS; Linux by inference)]: a KELVIN-SIGN twin root's 보내는함 file is OUTSIDE the real root -> REF_OUTSIDE_ROOT (raise and lowering), the real file is APPLIED", () => {
   withKelvinTwin("file", (x) => {
     assertIgnored(resolveStrict(x.twinFile, 3, x.root), "REF_OUTSIDE_ROOT");
     assertIgnored(resolveStrict(x.twinFile, 1, x.root), "REF_OUTSIDE_ROOT");
@@ -1524,7 +1525,7 @@ test("HYK-474 3R evidence [mutation M2 · chainReachesFolder identity -- discrim
   });
 });
 
-test("HYK-474 3R evidence [mutation M2b · genuineRootFolder parent identity -- discriminates on WINDOWS ONLY; on Linux the string layer rejects first, value cell only]: the real root's 보내는함 being a JUNCTION to a KELVIN-twin root's 보내는함 -> REF_OUTSIDE_ROOT (raise and lowering)", () => {
+test("HYK-474 6R evidence [twin cell T2 · exact-prefix line L11, junction form -- discriminates where the twin is a real second folder (Windows NTFS; Linux by inference)]: the real root's 보내는함 being a JUNCTION to a KELVIN-twin root's 보내는함 -> REF_OUTSIDE_ROOT (raise and lowering)", () => {
   withKelvinTwin("junction", (x) => {
     assert.equal(
       defaultRefExists(x.ref),
@@ -1576,12 +1577,12 @@ test("HYK-474 3R evidence (owner ruling 1822 §3-3): the role and shape checks s
 });
 
 // ===========================================================================
-// HYK-474 조각 B 4R (검토 2R P1-2 · 판정 2157 §1) -- 폴더 «이름» 층을 지키는 칸.
+// HYK-474 조각 B 4R (검토 2R P1-2 · 판정 2157 §1) → 6R -- 폴더 «이름» 층을 지키는 칸.
 //
-// `genuineRootFolder` 의 «realpath 의 마지막 칸 이름 = 보내는함(또는 받는함)» 검사
-// (어댑터 `foldPath(path.basename(real)) !== foldPath(folder)`). 이 층은 «뿌리의 보내는함
-// 이 링크로 같은 뿌리의 다른 폴더를 가리키는» 길을 막는 유일한 층이다 -- 그 링크는 부모
-// 신원 · 부모 문자열이 둘 다 뿌리와 같아서 신원 층(M2b)도 문자열 부모 층도 못 본다.
+// 6R 판에서 이 층 = «뿌리 바로 아래 첫 마디가 허용 폴더 이름(글자 그대로)인가» 한 줄
+// (어댑터 `folderSet.has(rest[0])` · 층 L12). 이 층은 «뿌리의 보내는함 이 링크로 같은
+// 뿌리의 다른 폴더를 가리키는» 길을 막는 유일한 층이다 -- 그 링크는 realpath 가 뿌리 안
+// 이라서 inside · 정확 접두 둘 다 통과한다.
 // 아래 칸은 입력이 «이름만 틀리고 나머지는 전부 통과하는» 모양이라는 것을 칸 안에서 값으로
 // 확인한다(그 확인이 깨지면 칸이 비어 있다는 뜻이라 빨강).
 //
@@ -1601,17 +1602,17 @@ function assertOnlyTheNameDiffers(root, linkName, targetName) {
   assert.equal(
     foldWin(dirname(real)),
     foldWin(realpathSyncK.native(root)),
-    "the link target's parent PASSES the string layer (so only the NAME layer is left)",
+    "the link target's parent is the root (so only the folder-NAME line is left)",
   );
   const a = statSyncK(dirname(real), { bigint: true });
   const b = statSyncK(root, { bigint: true });
   assert.ok(
     a.dev === b.dev && a.ino === b.ino,
-    "the link target's parent PASSES the identity layer (so only the NAME layer is left)",
+    "the link target's parent is the same folder as the root (so only the folder-NAME line is left)",
   );
 }
 
-test("HYK-474 4R evidence [mutation M7 · genuineRootFolder folder NAME check -- discriminates on Windows AND Linux]: the root's 보내는함 being a link to the SAME root's 받는함 (C50) or to another folder of the same root (C51) is not a genuine outbox -> the RAISE is REF_OUTSIDE_ROOT", () => {
+test("HYK-474 4R evidence [layer L12 · first-cell folder NAME line -- discriminates on Windows AND Linux]: the root's 보내는함 being a link to the SAME root's 받는함 (C50) or to another folder of the same root (C51) is not a genuine outbox -> the RAISE is REF_OUTSIDE_ROOT", () => {
   withEvidenceTree((t) => {
     // C50: 보내는함 -> 같은 뿌리의 받는함.  근거 = <뿌리>/보내는함/note.md (실물은 받는함 파일)
     const rootA = join(t.base, "통역A");
@@ -1642,7 +1643,7 @@ test("HYK-474 4R evidence [mutation M7 · genuineRootFolder folder NAME check --
   });
 });
 
-test("HYK-474 4R evidence [mutation M7 · folder NAME check, the 받는함 side]: the root's 받는함 being a link to another folder of the same root (C53) is not a genuine inbox -> the LOWERING through it is REF_OUTSIDE_ROOT; the real 보내는함 file of the same root still lowers (control)", () => {
+test("HYK-474 4R evidence [layer L12 · first-cell folder NAME line, the 받는함 side]: the root's 받는함 being a link to another folder of the same root (C53) is not a genuine inbox -> the LOWERING through it is REF_OUTSIDE_ROOT; the real 보내는함 file of the same root still lowers (control)", () => {
   withEvidenceTree((t) => {
     const root = join(t.base, "통역C");
     mkdirSyncB(join(root, "보내는함"), { recursive: true });
@@ -1747,11 +1748,12 @@ test("HYK-474 4R evidence [mutation M38 · defaultRefExists absolute-path shape]
 
 // ---------------------------------------------------------------------------
 // 파일 신원을 못 쓰는 파일시스템(ino 0 -- FAT · exFAT · 일부 네트워크 공유)과 «볼륨이 다르고
-// inode 번호만 겹치는» 두 볼륨은 이 기계 · CI 에서 만들 수 없다. 어댑터는 그 둘을 위한 층을
-// 가진다(신원 불가 -> 문자열 층만 · dev 비교). `fs.statSync` 를 시험 동안만 바꿔(결과의
-// ino · dev 만 덮어쓴다 · syncBuiltinESMExports 로 어댑터의 ESM 바인딩에 반영 · finally 로
-// 복원) 그 두 환경을 «합성»한다. 합성이라는 한계는 칸 이름에 적는다 -- 실제 FAT · 두 볼륨
-// 실행이 아니다(〔못쟀다〕).
+// inode 번호만 겹치는» 두 볼륨은 이 기계 · CI 에서 만들 수 없다. `fs.statSync` 를 시험 동안만
+// 바꿔(결과의 ino · dev 만 덮어쓴다 · syncBuiltinESMExports 로 어댑터와 공용 모듈의 ESM
+// 바인딩에 반영 · finally 로 복원) 그 두 환경을 «합성»한다. 합성이라는 한계는 칸 이름에
+// 적는다 -- 실제 FAT · 두 볼륨 실행이 아니다(〔못쟀다〕).
+// 6R(판정 1820 §2 · 2020 §1): 어댑터는 신원 층을 따로 들고 있지 않다 -- 공용 모듈이 신원을
+// 못 얻으면(ino 0) «거부» 다(옛 판 = 문자열 층만 남겨 받았다 · 그 칸의 기대가 거부로 바뀐다).
 // ---------------------------------------------------------------------------
 import fsNs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
@@ -1772,23 +1774,15 @@ function withStatFake(fake, fn) {
   }
 }
 
-test("HYK-474 4R evidence [mutations M44 · M3 · M9 · prefix-without-slash -- SYNTHESIZED identity-less filesystem (ino 0) via a stat fake; not a real FAT]: with no file identity the real files still pass and the STRING layers alone reject an outside file, a link to an outside same-named folder, and a prefix-only sibling folder", () => {
+test("HYK-474 6R evidence [P1-A · layer L10 identity-unavailable refusal -- SYNTHESIZED identity-less filesystem (ino 0) via a stat fake; not a real FAT]: with no file identity NOTHING is accepted -- even the real 보내는함 / 받는함 files (raise and lowering) -> REF_OUTSIDE_ROOT with the identity detail; the old build accepted them on the string layers alone", () => {
   withEvidenceTree((t) => {
-    // 입력(실제 파일 · 실제 링크)은 가짜 «밖에서» 먼저 만든다 -- 가짜는 stat 결과만 바꾼다.
-    const linkRoot = join(t.base, "통역3");
-    mkdirSyncB(linkRoot);
-    linkDir(t.outsideOut, join(linkRoot, "보내는함"));
-    const refLink = join(linkRoot, "보내는함", "ruling.md");
-    const sibling = join(t.root, "받는함X");
-    mkdirSyncB(sibling);
-    writeFileSyncB(join(sibling, "note.md"), "접두만 같은 형제\n");
-    const siblingRef = join(sibling, "note.md");
     const realIno = statSyncK(t.outFile, { bigint: true }).ino;
     assert.notEqual(
       realIno,
       0n,
       "precondition: this filesystem has real inode numbers",
     );
+    // 가짜 하나: «모든» 경로의 ino 0 (뿌리와 근거 둘 다 신원을 못 얻는다).
     withStatFake(
       (st) => {
         st.ino = 0n;
@@ -1799,22 +1793,34 @@ test("HYK-474 4R evidence [mutations M44 · M3 · M9 · prefix-without-slash -- 
           0n,
           "the fake is active (ino 0 = identity unavailable)",
         );
-        // 통제(M44): 신원을 못 쓰면 문자열 층만 남고 진짜 파일은 통한다.
-        assert.equal(resolveStrict(t.outFile, 3, t.root).status, "APPLIED");
-        assert.equal(resolveStrict(t.inFile, 1, t.root).applied, 1);
-        // M3: 뿌리 밖 파일 -- 문자열 «아래» 층이 막는다.
-        assertIgnored(
-          resolveStrict(t.outsideFile, 3, t.root),
-          "REF_OUTSIDE_ROOT",
+        for (const [ref, value] of [
+          [t.outFile, 3],
+          [t.outFile, 1],
+          [t.inFile, 1],
+          [t.inFile, 2],
+        ]) {
+          const r = resolveStrict(ref, value, t.root);
+          assertIgnored(r, "REF_OUTSIDE_ROOT");
+          assert.equal(
+            r.detail,
+            "evidence root has no usable file identity (unresolvable: ino0)",
+          );
+        }
+      },
+    );
+    // 가짜 둘째: «근거 파일만» ino 0(뿌리는 신원이 있다) -- 근거 쪽 사유 줄.
+    withStatFake(
+      (st, p) => {
+        if (p.endsWith("ruling.md") || p.endsWith("note.md")) st.ino = 0n;
+      },
+      () => {
+        const r = resolveStrict(t.outFile, 3, t.root);
+        assertIgnored(r, "REF_OUTSIDE_ROOT");
+        assert.equal(
+          r.detail,
+          "reason_ref has no usable file identity (unresolvable: ino0)",
         );
-        assertIgnored(
-          resolveStrict(t.otherFile, 3, t.root),
-          "REF_OUTSIDE_ROOT",
-        );
-        // M9: 뿌리의 보내는함 이 밖의 «이름이 같은» 폴더로 가는 링크 -- 부모 문자열 층이 막는다.
-        assertIgnored(resolveStrict(refLink, 3, linkRoot), "REF_OUTSIDE_ROOT");
-        // 접두만 같은 형제 폴더(받는함X) -- «/» 로 끝나는 비교가 막는다.
-        assertIgnored(resolveStrict(siblingRef, 1, t.root), "REF_OUTSIDE_ROOT");
+        assertIgnored(resolveStrict(t.inFile, 1, t.root), "REF_OUTSIDE_ROOT");
       },
     );
     assert.equal(
@@ -1822,13 +1828,13 @@ test("HYK-474 4R evidence [mutations M44 · M3 · M9 · prefix-without-slash -- 
       realIno,
       "the fake is gone",
     );
-    // 가짜를 벗기면 같은 입력이 같은 판정이다(신원 층이 켜진 정상 거동).
-    assertIgnored(resolveStrict(refLink, 3, linkRoot), "REF_OUTSIDE_ROOT");
-    assertIgnored(resolveStrict(siblingRef, 1, t.root), "REF_OUTSIDE_ROOT");
+    // 가짜를 벗기면 같은 입력이 통한다(통제 -- 위 거부는 «신원 없음» 때문이다).
+    assert.equal(resolveStrict(t.outFile, 3, t.root).status, "APPLIED");
+    assert.equal(resolveStrict(t.inFile, 1, t.root).applied, 1);
   });
 });
 
-test("HYK-474 4R evidence [mutation M12 · sameIdentity compares dev as well as ino -- discriminates on WINDOWS ONLY (the KELVIN twin passes the case-folded string layer there); SYNTHESIZED 'two volumes with colliding inode numbers' via a stat fake]: a twin folder with the SAME inode number on ANOTHER volume is not the real folder -> REF_OUTSIDE_ROOT; on Linux the string layer rejects the twin first (value cell)", () => {
+test("HYK-474 6R evidence [twin cell T3 · exact-prefix line L11 -- discriminates where the twin is a real second folder (Windows NTFS; Linux by inference); SYNTHESIZED 'two volumes with colliding inode numbers' via a stat fake]: a twin folder with the SAME inode number on ANOTHER volume is not the real folder -> REF_OUTSIDE_ROOT (the adapter has no dev / ino comparison of its own any more -- the exact-prefix line decides)", () => {
   withKelvinTwin("file", (x) => {
     const hash = (s) => {
       let h = 7n;
@@ -1857,4 +1863,534 @@ test("HYK-474 4R evidence [mutation M12 · sameIdentity compares dev as well as 
       },
     );
   });
+});
+
+// ===========================================================================
+// HYK-474 조각 B 6R (판정 1820 §2 · 2020 §1 = A) -- 공용 모듈 `resolveWriteTarget` 로 교체 +
+// 「정확 접두 한 줄」 뒤에 더한 칸. 층 이름은 결과 파일 ⓗ 표와 같다:
+//   L10 근거 · 뿌리가 «신원을 못 얻으면» 거부 (P1-A ino 0 · P1-B 조상 stat 오류 · 시간 초과)
+//   L11 ★정확 접두 한 줄 (근거 canonical 이 뿌리 canonical + 구분자로 «대소문자 그대로» 시작)
+//   L12 뿌리 바로 아래 첫 마디 = 허용 폴더 이름(글자 그대로) + 그 아래 파일 이름
+// 아래 «합성 가상 파일시스템» 칸은 플랫폼 주입(`io.platform`)으로 posix / win32 규칙을 이 기계
+// (Windows)에서도 CI(Linux)에서도 «같은 입력 · 같은 기대값» 으로 고정한다 -- 실제 디스크를
+// 만들지 않는다. 실제 Linux 실행 값은 〔못쟀다〕(CI 가 첫 값).
+// ⚠️ 정직 한계: 하드 링크는 못 가린다 · ORCH 는 보내는함에도 쓸 수 있다 · 공용 모듈의 두 번째
+// 소비자라서 모듈 API 가 바뀌면 이 칸들도 움직인다.
+// ===========================================================================
+const enoent = () => Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+const eacces = () => Object.assign(new Error("EACCES"), { code: "EACCES" });
+
+// entries: {경로: "file" | "dir" | "file:ino0" | "dir:ino0"}. 키는 정확 일치(대소문자 구분 ·
+// 끝 구분자는 stat 이 떼고 본다). hooks.onStat(path, nthCallOnThatPath) 가 던지면 그 오류가 난다.
+function makeVirtualFs(entries, hooks = {}) {
+  const key = (p) => {
+    const s = p.replace(/[\\/]+$/, "");
+    return s === "" ? p : s;
+  };
+  const map = new Map(Object.entries(entries).map(([k, v]) => [key(k), v]));
+  const calls = new Map();
+  const inos = new Map();
+  let next = 100n;
+  const statFn = (p) => {
+    const k = key(p);
+    calls.set(k, (calls.get(k) ?? 0) + 1);
+    if (hooks.onStat) hooks.onStat(k, calls.get(k));
+    const kind = map.get(k);
+    if (kind === undefined) throw enoent();
+    if (!inos.has(k)) inos.set(k, next++);
+    return {
+      isFile: () => kind.startsWith("file"),
+      isDirectory: () => kind.startsWith("dir"),
+      ino: kind.endsWith(":ino0") ? 0n : inos.get(k),
+      dev: 1n,
+    };
+  };
+  const realpathFn = (p) => {
+    if (!map.has(key(p))) throw enoent();
+    return key(p);
+  };
+  return { statFn, realpathFn };
+}
+
+const POSIX_TREE = {
+  "/": "dir",
+  "/data": "dir",
+  "/data/통역": "dir",
+  "/data/통역/보내는함": "dir",
+  "/data/통역/보내는함/ruling.md": "file",
+  "/data/통역/받는함": "dir",
+  "/data/통역/받는함/note.md": "file",
+  "/data/통역/보내는함X": "dir",
+  "/data/통역/보내는함X/note.md": "file",
+  "/data/통역/loose.md": "file",
+  "/data/통역F": "dir",
+  "/data/통역F/받는함": "file",
+  "/data/통역2": "dir",
+  "/data/통역2/보내는함": "dir",
+  "/data/통역2/보내는함/ruling.md": "file",
+  "/data/통역 사본": "dir",
+  "/data/통역 사본/보내는함": "dir",
+  "/data/통역 사본/보내는함/ruling.md": "file",
+  "/data/root": "dir",
+  "/data/root/보내는함": "dir",
+  "/data/root/보내는함/ruling.md": "file",
+  "/data/ROOT": "dir",
+  "/data/ROOT/보내는함": "dir",
+  "/data/ROOT/보내는함/ruling.md": "file",
+  "/data/rootk": "dir",
+  "/data/rootk/통역": "dir",
+  "/data/rootk/통역/보내는함": "dir",
+  "/data/rootk/통역/보내는함/ruling.md": "file",
+  "/data/root\u212A": "dir",
+  "/data/root\u212A/통역": "dir",
+  "/data/root\u212A/통역/보내는함": "dir",
+  "/data/root\u212A/통역/보내는함/ruling.md": "file",
+  "/보내는함": "dir",
+  "/보내는함/x.md": "file",
+};
+
+const OUT = ["보내는함"];
+const BOTH = ["보내는함", "받는함"];
+// [이름, 뿌리, 근거, 폴더 집합, 기대 ok]
+const POSIX_BOUNDARY_CELLS = [
+  [
+    "control: file under the root's 보내는함",
+    "/data/통역",
+    "/data/통역/보내는함/ruling.md",
+    OUT,
+    true,
+  ],
+  [
+    "root given WITH a trailing separator",
+    "/data/통역/",
+    "/data/통역/보내는함/ruling.md",
+    OUT,
+    true,
+  ],
+  [
+    "root given with TWO trailing separators",
+    "/data/통역//",
+    "/data/통역/보내는함/ruling.md",
+    OUT,
+    true,
+  ],
+  [
+    "control: 받는함 file under BOTH folders",
+    "/data/통역",
+    "/data/통역/받는함/note.md",
+    BOTH,
+    true,
+  ],
+  [
+    "받는함 file under the RAISE folder set (보내는함 only)",
+    "/data/통역",
+    "/data/통역/받는함/note.md",
+    OUT,
+    false,
+  ],
+  [
+    "root name is the START of another folder name (통역 / 통역2)",
+    "/data/통역",
+    "/data/통역2/보내는함/ruling.md",
+    OUT,
+    false,
+  ],
+  [
+    "root name is the start of 'name + space' folder (통역 / 통역 사본)",
+    "/data/통역",
+    "/data/통역 사본/보내는함/ruling.md",
+    OUT,
+    false,
+  ],
+  [
+    "folder name is the START of another folder name (보내는함 / 보내는함X)",
+    "/data/통역",
+    "/data/통역/보내는함X/note.md",
+    BOTH,
+    false,
+  ],
+  [
+    "a file directly under the root (no folder in between)",
+    "/data/통역",
+    "/data/통역/loose.md",
+    BOTH,
+    false,
+  ],
+  [
+    "a regular FILE that is itself named 받는함, directly under the root (the folder name is the LAST cell)",
+    "/data/통역F",
+    "/data/통역F/받는함",
+    BOTH,
+    false,
+  ],
+  [
+    "CASE: the twin 'ROOT' is another folder on a case-sensitive FS",
+    "/data/root",
+    "/data/ROOT/보내는함/ruling.md",
+    OUT,
+    false,
+  ],
+  [
+    "control: 'root' itself",
+    "/data/root",
+    "/data/root/보내는함/ruling.md",
+    OUT,
+    true,
+  ],
+  [
+    "KELVIN twin root on a case-sensitive FS",
+    "/data/rootk/통역",
+    "/data/root\u212A/통역/보내는함/ruling.md",
+    OUT,
+    false,
+  ],
+  [
+    "control: the real root next to the Kelvin twin",
+    "/data/rootk/통역",
+    "/data/rootk/통역/보내는함/ruling.md",
+    OUT,
+    true,
+  ],
+  [
+    "root is the file-system root '/' (prefix is just '/')",
+    "/",
+    "/보내는함/x.md",
+    OUT,
+    true,
+  ],
+  [
+    "root is the file-system root '/' · folder missing at the top",
+    "/",
+    "/data/통역/보내는함/ruling.md",
+    OUT,
+    false,
+  ],
+];
+
+test(`HYK-474 6R evidence [prefix boundary + separator + case, posix rules injected via platform:'linux' on a SYNTHESIZED virtual file system; denominator: ${POSIX_BOUNDARY_CELLS.length}] -- the posix separator is '/', the comparison is case-sensitive, and a root that is only the START of another name is not that root`, () => {
+  const vfs = makeVirtualFs(POSIX_TREE);
+  for (const [name, root, ref, folders, ok] of POSIX_BOUNDARY_CELLS) {
+    const r = verifyRefUnderRoot(ref, root, folders, {
+      ...vfs,
+      platform: "linux",
+    });
+    assert.equal(r.ok, ok, `${name}: ${JSON.stringify(r)}`);
+    if (!ok) {
+      assert.equal(r.status, "REF_OUTSIDE_ROOT", name);
+      assert.equal(
+        r.detail,
+        `reason_ref is not a real file under the evidence root's ${folders.join(" / ")} folder (links and case are resolved first)`,
+        name,
+      );
+    }
+  }
+});
+
+const WIN_TREE = {
+  "C:\\": "dir",
+  "C:\\data": "dir",
+  "C:\\data\\통역": "dir",
+  "C:\\data\\통역\\보내는함": "dir",
+  "C:\\data\\통역\\보내는함\\ruling.md": "file",
+  "C:\\data\\통역2": "dir",
+  "C:\\data\\통역2\\보내는함": "dir",
+  "C:\\data\\통역2\\보내는함\\ruling.md": "file",
+  "C:\\data\\rootk": "dir",
+  "C:\\data\\rootk\\통역": "dir",
+  "C:\\data\\rootk\\통역\\보내는함": "dir",
+  "C:\\data\\rootk\\통역\\보내는함\\ruling.md": "file",
+  "C:\\data\\root\u212A": "dir",
+  "C:\\data\\root\u212A\\통역": "dir",
+  "C:\\data\\root\u212A\\통역\\보내는함": "dir",
+  "C:\\data\\root\u212A\\통역\\보내는함\\ruling.md": "file",
+  "C:\\보내는함": "dir",
+  "C:\\보내는함\\x.md": "file",
+};
+const WIN_BOUNDARY_CELLS = [
+  ["control", "C:\\data\\통역", "C:\\data\\통역\\보내는함\\ruling.md", true],
+  [
+    "root with a trailing backslash",
+    "C:\\data\\통역\\",
+    "C:\\data\\통역\\보내는함\\ruling.md",
+    true,
+  ],
+  [
+    "root name is the start of another folder name",
+    "C:\\data\\통역",
+    "C:\\data\\통역2\\보내는함\\ruling.md",
+    false,
+  ],
+  [
+    "KELVIN twin root",
+    "C:\\data\\rootk\\통역",
+    "C:\\data\\root\u212A\\통역\\보내는함\\ruling.md",
+    false,
+  ],
+  [
+    "control: the real root next to the twin",
+    "C:\\data\\rootk\\통역",
+    "C:\\data\\rootk\\통역\\보내는함\\ruling.md",
+    true,
+  ],
+  ["root is the drive root 'C:\\'", "C:\\", "C:\\보내는함\\x.md", true],
+];
+
+test(`HYK-474 6R evidence [win32 rules injected via platform:'win32' on a SYNTHESIZED virtual file system -- the separator is a backslash; denominator: ${WIN_BOUNDARY_CELLS.length}]: boundary + twin cells give the same verdicts as the posix table`, () => {
+  const vfs = makeVirtualFs(WIN_TREE);
+  for (const [name, root, ref, ok] of WIN_BOUNDARY_CELLS) {
+    const r = verifyRefUnderRoot(ref, root, OUT, { ...vfs, platform: "win32" });
+    assert.equal(r.ok, ok, `${name}: ${JSON.stringify(r)}`);
+  }
+});
+
+test("HYK-474 6R evidence [P1-B · layer L10 ancestor-stat refusal -- injected statFn, SYNTHESIZED virtual file system]: the file stats fine for the adapter, then the shared module's walk meets a stat error that is NOT ENOENT / ENOTDIR on the ancestor -> refused with that error code in the detail; without the error the same input is accepted (control)", () => {
+  const ref = "/data/통역/보내는함/ruling.md";
+  const clean = makeVirtualFs(POSIX_TREE);
+  assert.deepEqual(
+    verifyRefUnderRoot(ref, "/data/통역", OUT, { ...clean, platform: "linux" }),
+    { ok: true },
+  );
+  const broken = makeVirtualFs(POSIX_TREE, {
+    onStat(p, nth) {
+      // 1번째 = 어댑터의 «일반 파일인가» 검사(통과) · 그 뒤 = 모듈의 조회: 잎이 «없다» 고 하고,
+      // 그러면 모듈이 한 칸 올라가 조상을 보는데 거기서 권한 오류가 난다.
+      if (p === ref && nth >= 2) throw enoent();
+      if (p === "/data/통역/보내는함") throw eacces();
+    },
+  });
+  const r = verifyRefUnderRoot(ref, "/data/통역", OUT, {
+    ...broken,
+    platform: "linux",
+  });
+  assert.equal(r.ok, false);
+  assert.equal(r.status, "REF_OUTSIDE_ROOT");
+  assert.equal(
+    r.detail,
+    "reason_ref has no usable file identity (unresolvable: EACCES)",
+  );
+});
+
+test("HYK-474 6R evidence [P1-B on the REAL tree · layer L10]: the same ancestor-stat error injected over the real file system -> refused (and the real outbox file is accepted without it)", () => {
+  withEvidenceTree((t) => {
+    const norm = (s) => s.replace(/\\/g, "/").toLowerCase();
+    let refCalls = 0;
+    const statFn = (p, o) => {
+      if (norm(p) === norm(t.outFile)) {
+        refCalls += 1;
+        if (refCalls >= 2) throw enoent();
+      }
+      if (norm(p) === norm(t.outbox)) throw eacces();
+      return statSyncK(p, o);
+    };
+    const r = verifyRefUnderRoot(t.outFile, t.root, OUT, { statFn });
+    assert.equal(r.ok, false);
+    assert.equal(
+      r.detail,
+      "reason_ref has no usable file identity (unresolvable: EACCES)",
+    );
+    assert.deepEqual(verifyRefUnderRoot(t.outFile, t.root, OUT), { ok: true });
+  });
+});
+
+test("HYK-474 6R evidence [layer L10b · the shared module's time budget -- injected clock, SYNTHESIZED virtual file system]: the budget is 2000 ms; a judgement that took 1000 ms is accepted, one that took 2500 ms is refused with the time-budget detail, and a throwing clock is refused (never a throw out of the adapter)", () => {
+  assert.equal(EVIDENCE_BUDGET_MS, 2000);
+  const ref = "/data/통역/보내는함/ruling.md";
+  const vfs = makeVirtualFs(POSIX_TREE);
+  const stepClock = (elapsed) => {
+    let first = true;
+    return () => {
+      if (first) {
+        first = false;
+        return 0;
+      }
+      return elapsed;
+    };
+  };
+  const call = (clock) =>
+    verifyRefUnderRoot(ref, "/data/통역", OUT, {
+      ...vfs,
+      platform: "linux",
+      clock,
+    });
+  assert.deepEqual(call(stepClock(1000)), { ok: true });
+  const slow = call(stepClock(2500));
+  assert.equal(slow.ok, false);
+  assert.equal(slow.status, "REF_OUTSIDE_ROOT");
+  assert.equal(
+    slow.detail,
+    "path judgement ran over its time budget (2000 ms)",
+  );
+  const boom = call(() => {
+    throw new Error("clock exploded");
+  });
+  assert.equal(boom.ok, false);
+  assert.equal(boom.detail, "path judgement failed");
+});
+
+test("HYK-474 6R evidence [layer L10c · the EVIDENCE ROOT's own identity -- SYNTHESIZED virtual file system]: a root the shared module cannot give an identity (ino 0) refuses even when the file is fine; the detail names the root", () => {
+  const ref = "/data/통역/보내는함/ruling.md";
+  const vfs = makeVirtualFs({ ...POSIX_TREE, "/data/통역": "dir:ino0" });
+  const r = verifyRefUnderRoot(ref, "/data/통역", OUT, {
+    ...vfs,
+    platform: "linux",
+  });
+  assert.equal(r.ok, false);
+  assert.equal(
+    r.detail,
+    "evidence root has no usable file identity (unresolvable: ino0)",
+  );
+  // 같은 입력에서 근거만 신원이 없으면 근거 쪽 사유가 난다(뿌리가 먼저 보이는 순서의 반대면).
+  const vfs2 = makeVirtualFs({ ...POSIX_TREE, [ref]: "file:ino0" });
+  assert.equal(
+    verifyRefUnderRoot(ref, "/data/통역", OUT, { ...vfs2, platform: "linux" })
+      .detail,
+    "reason_ref has no usable file identity (unresolvable: ino0)",
+  );
+});
+
+test("HYK-474 6R evidence [layers L10d + L10e · degenerate answers of the shared module -- SYNTHESIZED virtual file system]: an empty candidate list (an empty-string path the injected stat accepts) is refused for the root and for the evidence, and a root the module cannot resolve back to ITSELF (a '..' form whose realpath is not normalised) is refused", () => {
+  const ref = "/data/통역/보내는함/ruling.md";
+  const opts = (vfs) => ({ ...vfs, platform: "linux" });
+  const emptyRef = makeVirtualFs({ ...POSIX_TREE, "": "file" });
+  const a = verifyRefUnderRoot("", "/data/통역", OUT, opts(emptyRef));
+  assert.equal(a.ok, false);
+  assert.equal(
+    a.detail,
+    "reason_ref has no usable file identity (no candidate)",
+  );
+  const emptyRoot = makeVirtualFs({ ...POSIX_TREE, "": "dir" });
+  const b = verifyRefUnderRoot(ref, "", OUT, opts(emptyRoot));
+  assert.equal(b.ok, false);
+  assert.equal(
+    b.detail,
+    "evidence root has no usable file identity (no candidate)",
+  );
+  // 뿌리 글자 `/data/통역/../통역` 는 어휘적으로 `/data/통역` 이지만 이 가상 realpath 는 `..` 를
+  // 풀지 않아 «뿌리의 realpath» 가 글자 그대로 남는다 -> 모듈이 뿌리를 뿌리 «안» 으로 못 본다.
+  const vfs = makeVirtualFs(POSIX_TREE);
+  const dotted = "/data/통역/../통역";
+  assert.deepEqual(verifyRefUnderRoot(ref, "/data/통역", OUT, opts(vfs)), {
+    ok: true,
+  });
+  const staticStat = (p, o) => vfs.statFn(p.replace("/../통역", ""), o);
+  const c = verifyRefUnderRoot(ref, dotted, OUT, {
+    statFn: staticStat,
+    realpathFn: vfs.realpathFn,
+    platform: "linux",
+  });
+  assert.equal(c.ok, false);
+  assert.equal(
+    c.detail,
+    "reason_ref is not a real file under the evidence root's 보내는함 folder (links and case are resolved first)",
+  );
+  // 같은 뿌리를 «두 번째 realpath 부터는 한 칸 위» 로 푸는 가상 realpath -> 모듈이 뿌리를 뿌리
+  // 자신(relative 빈 문자열)이 아니라 «그 아래» 로 본다 -> 거부.
+  let rootRealCalls = 0;
+  const flipping = {
+    statFn: vfs.statFn,
+    realpathFn: (p) => {
+      if (p === "/data/통역") {
+        rootRealCalls += 1;
+        if (rootRealCalls >= 2) return "/data";
+      }
+      return vfs.realpathFn(p);
+    },
+    platform: "linux",
+  };
+  const d = verifyRefUnderRoot(ref, "/data/통역", OUT, flipping);
+  assert.equal(d.ok, false);
+  assert.equal(
+    d.detail,
+    "reason_ref is not a real file under the evidence root's 보내는함 folder (links and case are resolved first)",
+  );
+  assert.ok(rootRealCalls >= 2, "the flipping realpath really was asked twice");
+});
+
+test("HYK-474 6R evidence [prefix boundary on the REAL tree · layers L11 + L12 + stat checks]: a sibling folder whose name STARTS with the root's name is outside (통역2 · '통역 사본' · '통역.bak'), the root works with and without a trailing separator, a loose file directly under the root and a folder named like a prefix of 보내는함 are refused, and the root / the folder themselves are not regular files", () => {
+  withEvidenceTree((t) => {
+    for (const name of ["통역2", "통역 사본", "통역.bak"]) {
+      const dir = join(t.base, name, "보내는함");
+      mkdirSyncB(dir, { recursive: true });
+      const file = join(dir, "ruling.md");
+      writeFileSyncB(file, "접두만 같은 형제\n");
+      assertIgnored(resolveStrict(file, 3, t.root), "REF_OUTSIDE_ROOT");
+      assertIgnored(resolveStrict(file, 1, t.root), "REF_OUTSIDE_ROOT");
+    }
+    const sep = process.platform === "win32" ? "\\" : "/";
+    assert.equal(
+      resolveStrict(t.outFile, 3, `${t.root}${sep}`).status,
+      "APPLIED",
+    );
+    assert.equal(
+      resolveStrict(t.outFile, 3, `${t.root}${sep}${sep}`).status,
+      "APPLIED",
+    );
+    const loose = join(t.root, "loose.md");
+    writeFileSyncB(loose, "뿌리 바로 아래 파일\n");
+    assertIgnored(resolveStrict(loose, 1, t.root), "REF_OUTSIDE_ROOT");
+    const prefixFolder = join(t.root, "보내는함X");
+    mkdirSyncB(prefixFolder);
+    const inPrefixFolder = join(prefixFolder, "note.md");
+    writeFileSyncB(inPrefixFolder, "폴더 이름이 앞부분만 같다\n");
+    assertIgnored(resolveStrict(inPrefixFolder, 1, t.root), "REF_OUTSIDE_ROOT");
+    assert.equal(
+      verifyRefUnderRoot(t.outbox, t.root, OUT).detail,
+      "reason_ref is not a regular file",
+    );
+    assert.equal(
+      verifyRefUnderRoot(t.root, t.root, OUT).detail,
+      "reason_ref is not a regular file",
+    );
+  });
+});
+
+// 접으면 같아지는 글자 표(판정 2020 §1-1 ②). [이름, 접은 짝(뿌리 이름에 쓰는 보통 글자),
+// 쌍둥이 글자, 이 기계 NTFS 에서 두 폴더가 되는가(손으로 적은 값 · 〔직접〕 2026-12-13 프로브)].
+// 〔직접〕 NTFS 프로브: 켈빈 · 옹스트롬 · 옴 · 점 있는 İ · 긴 s = 두 폴더 / 전각 K · 전각 A = 한 폴더
+// (NTFS 가 전각 대소문자를 같은 이름으로 본다 -> «안 됨» · 같은 폴더라 쌍둥이 근거는 정당하게 통한다).
+// 리눅스 = 대소문자 구분 파일시스템이라 일곱 줄 전부 두 폴더다(〔추론〕 · CI 가 첫 값).
+const FOLD_GLYPHS = [
+  ["KELVIN SIGN U+212A", "k", "\u212A", true],
+  ["ANGSTROM SIGN U+212B", "\u00E5", "\u212B", true],
+  ["OHM SIGN U+2126", "\u03C9", "\u2126", true],
+  ["LATIN CAPITAL I WITH DOT ABOVE U+0130", "i\u0307", "\u0130", true],
+  ["LATIN SMALL LONG S U+017F", "s", "\u017F", true],
+  ["FULLWIDTH LATIN CAPITAL K U+FF2B", "\uFF4B", "\uFF2B", false],
+  ["FULLWIDTH LATIN CAPITAL A U+FF21", "\uFF41", "\uFF21", false],
+];
+
+test(`HYK-474 6R evidence [fold-equal glyph table · layer L11; denominator: ${FOLD_GLYPHS.length}]: for every glyph, a REAL twin folder is refused wherever this file system really makes two folders; where it makes ONE folder (NTFS fullwidth) the 'twin' path is the very same folder and is accepted`, () => {
+  for (const [name, partner, glyph, twoOnNtfs] of FOLD_GLYPHS) {
+    const base = mkdtempSyncB(join(tmpdir(), "cap-ev-"));
+    try {
+      const root = join(base, `r${partner}`, "통역");
+      const twinTop = join(base, `r${glyph}`);
+      mkdirSyncB(join(root, "보내는함"), { recursive: true });
+      const realFile = join(root, "보내는함", "ruling.md");
+      writeFileSyncB(realFile, "진짜\n");
+      mkdirSyncB(join(twinTop, "통역", "보내는함"), { recursive: true });
+      const twinFile = join(twinTop, "통역", "보내는함", "ruling.md");
+      writeFileSyncB(twinFile, "쌍둥이\n");
+      const names = readdirSyncB(base).filter((n) => n.startsWith("r"));
+      const a = statSyncK(join(base, `r${partner}`), { bigint: true });
+      const b = statSyncK(twinTop, { bigint: true });
+      const two = names.length === 2 && (a.dev !== b.dev || a.ino !== b.ino);
+      if (process.platform === "win32") {
+        assert.equal(two, twoOnNtfs, `${name}: NTFS twin-folder fact changed`);
+      } else if (process.platform === "linux") {
+        assert.equal(two, true, `${name}: a case-sensitive FS keeps both`);
+      }
+      // 통제: 진짜 파일은 늘 통한다.
+      assert.equal(resolveStrict(realFile, 3, root).status, "APPLIED", name);
+      if (two) {
+        assertIgnored(resolveStrict(twinFile, 3, root), "REF_OUTSIDE_ROOT");
+        assertIgnored(resolveStrict(twinFile, 1, root), "REF_OUTSIDE_ROOT");
+      } else {
+        // 한 폴더다 -- 쌍둥이 경로가 가리키는 파일은 뿌리 «안» 의 진짜 파일이다.
+        assert.equal(resolveStrict(twinFile, 3, root).status, "APPLIED", name);
+      }
+    } finally {
+      rmSyncB(base, { recursive: true, force: true });
+    }
+  }
 });
