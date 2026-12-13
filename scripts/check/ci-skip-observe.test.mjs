@@ -1483,10 +1483,31 @@ test("실제 등록부(합성 아님) 정적 대조: 등록된 `name` 마다 그
   const sources = new Map(
     testFiles.map((f) => [f, readFileSync(join(REPO_ROOT, f), "utf8")]),
   );
+  // This file is also INSTALLED into other repos (install-net-closure.test.mjs
+  // runs every installed *.test.mjs inside a synthetic target that holds only a
+  // subset of the test files). The installer source is tracked only in the real
+  // harness repo: there EVERY entry is judged and a missing registered file is
+  // red; in an installed copy only the entries whose file was installed are
+  // judged (the rest cannot be looked at from there).
+  const installerLs = spawnSync(
+    "git",
+    ["ls-files", "-z", "--", "templates/harness-init/install.mjs"],
+    { cwd: REPO_ROOT, encoding: "utf8" },
+  );
+  assert.equal(
+    installerLs.status,
+    0,
+    `git ls-files failed: ${installerLs.error ?? installerLs.stderr}`,
+  );
+  const inSourceRepo = installerLs.stdout
+    .split("\0")
+    .includes("templates/harness-init/install.mjs");
   const problems = [];
   for (const e of reg.entries) {
     if (!sources.has(e.file)) {
-      problems.push(`${e.id}: file ${e.file} is not a tracked *.test.mjs`);
+      if (inSourceRepo) {
+        problems.push(`${e.id}: file ${e.file} is not a tracked *.test.mjs`);
+      }
       continue;
     }
     if (!declaresTestName(sources.get(e.file), e.name)) {
