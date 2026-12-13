@@ -1180,10 +1180,13 @@ describe("CLI in a synthetic git repository -- renamed and deleted files", () =>
 // else -- a swallowing suffix on a command, an extra key such as `shell:`,
 // `continue-on-error:`, `if:`, `env:`, a third command -- is a failure.
 const EXPECTED_STEP_LINES = [
-  "      - name: abs-path-literal-guard -- out-of-repo absolute path literal scan (HYK-476 B-2: changed files = RED, full scan = notice only)",
+  "      - name: abs-path-literal-guard -- out-of-repo absolute path literal scan (HYK-476 B-2 -- changed files = RED, full scan = notice only)",
   "        run: |",
-  '          node scripts/check/abs-path-literal-guard.mjs --mode ci --base-sha "${{ steps.quality_base.outputs.sha }}"',
+  // 2R: the report-only full scan comes first and the red changed-files scan is
+  // the LAST command, so the step's exit code is the changed-files scan's exit
+  // code whatever the shell's -e setting is (see the exit-code describe below).
   "          node scripts/check/abs-path-literal-guard.mjs --mode full --report-only",
+  '          node scripts/check/abs-path-literal-guard.mjs --mode ci --base-sha "${{ steps.quality_base.outputs.sha }}"',
 ];
 
 // The step's own lines: from its `- name:` line to the line before the next
@@ -1230,8 +1233,9 @@ describe("enforce.yml step: red changed-files scan, notice-only full scan, exact
     assert.deepEqual(stepLinesOf(yml, STEP_NAME_RE), EXPECTED_STEP_LINES);
   });
   test("the allow-list itself: the ci line has no --report-only, the full line has it", () => {
-    assert.doesNotMatch(EXPECTED_STEP_LINES[2], /--report-only/);
-    assert.match(EXPECTED_STEP_LINES[3], / --mode full --report-only$/);
+    assert.match(EXPECTED_STEP_LINES[2], / --mode full --report-only$/);
+    assert.doesNotMatch(EXPECTED_STEP_LINES[3], /--report-only/);
+    assert.match(EXPECTED_STEP_LINES[3], / --mode ci /);
   });
 });
 
@@ -1294,4 +1298,197 @@ describe("enforce.yml step: swallowing mutants are rejected by the allow-list", 
       );
     });
   }
+});
+
+// ---- 2R: the red step does not lean on the shell's -e setting ---------------
+// Review 1R P2-3: with the changed-files scan on the FIRST line and the
+// report-only scan (always exit 0) on the last, a shell without -e returned the
+// last line's 0 and swallowed the red -- and a workflow-level
+// `defaults: run: shell: bash {0}` survived all tests. Two independent
+// assertions close it; each one alone leaves the other's mutant alive:
+//   (1) the last command of the step's run block IS the red changed-files line
+//       (no suffix, no --report-only), so the step exit code is that line's
+//       whatever the shell does;
+//   (2) no `defaults:` / `shell:` key anywhere in the workflow, so the shell
+//       stays the GitHub default and no one can swap it for another.
+// Expected values are hand-written below, not derived from the guard.
+const CI_LINE_RE =
+  /^ {10}node scripts\/check\/abs-path-literal-guard\.mjs --mode ci --base-sha "\$\{\{ steps\.quality_base\.outputs\.sha \}\}"$/;
+
+// Commands of the step's `run: |` block: the lines indented deeper than `run:`,
+// shell comment lines and blank lines dropped. null when the step or block is missing.
+function runBlockCommandsOf(ymlText) {
+  const lines = ymlText.split("\n").map((l) => l.replace(/\r$/, ""));
+  const start = lines.findIndex((l) => STEP_NAME_RE.test(l));
+  if (start === -1) return null;
+  const runAt = lines.findIndex(
+    (l, i) => i > start && /^ {8}run: \|\s*$/.test(l),
+  );
+  if (runAt === -1) return null;
+  const cmds = [];
+  for (let i = runAt + 1; i < lines.length; i++) {
+    const l = lines[i];
+    if (l.trim() === "") continue;
+    if (!/^ {10}\S/.test(l)) break; // dedent = end of the block scalar
+    if (l.trim().startsWith("#")) continue;
+    cmds.push(l);
+  }
+  return cmds;
+}
+
+function lastCommandIsRedChangedFilesLine(ymlText) {
+  const cmds = runBlockCommandsOf(ymlText);
+  if (!cmds || cmds.length === 0) return false;
+  const last = cmds[cmds.length - 1];
+  return CI_LINE_RE.test(last) && !/--report-only/.test(last);
+}
+
+// A mapping key `defaults` or `shell` (also as a list-item key or quoted) on any
+// non-comment line, at any indentation: workflow, job and step level alike.
+const SHELL_KEY_RE = /^\s*(?:-\s+)?["']?(?:defaults|shell)["']?\s*:/;
+function shellKeyLinesOf(ymlText) {
+  return ymlText
+    .split("\n")
+    .map((l) => l.replace(/\r$/, ""))
+    .filter((l) => !l.trim().startsWith("#") && SHELL_KEY_RE.test(l));
+}
+
+describe("enforce.yml step: the red result does not depend on the shell's -e setting", () => {
+  test("the real workflow: the last command of the step's run block is the changed-files line, no --report-only", () => {
+    assert.equal(lastCommandIsRedChangedFilesLine(yml), true);
+    const cmds = runBlockCommandsOf(yml);
+    assert.equal(cmds.length, 2);
+    assert.match(cmds[0], / --mode full --report-only$/);
+  });
+  test("the real workflow has no `defaults:` and no `shell:` key at workflow, job or step level", () => {
+    assert.deepEqual(shellKeyLinesOf(yml), []);
+  });
+  test("no step name carries a `: ` (a plain YAML scalar with colon + space is a parse error: 6d1f914 had `B-2: changed files` and the workflow did not parse)", () => {
+    const names = yml
+      .split("\n")
+      .map((l) => l.replace(/\r$/, ""))
+      .filter((l) => /^\s*- name: /.test(l))
+      .map((l) => l.replace(/^\s*- name: /, ""));
+    const badPlain = (n) => !/^["']/.test(n) && /: |:$/.test(n); // a quoted scalar may hold `: `
+    assert.ok(names.length >= 10, `step names found: ${names.length}`);
+    assert.deepEqual(names.filter(badPlain), []);
+    assert.equal(badPlain("scan (HYK-476 B-2: changed files = RED)"), true);
+    assert.equal(badPlain("scan (HYK-476 B-2 -- changed files = RED)"), false);
+    assert.equal(badPlain('"scan (B-2: quoted is fine)"'), false);
+  });
+  test("the key detector sees the shapes it must (and ignores comments)", () => {
+    for (const bad of [
+      "defaults:",
+      "  defaults:",
+      "    shell: bash {0}",
+      "        shell: bash {0}",
+      "      - shell: bash",
+      '        "shell": bash',
+      "        shell : bash",
+    ]) {
+      assert.equal(shellKeyLinesOf(bad).length, 1, bad);
+    }
+    for (const fine of [
+      "      # `defaults:` / `shell:` in a comment",
+      "        run: echo shell: nothing",
+      "          echo defaults:",
+      "  shellcheck: true",
+    ]) {
+      assert.deepEqual(shellKeyLinesOf(fine), [], fine);
+    }
+  });
+});
+
+// Each mutant is built from the real workflow text. `lastOk` / `keysOk` are
+// the two assertions' verdicts that the MUTANT must produce: both must be
+// spelled out so that dropping either assertion leaves some mutant alive.
+const insertAfter = (text, anchorRe, add) => {
+  const lines = text.split("\n");
+  const at = lines.findIndex((l) => anchorRe.test(l));
+  assert.ok(at >= 0, `anchor ${anchorRe} not found`);
+  lines.splice(at + 1, 0, ...add);
+  return lines.join("\n");
+};
+const MUTANTS_2R = [
+  [
+    "Wb workflow-level defaults: run: shell: bash {0}",
+    (t) =>
+      t.replace(/^jobs:$/m, "defaults:\n  run:\n    shell: bash {0}\n\njobs:"),
+    { lastOk: true, keysOk: false },
+  ],
+  [
+    "Wb2 job-level defaults: run: shell: bash {0}",
+    (t) =>
+      insertAfter(t, /^ {4}runs-on: ubuntu-24\.04$/, [
+        "    defaults:",
+        "      run:",
+        "        shell: bash {0}",
+      ]),
+    { lastOk: true, keysOk: false },
+  ],
+  [
+    "Ws step-level shell: bash {0} under the step name",
+    (t) =>
+      insertAfter(t, /^ {6}- name: abs-path-literal-guard/, [
+        "        shell: bash {0}",
+      ]),
+    { lastOk: true, keysOk: false },
+  ],
+  [
+    "Wo the two commands put back in the old order (red line first)",
+    (t) => {
+      const lines = t.split("\n");
+      const f = lines.findIndex((l) => / --mode full --report-only$/.test(l));
+      const c = lines.findIndex((l) =>
+        /abs-path-literal-guard\.mjs --mode ci /.test(l),
+      );
+      assert.equal(c, f + 1);
+      [lines[f], lines[c]] = [lines[c], lines[f]];
+      return lines.join("\n");
+    },
+    { lastOk: false, keysOk: true },
+  ],
+  [
+    "Wt `|| true` after the changed-files line",
+    (t) =>
+      t.replace(
+        /(abs-path-literal-guard\.mjs --mode ci --base-sha "[^"\n]*")$/m,
+        "$1 || true",
+      ),
+    { lastOk: false, keysOk: true },
+  ],
+  [
+    "Wr --report-only on the last line",
+    (t) =>
+      t.replace(
+        /(abs-path-literal-guard\.mjs --mode ci --base-sha "[^"\n]*")$/m,
+        "$1 --report-only",
+      ),
+    { lastOk: false, keysOk: true },
+  ],
+  [
+    "We a trailing `exit 0` line after the changed-files line",
+    (t) =>
+      insertAfter(
+        t,
+        /abs-path-literal-guard\.mjs --mode ci --base-sha "[^"\n]*"$/,
+        ["          exit 0"],
+      ),
+    { lastOk: false, keysOk: true },
+  ],
+];
+describe("enforce.yml step: each of the two assertions kills its own mutants", () => {
+  for (const [name, mutate, want] of MUTANTS_2R) {
+    test(`mutant ${name}: the two assertions give ${JSON.stringify(want)}`, () => {
+      const lf = yml.replace(/\r\n/g, "\n");
+      const mutated = mutate(lf);
+      assert.notEqual(mutated, lf, "the mutation must change the text");
+      assert.equal(lastCommandIsRedChangedFilesLine(mutated), want.lastOk);
+      assert.equal(shellKeyLinesOf(mutated).length === 0, want.keysOk);
+    });
+  }
+  test("each assertion alone is not enough: some mutant passes (1) but fails (2), another passes (2) but fails (1)", () => {
+    assert.ok(MUTANTS_2R.some(([, , w]) => w.lastOk && !w.keysOk));
+    assert.ok(MUTANTS_2R.some(([, , w]) => !w.lastOk && w.keysOk));
+  });
 });

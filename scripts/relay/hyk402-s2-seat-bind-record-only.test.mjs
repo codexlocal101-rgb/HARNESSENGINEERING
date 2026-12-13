@@ -659,7 +659,7 @@ test("record-only: 오류 입력(깨진 terminal list · 모르는 역할 · 필
 });
 
 test("record-only 없이(S1 모드) 같은 오류 입력은 여전히 비0 -- S1 계약 무변", () => {
-  // abs-path-ok(synthetic): --worktree is only echoed into the refusal text; the other required flags are omitted so the CLI exits 2 before any file read
+  // abs-path-ok(synthetic): --worktree is never used: the other required flags are omitted so the CLI exits 2 before any file read
   const r = spawnSync(process.execPath, [BIND_CLI, "--worktree", WORKTREE], {
     encoding: "utf8",
   });

@@ -180,10 +180,16 @@ jobs:
       # ::error lines naming file, line and the two ways to fix it); the
       # full-repo scan stays report-only (::warning lines + one ::notice, exit
       # 0 by itself). The step carries no error-swallowing wrapper at all.
-      - name: abs-path-literal-guard -- out-of-repo absolute path literal scan (HYK-476 B-2: changed files = RED, full scan = notice only)
+      # The changed-files line is the LAST line of the run block, so the step's
+      # exit code is that line's exit code whatever the shell's -e setting is
+      # (the default `bash -e {0}`, `bash -eo pipefail`, or plain `bash`): the
+      # report-only full scan before it always exits 0 and decides nothing.
+      # abs-path-literal-guard.test.mjs pins this order and that the workflow
+      # has no `defaults:` / `shell:` key.
+      - name: abs-path-literal-guard -- out-of-repo absolute path literal scan (HYK-476 B-2 -- changed files = RED, full scan = notice only)
         run: |
-          node scripts/check/abs-path-literal-guard.mjs --mode ci --base-sha "${{ steps.quality_base.outputs.sha }}"
           node scripts/check/abs-path-literal-guard.mjs --mode full --report-only
+          node scripts/check/abs-path-literal-guard.mjs --mode ci --base-sha "${{ steps.quality_base.outputs.sha }}"
 
       - name: gitleaks secret scan
         run: gitleaks detect --source . --redact

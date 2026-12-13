@@ -161,7 +161,7 @@ export function ensureRoleGuardHookSettings(settingsLocalPath) {
 // §4 "네 좌석 설정을 스스로 바꾸지 마라" -- this module edits an EXISTING
 // worker config, it does not synthesize one).
 export function ensureSafetyKeys(configSettingsPath) {
-  // abs-path-ok(production-default): the path arrives from the CLI as join(--config-dir || DEFAULT_CONFIG_DIR, "settings.json"); the default must equal the launcher's own CLAUDE_CONFIG_DIR (orca-worker-seat.ps1:34), tests pass --config-dir / a temp folder
+  // abs-path-ok(production-default): the path arrives from the CLI as join(--config-dir ?? DEFAULT_CONFIG_DIR, "settings.json"); the default must equal the value the launcher orca-worker-seat.ps1 assigns to $env:CLAUDE_CONFIG_DIR, tests pass --config-dir / a temp folder
   if (!existsSync(configSettingsPath)) {
     return {
       ok: false,
@@ -276,7 +276,7 @@ function parseArgs(argv) {
 }
 
 // Matches the live launcher's own hardcoded worker config dir literal
-// (orca-worker-seat.ps1:34, `$env:CLAUDE_CONFIG_DIR = "C:\Users\Administrator\.claude-team"`)
+// (the line in orca-worker-seat.ps1 that sets `$env:CLAUDE_CONFIG_DIR` -- a line number goes stale, so none is given)
 // -- this module is not more parameterized than the script that will call it.
 export const DEFAULT_CONFIG_DIR = "C:\\Users\\Administrator\\.claude-team";
 
