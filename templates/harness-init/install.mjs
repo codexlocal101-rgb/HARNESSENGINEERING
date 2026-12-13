@@ -1260,9 +1260,10 @@ export const ENFORCEMENT_CHECK_FILES = [
   // PAIR_TEST_EXCEPTIONS in install-copylist-closure.test.mjs). Placed after
   // the hook-sync-check block on purpose so that block's line numbers (cited
   // by that test's exclusion reason) do not move.
-  // Still NOT copied and still a known unresolved gap (HYK-209 follow-up):
-  // ambient-sweep-report.mjs -- the marker test it reads and the
-  // package.json copy are both unconfirmed on a target.
+  // HYK-368-install-gate-1: the "known unresolved gap" that used to sit here
+  // (ambient-sweep-report.mjs not copied) is closed in the copy list, BUT only
+  // conditionally on the target -- see the block after ci-skip-observe below
+  // for the three copied files and the condition that stays open.
   "nul-byte-guard.mjs",
   "live-harness-scratch-guard.mjs",
   // HYK-459-ci-fail-annot-1: enforce.yml's failure-only annotate step calls
@@ -1275,12 +1276,41 @@ export const ENFORCEMENT_CHECK_FILES = [
   // HYK-368-ci-skip-observe-1 (shadow): the skip observer imports
   // ci-fail-annotate.mjs (listed just above) and reads the hand-written
   // ci-legit-skips.json registry next to it; its paired test reads the same
-  // json. ambient-sweep-report.mjs (which calls the observer) is still NOT
-  // copied -- that stays the known gap named in
-  // install-copylist-closure.test.mjs.
+  // json. ambient-sweep-report.mjs (which calls the observer) used to be
+  // left out here; HYK-368-install-gate-1 copies it (next block).
   "ci-skip-observe.mjs",
   "ci-skip-observe.test.mjs",
   "ci-legit-skips.json",
+  // HYK-368-install-gate-1 (judgment 1920 §7-2): the installed enforce.yml
+  // (copied verbatim) has a step `node scripts/check/ambient-sweep-report.mjs
+  // <marker>` that, without this copy, died with MODULE_NOT_FOUND and no
+  // annotation on every solo-full target. Copied now: the reporter
+  // (it imports only node:* and, dynamically, ./ci-skip-observe.mjs above),
+  // its paired test (it imports only the reporter), and the test that WRITES
+  // the marker the reporter reads (hyk359-ambient-env-regression.test.mjs;
+  // its only relative import is ./isolated-suite-runner.mjs, listed above).
+  // CONDITION THAT STAYS OPEN (not closable from this installer -- it never
+  // writes package.json): the marker is written only when the target's own
+  // `npm test` runs that test file with HARNESS_AMBIENT_SWEEP_MARKER set,
+  // which enforce.yml's `npm test` step sets. That holds when the target's
+  // package.json "test" script is `node scripts/check/isolated-suite-runner.mjs`
+  // (it collects scripts/check/*.test.mjs). With any other "test" script the
+  // marker is never written and the reporter step is RED
+  // ("marker not found") -- the closed side, by design. See
+  // docs/enforcement-known-gaps.md gap#115 item 7.
+  "ambient-sweep-report.mjs",
+  "ambient-sweep-report.test.mjs",
+  "hyk359-ambient-env-regression.test.mjs",
+  // HYK-368-install-gate-1: scripts/check/workflow-yaml-parse.test.mjs
+  // (reads every .github/workflows/*.yml with prettier's yaml parser) is
+  // DELIBERATELY NOT copied. Measured: installed on a synthetic target that
+  // has no node_modules it is RED at import (ERR_MODULE_NOT_FOUND 'prettier',
+  // not a skip), and install-net-closure.test.mjs runs every installed test
+  // on exactly such a target with 0 failures required -- copying it would
+  // need a reasoned INSTALL_NET_CLOSURE_KNOWN_EXCEPTIONS entry, i.e. a hole
+  // in that net. The installed enforce.yml is a verbatim copy of the one this
+  // repo's own run of that test already parses, so the target gains little.
+  // Reopen when targets are guaranteed a prettier install.
   // HYK-476-abs-guard-ab1-1 (report-only): enforce.yml's new step calls
   // `node scripts/check/abs-path-literal-guard.mjs`; without this copy an
   // installed solo-full target's CI would be red on that step (the workflow
