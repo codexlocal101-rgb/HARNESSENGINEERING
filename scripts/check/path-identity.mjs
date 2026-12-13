@@ -491,9 +491,14 @@ function mayBeCapByName(text) {
 
 // What a regulated hook would do with a target it cannot resolve to a local
 // path (remote / unresolvable / non-canonical name): fail closed.
-function unsafeVerdict(guard, role, text) {
+// HYK-512 shadow-pre: for the role guard with an unset / unknown role, a
+// `remote` candidate is denied WITHOUT the name check -- the same as slice 0
+// (owner ruling 2120 section 1: a spelling that is not surely local is refused,
+// nothing is asked). Other non-local kinds keep the name judgement.
+function unsafeVerdict(guard, role, text, kind) {
   if (guard === "role") {
     if (KNOWN_ROLES.includes(role)) return "deny";
+    if (kind === "remote") return "deny";
     return mayBeCapByName(text) ? "deny" : "warn";
   }
   if (guard === "pm") return role === "PM" ? "deny" : "allow";
@@ -506,7 +511,7 @@ const round3 = (n) => Math.round(n * 1000) / 1000;
 function judgeCandidate(c, o) {
   if (c.kind !== "local") {
     return {
-      verdict: unsafeVerdict(o.guard, o.role, c.text),
+      verdict: unsafeVerdict(o.guard, o.role, c.text, c.kind),
       reason: `${c.kind}:${c.reason}`,
     };
   }
