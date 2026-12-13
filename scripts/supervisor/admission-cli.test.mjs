@@ -1972,6 +1972,36 @@ for (const [mode, layer] of [
   });
 }
 
+// HYK-474 조각 B 7R (판정 2026-12-14 0020 = A · 6R 검토 1R P1-1) -- 운영 CLI 는 상대 경로
+// reason_ref 를 «존재 확인» 단계(defaultRefExists · 절대 경로 꼴이 아니면 false)에서 이미 떨어뜨린다.
+// 이 칸은 그 «이미 거부» 를 실제 자식 프로세스로 확인한다(7R 좁히는 한 줄은 순수 함수
+// verifyRefUnderRoot 자신의 방어 · 어댑터 시험의 7R 절). 근거 = 뿌리 «기준» 상대 경로.
+test("HYK-474 7R admit (child process) [relative reason_ref is refused already at the existence check]: RAISE with reason_ref spelled RELATIVE to the evidence root (the outbox file does exist under the root) -> override=UNRECORDED, 3rd admit BLOCKED at cap 2", async () => {
+  const room = overrideRoom();
+  try {
+    const { text, expires } = writeOverrideFile(room, {
+      reason_ref: "보내는함/ruling.md",
+    });
+    const { first, second, third } = await admitTwiceThenThird(room, [
+      ...overrideFlags(room),
+      "--cap-override-root",
+      evidenceRootOf(room),
+    ]);
+    assert.equal(first.code, 0);
+    assert.equal(second.code, 0);
+    assert.equal(third.code, 3, third.lines.join("|"));
+    assert.deepEqual(third.lines, [
+      `CAP_SOURCE source=repo applied=2 repo=2 ceiling=3 override=UNRECORDED expires=${expires} ext=1 sha=${sha8Of(text)}`,
+      "CAP_BLOCKED active=2 cap=2",
+    ]);
+    assert.deepEqual(third.errLines, [
+      "CAP_SOURCE detail: reason_ref does not point at an existing file",
+    ]);
+  } finally {
+    rmSync(room.dir, { recursive: true, force: true });
+  }
+});
+
 test("HYK-474 3R admit (child process) (owner ruling 1822 §3-2): value 0 + an UNRELATED existing file + NO --cap-override-root is ignored -- the 1st admit passes at cap 2 (review probe L1 stopped every admission for up to 12h)", async () => {
   const room = overrideRoom();
   try {

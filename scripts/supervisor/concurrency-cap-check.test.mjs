@@ -584,6 +584,42 @@ for (const [mode, layer] of [
   });
 }
 
+// HYK-474 조각 B 7R (판정 2026-12-14 0020 = A · 6R 검토 1R P1-1) -- 운영 CLI 는 상대 경로
+// reason_ref 를 «존재 확인» 단계(defaultRefExists)에서 이미 떨어뜨린다. 실제 자식 프로세스로 그
+// «이미 거부» 를 확인한다(좁히는 한 줄 = 어댑터 시험의 7R 절).
+test("HYK-474 7R check CLI (child process) [relative reason_ref is refused already at the existence check]: reason_ref spelled RELATIVE to the evidence root (the outbox file does exist under the root) -> override=UNRECORDED applied=2", () => {
+  withSyntheticRoom(POLICY_CAP_BODY, ({ dir, overridePath }) => {
+    const nowMs = Date.now();
+    writeFileSync(
+      overridePath,
+      overrideBody("보내는함/ruling.md", {
+        written_at: kstStamp(nowMs - 3600 * 1000),
+        expires_at: kstStamp(nowMs + 5 * 3600 * 1000),
+      }),
+      "utf8",
+    );
+    const scriptPath = join(__dirname, "concurrency-cap-check.mjs");
+    const stdout = execFileSync(
+      process.execPath,
+      [
+        scriptPath,
+        "--override-path",
+        overridePath,
+        "--override-root",
+        join(dir, "통역"),
+      ],
+      { encoding: "utf8" },
+    );
+    const line = stdout.trim();
+    assert.ok(line.includes(" ceiling=3 override=UNRECORDED applied=2 "), line);
+    assert.ok(!line.includes("override=APPLIED"), line);
+    assert.ok(
+      line.endsWith(" detail=reason_ref does not point at an existing file"),
+      line,
+    );
+  });
+});
+
 test("HYK-474 3R check CLI (child process) (owner ruling 1822 §3-2): value 0 + an UNRELATED existing file + NO `--override-root` is ignored -> override=ROOT_UNSET applied=2 (the stray-file full stop is closed)", () => {
   withSyntheticRoom(POLICY_CAP_BODY, ({ capPath, overridePath }) => {
     const nowMs = Date.now();

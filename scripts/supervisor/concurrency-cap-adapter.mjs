@@ -445,10 +445,15 @@ function checkReason(doc, repo, refExists) {
 // «따로 들고 있지 않는다». 공용 모듈 `../check/path-identity.mjs` 의 `resolveWriteTarget`
 // 이 «위치(realpath) + 파일 신원(ino 0 이면 못 얻음)» 을 판정하고, 이 파일은 그 답을
 // 읽기만 한다:
-//   ⑴ reason_ref 가 실존 «일반 파일» · 뿌리가 «폴더» (stat · 이 파일이 한다)
+//   ⑴ ★좁히는 한 줄(7R · 판정 0020 §2-1): reason_ref 와 뿌리가 «이 플랫폼의 절대 경로 꼴»
+//      (Windows = 드라이브 문자 꼴 · 그 밖 = `/` 꼴)이 아니면 파일시스템을 보기 «전에» 거부.
 //   ⑵ 뿌리와 reason_ref 를 둘 다 공용 모듈에 넘긴다 -- 후보 «전부» kind = local 이고
 //      뿌리 안(inside)이어야 한다. 신원을 못 얻음(ino 0 · 조상 stat 오류 · 시간 초과 ·
 //      throw · 원격 · 비정규 이름) = 거부(사유 줄에 이유).
+//   ⑵' ★한 번 푼 경로 공유(7R · 판정 0020 §2-2): «근거가 실존 일반 파일 · 뿌리가 폴더» 확인은
+//      원 문자열이 아니라 위 ⑵ 에서 모듈이 돌려준 후보의 «실제 경로(canonical)» 에 대해 한다
+//      (후보 «전부»). 6R 은 이 확인을 원 문자열(작업 폴더 기준)로, 위치 판정을 모듈(뿌리 기준)로
+//      «따로» 풀어 상대 경로에서 옛 판이 거부한 입력을 받았다(6R 검토 1R P1-1).
 //   ⑶ ★정확 접두 한 줄(판정 2020 §1): 모듈이 돌려준 근거의 canonical 이 뿌리의 canonical
 //      + 구분자(win32 `\` · 그 밖 `/`)로 «대소문자 그대로» 시작해야 한다. 모듈의 inside 는
 //      소문자로 접어 비교하므로(쓰기 훅 «막을 목록» 에는 안전한 쪽) «받아 줄 목록» 인 이
@@ -497,14 +502,50 @@ const outsideFailure = (detail) => ({
   detail,
 });
 
-// ⑴ stat: reason_ref 는 일반 파일 · 뿌리는 폴더. 문제가 있으면 사유 줄, 없으면 null.
-function statProblem(refPath, root, statFn) {
+const NOT_ABSOLUTE_DETAIL =
+  "reason_ref and evidence root must both be absolute paths (drive-letter form on Windows, '/' form elsewhere)";
+const NON_CANONICAL_DETAIL =
+  "reason_ref path has an empty, '.' or '..' segment (not normalised, rejected)";
+
+// 좁히는 한 줄의 판정(판정 0020 §2-1): «이 플랫폼의 절대 경로 꼴» 인가. ABSOLUTE_PATH_SHAPE
+// (아래 선언)를 쓰되, 그것이 받는 `\\`(UNC · 장치 접두)와 한 칸 `/` 는 Windows 에서 드라이브 문자가
+// 없는 꼴이다 -- 공용 모듈은 로컬 관리 공유(`\\localhost\C$\…`)를 이름으로 드라이브에 묶고
+// `/c/…` · `/mnt/c/…` 를 `C:` 로 읽으므로, 이 꼴을 받으면 «옛 판이 거부한 입력을 새 판이 받는» 길이
+// 된다(입력 꼴 표 〔직접〕). 그래서 Windows 는 드라이브 문자 꼴만 · 그 밖은 `/` 꼴만 받는다.
+function isAbsoluteForHost(p, platform) {
+  if (typeof p !== "string" || !ABSOLUTE_PATH_SHAPE.test(p)) return false;
+  return platform === "win32" ? !"\\/".includes(p[0]) : p[0] === "/";
+}
+
+const bothAbsolute = (refPath, root, platform) =>
+  isAbsoluteForHost(refPath, platform) && isAbsoluteForHost(root, platform);
+
+// 입력 꼴 판정(파일시스템을 보지 않는다) -> 사유 줄 | null. 두 줄 모두 «좁히기만» 한다.
+//   첫 줄(판정 0020 §2-1): 근거와 뿌리가 절대 경로 꼴이 아니면 거부.
+//   둘째 줄: 근거에 빈 칸 · `.` · `..` 마디(끝 구분자 포함)가 있으면 거부. 공용 모듈은 이 마디를
+//   «글자로» 접어 풀지만(`a/ghost/../b` · `file.md/`) 리눅스 커널은 «실제로» 풀어 ENOTDIR · ENOENT
+//   로 거부한다 -- 이 줄이 없으면 리눅스에서 옛 판이 거부한 입력을 새 판이 받는다. Windows 는 두 판
+//   모두 글자로 접어 같다(입력 꼴 표). 운영 경로는 checkReason 이 같은 규칙을 이미 건다.
+function inputProblem(refPath, root, platform) {
+  if (!bothAbsolute(refPath, root, platform)) return NOT_ABSOLUTE_DETAIL;
+  if (hasNonCanonicalSegment(refPath)) return NON_CANONICAL_DETAIL;
+  return null;
+}
+
+// ⑵ stat: «모듈이 돌려준 실제 경로(canonical)» 에 대해 근거는 일반 파일 · 뿌리는 폴더인가
+// (후보 «전부»). 원 문자열은 stat 하지 않는다 -- 한 번 푼 경로를 위치 판정과 같이 쓴다(판정 0020
+// §2-2). 문제가 있으면 사유 줄, 없으면 null.
+function statProblem(refCs, rootCs, statFn) {
   try {
-    if (!statFn(refPath, { bigint: true }).isFile()) {
-      return "reason_ref is not a regular file";
+    for (const c of refCs) {
+      if (!statFn(c.canonical, { bigint: true }).isFile()) {
+        return "reason_ref is not a regular file";
+      }
     }
-    if (!statFn(root, { bigint: true }).isDirectory()) {
-      return "evidence root is not a folder";
+    for (const c of rootCs) {
+      if (!statFn(c.canonical, { bigint: true }).isDirectory()) {
+        return "evidence root is not a folder";
+      }
     }
   } catch (err) {
     return `reason_ref / evidence root could not be resolved (${err && err.code ? err.code : "error"})`;
@@ -533,11 +574,12 @@ function judgeWithModule(refPath, root, io) {
   }
 }
 
-// 후보 «전부» 가 local 이어야 한다(아니면 사유 줄 · 있으면 undefined).
+// 후보 «전부» 가 local 이어야 한다(아니면 사유 줄 · 있으면 undefined). 후보가 «0개» 인 경우의
+// 줄은 없다: 모듈은 비어 있지 않은 입력이면 원 글자를 늘 후보로 넣고(candidateTexts) 빈 입력은
+// 위 좁히는 한 줄이 먼저 막는다 -- 입력으로 닿을 수 없는 줄은 «죽은 층» 이라 뺐다(6R 의 빈 후보
+// 줄 · 7R 에서 그 입력은 «절대 경로 아님» 으로 거부된다).
 function identityProblem(cs) {
-  return cs.length === 0
-    ? "no candidate"
-    : cs.map(unusableCandidate).find((s) => s !== null);
+  return cs.map(unusableCandidate).find((s) => s !== null);
 }
 
 // ⑶ ⑷ 정확 접두 + 첫 마디. canonical 은 모듈이 돌려준 «실제 경로» 다.
@@ -564,9 +606,10 @@ function underRootExactly(rootCs, refCs, folders, sep) {
 // io(시험 주입 · 운영 호출자는 안 넘긴다): {statFn, realpathFn, platform, clock} -- 공용 모듈에
 // 그대로 전달된다(같은 이름 · 같은 뜻).
 export function verifyRefUnderRoot(refPath, root, folders, io = {}) {
-  const statFn = io.statFn ?? statSync;
-  const problem = statProblem(refPath, root, statFn);
-  if (problem !== null) return outsideFailure(problem);
+  const platform = io.platform ?? process.platform;
+  // ★좁히는 줄(판정 0020 §2-1) -- 파일시스템을 보기 «전에» 입력 꼴로 거부한다(아래 inputProblem).
+  const badInput = inputProblem(refPath, root, platform);
+  if (badInput !== null) return outsideFailure(badInput);
   const judged = judgeWithModule(refPath, root, io);
   if (judged.detail !== undefined) return outsideFailure(judged.detail);
   const { rootCs, refCs } = judged;
@@ -580,7 +623,10 @@ export function verifyRefUnderRoot(refPath, root, folders, io = {}) {
   if (refBad !== undefined) {
     return outsideFailure(`reason_ref has no usable file identity (${refBad})`);
   }
-  const sep = (io.platform ?? process.platform) === "win32" ? "\\" : "/";
+  // ★한 번 푼 경로 공유(판정 0020 §2-2): 일반 파일 · 폴더 확인도 위에서 모듈이 돌려준 실제 경로로.
+  const problem = statProblem(refCs, rootCs, io.statFn ?? statSync);
+  if (problem !== null) return outsideFailure(problem);
+  const sep = platform === "win32" ? "\\" : "/";
   // 뿌리는 모듈이 «뿌리 자신»(inside · relative 빈 문자열)으로 풀어야 한다. 근거 쪽 «안에 있는가» 는
   // 모듈의 접은 inside 를 읽지 않는다 -- 정확 접두(underRootExactly)가 그보다 «더 좁은» 판정이라
   // inside 를 같이 읽어도 결과가 달라지는 입력이 없다(그 읽기를 지운 변이가 칸 전부 초록이었다 ·

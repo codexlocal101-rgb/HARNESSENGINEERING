@@ -1951,6 +1951,11 @@ const POSIX_TREE = {
 
 const OUT = ["보내는함"];
 const BOTH = ["보내는함", "받는함"];
+// 7R 좁히는 한 줄의 사유 줄(손으로 적은 값).
+const NARROW_DETAIL =
+  "reason_ref and evidence root must both be absolute paths (drive-letter form on Windows, '/' form elsewhere)";
+const NON_CANONICAL_DETAIL =
+  "reason_ref path has an empty, '.' or '..' segment (not normalised, rejected)";
 // [이름, 뿌리, 근거, 폴더 집합, 기대 ok]
 const POSIX_BOUNDARY_CELLS = [
   [
@@ -2151,10 +2156,12 @@ test("HYK-474 6R evidence [P1-B · layer L10 ancestor-stat refusal -- injected s
     { ok: true },
   );
   const broken = makeVirtualFs(POSIX_TREE, {
-    onStat(p, nth) {
-      // 1번째 = 어댑터의 «일반 파일인가» 검사(통과) · 그 뒤 = 모듈의 조회: 잎이 «없다» 고 하고,
-      // 그러면 모듈이 한 칸 올라가 조상을 보는데 거기서 권한 오류가 난다.
-      if (p === ref && nth >= 2) throw enoent();
+    onStat(p) {
+      // 7R: 모듈이 «첫째로» 푼다(그 뒤 어댑터는 모듈이 돌려준 실제 경로를 stat) -- 모듈의 조회에서
+      // 잎이 «없다» 고 하고, 그러면 모듈이 한 칸 올라가 조상을 보는데 거기서 권한 오류가 난다.
+      // (6R 은 어댑터의 «일반 파일인가» 검사가 먼저라 «1번째는 통과 · 2번째부터 없음» 이었다 --
+      // 기대값(아래 detail)은 그대로다.)
+      if (p === ref) throw enoent();
       if (p === "/data/통역/보내는함") throw eacces();
     },
   });
@@ -2173,12 +2180,9 @@ test("HYK-474 6R evidence [P1-B · layer L10 ancestor-stat refusal -- injected s
 test("HYK-474 6R evidence [P1-B on the REAL tree · layer L10]: the same ancestor-stat error injected over the real file system -> refused (and the real outbox file is accepted without it)", () => {
   withEvidenceTree((t) => {
     const norm = (s) => s.replace(/\\/g, "/").toLowerCase();
-    let refCalls = 0;
+    // 7R: 모듈이 첫째로 푼다 -- 근거의 잎은 «없다» · 조상(보내는함)은 «권한 오류».
     const statFn = (p, o) => {
-      if (norm(p) === norm(t.outFile)) {
-        refCalls += 1;
-        if (refCalls >= 2) throw enoent();
-      }
+      if (norm(p) === norm(t.outFile)) throw enoent();
       if (norm(p) === norm(t.outbox)) throw eacces();
       return statSyncK(p, o);
     };
@@ -2251,20 +2255,16 @@ test("HYK-474 6R evidence [layer L10c · the EVIDENCE ROOT's own identity -- SYN
 test("HYK-474 6R evidence [layers L10d + L10e · degenerate answers of the shared module -- SYNTHESIZED virtual file system]: an empty candidate list (an empty-string path the injected stat accepts) is refused for the root and for the evidence, and a root the module cannot resolve back to ITSELF (a '..' form whose realpath is not normalised) is refused", () => {
   const ref = "/data/통역/보내는함/ruling.md";
   const opts = (vfs) => ({ ...vfs, platform: "linux" });
+  // 7R: 빈 글자열은 «절대 경로 꼴이 아님» 으로 좁히는 한 줄이 먼저 거부한다(6R 은 모듈의 빈 후보
+  // 목록 줄이 거부했다 -- 그 줄은 입력으로 닿을 수 없어 뺐다 · 결과는 같은 거부, 사유 줄만 다르다).
   const emptyRef = makeVirtualFs({ ...POSIX_TREE, "": "file" });
   const a = verifyRefUnderRoot("", "/data/통역", OUT, opts(emptyRef));
   assert.equal(a.ok, false);
-  assert.equal(
-    a.detail,
-    "reason_ref has no usable file identity (no candidate)",
-  );
+  assert.equal(a.detail, NARROW_DETAIL);
   const emptyRoot = makeVirtualFs({ ...POSIX_TREE, "": "dir" });
   const b = verifyRefUnderRoot(ref, "", OUT, opts(emptyRoot));
   assert.equal(b.ok, false);
-  assert.equal(
-    b.detail,
-    "evidence root has no usable file identity (no candidate)",
-  );
+  assert.equal(b.detail, NARROW_DETAIL);
   // 뿌리 글자 `/data/통역/../통역` 는 어휘적으로 `/data/통역` 이지만 이 가상 realpath 는 `..` 를
   // 풀지 않아 «뿌리의 realpath» 가 글자 그대로 남는다 -> 모듈이 뿌리를 뿌리 «안» 으로 못 본다.
   const vfs = makeVirtualFs(POSIX_TREE);
@@ -2393,4 +2393,426 @@ test(`HYK-474 6R evidence [fold-equal glyph table · layer L11; denominator: ${F
       rmSyncB(base, { recursive: true, force: true });
     }
   }
+});
+
+// ===========================================================================
+// HYK-474 조각 B 7R (판정 2026-12-14 0020 = A) -- «같은 근거를 두 번, 서로 다른 기준으로 본다»
+// 를 닫는다. 6R 검토 1R P1-1: 상대 경로 reason_ref 의 «일반 파일인가» 를 작업 폴더 기준으로,
+// «뿌리 아래인가» 를 뿌리 기준(공용 모듈의 base 기본값)으로 따로 풀어 옛 판이 거부한 입력을
+// 받았다. 7R 은 두 가지를 한다:
+//   ⑴ 좁히는 한 줄(판정 0020 §2-1): 근거와 뿌리가 «이 플랫폼의 절대 경로 꼴» 이 아니면 거부
+//      -- Windows = 드라이브 문자 꼴(`C:\` · `C:/`) · 그 밖 = `/` 꼴. 같은 파일의
+//      ABSOLUTE_PATH_SHAPE 를 쓰되, 그것이 받는 `\\`(UNC · 장치) · 한 칸 `/` 는 Windows 에서
+//      드라이브 문자가 없는 꼴이라 공용 모듈이 «다른 곳»으로 풀 수 있어(UNC 관리 공유 · /c/… ·
+//      /mnt/c/…) 옛 판이 거부한 것을 새 판이 받는 길이었다(입력 꼴 표 〔직접〕).
+//   ⑵ 한 번 푼 경로 공유(판정 0020 §2-2): «근거가 일반 파일인가 · 뿌리가 폴더인가» 를 원 문자열이
+//      아니라 공용 모듈이 돌려준 «실제 경로(canonical)» 에 대해 한다 -- 한 번 푼 것을 두 판정이
+//      같이 쓴다. 원 문자열을 따로 stat 하는 길 0.
+// 두 변이(판정 0020 §2-4): ⑴ 한 줄만 지움 → 아래 «좁힘» 칸 빨강 · ⑵ 원 문자열 stat 으로 되돌림
+// → 아래 «한 번 푼 경로» 칸 빨강. 둘은 서로를 가리지 않는다(좁힘 칸은 canonical 이 멀쩡해도
+// 거부 · 한 번 푼 경로 칸은 좁힘을 통과하는 절대 경로 입력으로 가른다).
+// ⚠️ 정직 한계: 리눅스 실행은 이 기계에서 못 쟀다(CI 가 첫 값) -- 리눅스 규칙은 platform 주입 ·
+// 가상 파일시스템으로만 본다. 하드 링크는 못 가린다 · ORCH 도 보내는함에 쓸 수 있다.
+// ===========================================================================
+import { relative as relativeN } from "node:path";
+
+const sepN = process.platform === "win32" ? "\\" : "/";
+
+// 작업 폴더를 «뿌리 밖 가짜 폴더» 로 두는 칸. 가짜 폴더 안에 뿌리와 같은 모양의 폴더 · 파일이
+// 있다(cwd 에만 있는 파일 · 양쪽에 있는 파일 · 받는함 파일 · 물결 이름 폴더). 칸이 끝나면 cwd 를
+// 되돌린다(다른 칸에 새지 않게).
+function withFakeCwd(t, fn) {
+  const fake = join(t.base, "가짜작업");
+  mkdirSyncB(join(fake, "보내는함"), { recursive: true });
+  mkdirSyncB(join(fake, "받는함"), { recursive: true });
+  mkdirSyncB(join(fake, "~", "보내는함"), { recursive: true });
+  writeFileSyncB(join(fake, "보내는함", "only-cwd.md"), "작업 폴더에만\n");
+  writeFileSyncB(join(fake, "보내는함", "ruling.md"), "양쪽에\n");
+  writeFileSyncB(join(fake, "받는함", "note.md"), "양쪽에\n");
+  writeFileSyncB(join(fake, "~", "보내는함", "only-tilde.md"), "물결\n");
+  const prev = process.cwd();
+  process.chdir(fake);
+  try {
+    return fn(fake);
+  } finally {
+    process.chdir(prev);
+  }
+}
+
+const isFileHere = (p) => {
+  try {
+    return statSyncK(p).isFile();
+  } catch {
+    return false;
+  }
+};
+
+test("HYK-474 7R evidence [narrowing line · P1-1 relative reason_ref -- REAL tree, cwd = a fake folder OUTSIDE the root]: a relative reason_ref (cwd-only file · file present in BOTH the cwd and the root · a 받는함 file · dot prefix · forward slashes · drive-relative · tilde · up-dir) is refused with the absolute-path detail, whichever folder it would resolve under; the same file by its absolute path is accepted (control)", () => {
+  withEvidenceTree((t) => {
+    withFakeCwd(t, (fake) => {
+      const cells = [
+        ["cwd-only file", `보내는함${sepN}only-cwd.md`, OUT],
+        ["file in BOTH the cwd and the root", `보내는함${sepN}ruling.md`, OUT],
+        [
+          "받는함 file in both (lowering folder set)",
+          `받는함${sepN}note.md`,
+          BOTH,
+        ],
+        ["dot prefix", `.${sepN}보내는함${sepN}ruling.md`, OUT],
+        ["forward slashes", "보내는함/ruling.md", OUT],
+        [
+          "drive-relative (letter + colon, no separator)",
+          `C:보내는함${sepN}only-cwd.md`,
+          OUT,
+        ],
+        [
+          "tilde folder in the cwd",
+          `~${sepN}보내는함${sepN}only-tilde.md`,
+          OUT,
+        ],
+        ["tilde-user", "~nobody/보내는함/ruling.md", OUT],
+        ["up-dir to the REAL root", relativeN(fake, t.outFile), OUT],
+      ];
+      for (const [name, ref, folders] of cells) {
+        const r = verifyRefUnderRoot(ref, t.root, folders);
+        assert.equal(r.ok, false, `${name}: ${JSON.stringify(r)}`);
+        assert.equal(r.status, "REF_OUTSIDE_ROOT", name);
+        assert.equal(r.detail, NARROW_DETAIL, name);
+      }
+      assert.deepEqual(verifyRefUnderRoot(t.outFile, t.root, OUT), {
+        ok: true,
+      });
+      assert.deepEqual(verifyRefUnderRoot(t.inFile, t.root, BOTH), {
+        ok: true,
+      });
+    });
+  });
+});
+
+test("HYK-474 7R evidence [narrowing line · relative EVIDENCE ROOT -- REAL tree, cwd = a fake folder OUTSIDE the root and cwd = the root's parent]: a relative root (bare name · dot · up-dir · drive-relative · tilde) is refused with the absolute-path detail even when the absolute reason_ref is a genuine outbox file; the same root by its absolute path is accepted (control)", () => {
+  withEvidenceTree((t) => {
+    withFakeCwd(t, (fake) => {
+      const rels = [
+        ["bare name that does NOT exist in the cwd", "통역"],
+        ["dot", "."],
+        ["up-dir to the real root", relativeN(fake, t.root)],
+        ["drive-relative", `C:${relativeN(fake, t.root)}`],
+        ["tilde", `~${sepN}통역`],
+      ];
+      for (const [name, root] of rels) {
+        const r = verifyRefUnderRoot(t.outFile, root, OUT);
+        assert.equal(r.ok, false, `${name}: ${JSON.stringify(r)}`);
+        assert.equal(r.detail, NARROW_DETAIL, name);
+      }
+      assert.deepEqual(verifyRefUnderRoot(t.outFile, t.root, OUT), {
+        ok: true,
+      });
+    });
+    // cwd = the root's PARENT: the bare root name `통역` is a real folder from here.
+    const prev = process.cwd();
+    process.chdir(t.base);
+    try {
+      const r = verifyRefUnderRoot(t.outFile, "통역", OUT);
+      assert.equal(r.ok, false, JSON.stringify(r));
+      assert.equal(r.detail, NARROW_DETAIL);
+      const both = verifyRefUnderRoot(
+        `통역${sepN}보내는함${sepN}ruling.md`,
+        "통역",
+        OUT,
+      );
+      assert.equal(both.ok, false, JSON.stringify(both));
+      assert.equal(both.detail, NARROW_DETAIL);
+    } finally {
+      process.chdir(prev);
+    }
+  });
+});
+
+test("HYK-474 7R evidence [P1-1 end to end · resolveEffectiveCap with an injected refExists that resolves against the cwd]: the three relative inputs 6R accepted (cwd-only file raise · file in both raise · 받는함 file lowering) are IGNORED -- REF_OUTSIDE_ROOT, repo value 2, source repo", () => {
+  withEvidenceTree((t) => {
+    withFakeCwd(t, () => {
+      const cases = [
+        [`보내는함${sepN}only-cwd.md`, 3],
+        [`보내는함${sepN}ruling.md`, 3],
+        [`받는함${sepN}note.md`, 1],
+      ];
+      for (const [ref, value] of cases) {
+        const r = resolveWith(
+          overrideText({ reason_ref: ref, global_hard_cap: value }),
+          { refExists: isFileHere, evidenceRoot: t.root },
+        );
+        assertIgnored(r, "REF_OUTSIDE_ROOT");
+        assert.equal(r.detail, NARROW_DETAIL, ref);
+      }
+    });
+  });
+});
+
+// 가상 파일시스템 · Windows 규칙(platform:'win32'). 키 = 모듈이 돌려주는 canonical(백슬래시).
+// «별칭» 칸은 원 문자열 자체도 실존 파일로 보이게 한다(진짜 `\\localhost\C$\…` 는 SMB 루프백으로
+// 열리는 파일이다) -- 그래도 모듈이 드라이브 경로로 풀어 줘서 «받는» 입력이다.
+const WIN_ALIAS_TREE = {
+  ...WIN_TREE,
+  "\\\\localhost\\C$\\data\\통역\\보내는함\\ruling.md": "file",
+  "\\\\localhost\\C$\\data\\통역": "dir",
+  "//localhost/C$/data/통역/보내는함/ruling.md": "file",
+  "\\\\?\\C:\\data\\통역\\보내는함\\ruling.md": "file",
+  "\\\\.\\C:\\data\\통역\\보내는함\\ruling.md": "file",
+};
+const WIN_REF = "C:\\data\\통역\\보내는함\\ruling.md";
+const WIN_ROOT = "C:\\data\\통역";
+// [이름, 근거, 뿌리] -- 전부 거부 + 절대 경로 사유. (Windows 표기 칸은 platform:'win32' 주입으로만 돈다.)
+const WIN_NARROW_CELLS = [
+  [
+    "UNC loopback admin share (raw string also resolves as a file)",
+    "\\\\localhost\\C$\\data\\통역\\보내는함\\ruling.md",
+    WIN_ROOT,
+  ],
+  [
+    "UNC forward slashes",
+    "//localhost/C$/data/통역/보내는함/ruling.md",
+    WIN_ROOT,
+  ],
+  [
+    "literal prefix \\\\?\\ drive form",
+    "\\\\?\\C:\\data\\통역\\보내는함\\ruling.md",
+    WIN_ROOT,
+  ],
+  [
+    "device prefix \\\\.\\ drive form",
+    "\\\\.\\C:\\data\\통역\\보내는함\\ruling.md",
+    WIN_ROOT,
+  ],
+  [
+    "git-bash style /c/ (the shared module maps it to C:)",
+    "/c/data/통역/보내는함/ruling.md",
+    WIN_ROOT,
+  ],
+  [
+    "WSL style /mnt/c/ (the shared module maps it to C:)",
+    "/mnt/c/data/통역/보내는함/ruling.md",
+    WIN_ROOT,
+  ],
+  [
+    "rooted without a drive (backslash)",
+    "\\data\\통역\\보내는함\\ruling.md",
+    WIN_ROOT,
+  ],
+  ["rooted without a drive (slash)", "/data/통역/보내는함/ruling.md", WIN_ROOT],
+  [
+    "ROOT as UNC loopback admin share",
+    WIN_REF,
+    "\\\\localhost\\C$\\data\\통역",
+  ],
+  ["ROOT as git-bash style /c/", WIN_REF, "/c/data/통역"],
+  ["ROOT as WSL style /mnt/c/", WIN_REF, "/mnt/c/data/통역"],
+  ["ROOT drive-relative", WIN_REF, "C:data\\통역"],
+  [
+    "BOTH as git-bash style /c/",
+    "/c/data/통역/보내는함/ruling.md",
+    "/c/data/통역",
+  ],
+];
+
+test(`HYK-474 7R evidence [narrowing line · win32 rules injected via platform:'win32' on a SYNTHESIZED virtual file system; denominator: ${WIN_NARROW_CELLS.length}]: only a drive-letter absolute path is an absolute path on Windows -- UNC (the shared module maps a LOCAL admin share to its drive by name) · \\\\?\\ \\\\.\\ prefixes · /c/ and /mnt/c/ spellings (the module maps them to C:) · drive-less rooted forms are refused as «not absolute» BEFORE anything is resolved; the drive-letter control is accepted`, () => {
+  const vfs = makeVirtualFs(WIN_ALIAS_TREE);
+  const io = { ...vfs, platform: "win32" };
+  assert.deepEqual(verifyRefUnderRoot(WIN_REF, WIN_ROOT, OUT, io), {
+    ok: true,
+  });
+  assert.deepEqual(
+    verifyRefUnderRoot(
+      "C:/data/통역/보내는함/ruling.md",
+      "C:/data/통역",
+      OUT,
+      io,
+    ),
+    { ok: true },
+    "forward-slash drive form is still an absolute path",
+  );
+  for (const [name, ref, root] of WIN_NARROW_CELLS) {
+    const r = verifyRefUnderRoot(ref, root, OUT, io);
+    assert.equal(r.ok, false, `${name}: ${JSON.stringify(r)}`);
+    assert.equal(r.status, "REF_OUTSIDE_ROOT", name);
+    assert.equal(r.detail, NARROW_DETAIL, name);
+  }
+});
+
+// 가상 파일시스템 · POSIX 규칙(platform:'linux'). 드라이브 문자 꼴은 리눅스에서 «상대 이름» 이다.
+const POSIX_NARROW_CELLS = [
+  [
+    "relative name that exists under the root (module base = root)",
+    "보내는함/ruling.md",
+    "/data/통역",
+  ],
+  [
+    "drive-letter form whose `..` walks back into the root (module folds `..` lexically, the kernel would not)",
+    "C:/../보내는함/ruling.md",
+    "/data/통역",
+  ],
+  [
+    "drive-letter form with backslashes",
+    "C:\\data\\통역\\보내는함\\ruling.md",
+    "/data/통역",
+  ],
+  ["relative ROOT", "/data/통역/보내는함/ruling.md", "data/통역"],
+  ["drive-letter ROOT", "/data/통역/보내는함/ruling.md", "C:/data/통역"],
+  [
+    "UNC-looking name",
+    "\\\\localhost\\C$\\data\\통역\\보내는함\\ruling.md",
+    "/data/통역",
+  ],
+];
+
+test(`HYK-474 7R evidence [narrowing line · posix rules injected via platform:'linux' on a SYNTHESIZED virtual file system; denominator: ${POSIX_NARROW_CELLS.length}]: only a '/' path is absolute -- a relative name the shared module would put under the root (its base is the root), a drive-letter spelling and a UNC-looking name are refused as «not absolute»; the '/' control is accepted`, () => {
+  const vfs = makeVirtualFs(POSIX_TREE);
+  const io = { ...vfs, platform: "linux" };
+  assert.deepEqual(
+    verifyRefUnderRoot("/data/통역/보내는함/ruling.md", "/data/통역", OUT, io),
+    { ok: true },
+  );
+  for (const [name, ref, root] of POSIX_NARROW_CELLS) {
+    const r = verifyRefUnderRoot(ref, root, OUT, io);
+    assert.equal(r.ok, false, `${name}: ${JSON.stringify(r)}`);
+    assert.equal(r.status, "REF_OUTSIDE_ROOT", name);
+    assert.equal(r.detail, NARROW_DETAIL, name);
+  }
+});
+
+test("HYK-474 7R evidence [narrowing line · REAL machine, UNC loopback admin share of the temp tree's own drive (Windows) / a UNC-looking string (elsewhere)]: the same real outbox file spelled through the local admin share is refused as «not absolute» -- 6R accepted it (the shared module maps the share to its drive by name) while the pre-6R adapter refused it", () => {
+  withEvidenceTree((t) => {
+    const unc =
+      process.platform === "win32"
+        ? `\\\\localhost\\${t.outFile[0].toUpperCase()}$${t.outFile.slice(2)}`
+        : "\\\\localhost\\C$\\tmp\\ruling.md";
+    const r = verifyRefUnderRoot(unc, t.root, OUT);
+    assert.equal(r.ok, false, JSON.stringify(r));
+    assert.equal(r.detail, NARROW_DETAIL);
+    const rootUnc =
+      process.platform === "win32"
+        ? `\\\\localhost\\${t.root[0].toUpperCase()}$${t.root.slice(2)}`
+        : "\\\\localhost\\C$\\tmp";
+    const r2 = verifyRefUnderRoot(t.outFile, rootUnc, OUT);
+    assert.equal(r2.ok, false, JSON.stringify(r2));
+    assert.equal(r2.detail, NARROW_DETAIL);
+  });
+});
+
+// 한 번 푼 경로 공유 칸(판정 0020 §2-2): 절대 경로 꼴이라 좁힘을 통과하는 입력으로, «원 문자열은
+// 일반 파일 · 모듈이 돌려준 실제 경로는 폴더(또는 없음)» 인 상황을 realpath 주입으로 만든다.
+// 원 문자열을 stat 하는 판은 이 칸들을 받아 버린다.
+function withRealpathAlias(entries, aliasMap) {
+  const vfs = makeVirtualFs(entries);
+  return {
+    statFn: vfs.statFn,
+    realpathFn: (p) => {
+      for (const [from, to] of Object.entries(aliasMap)) {
+        if (p.replace(/[\\/]+$/, "") === from) return to;
+      }
+      return vfs.realpathFn(p);
+    },
+    platform: "win32",
+  };
+}
+
+test("HYK-474 7R evidence [one resolution shared by both checks · layer «candidate real path is a regular file»; win32 rules, SYNTHESIZED virtual file system]: the spelling stats as a FILE but the shared module's real path is a FOLDER (or does not exist) -> «not a regular file» / «could not be resolved»; a real path that really is a file is accepted (control) -- the check never stats the raw string", () => {
+  const base = {
+    ...WIN_TREE,
+    "C:\\data\\통역\\보내는함\\alias.md": "file",
+    "C:\\data\\통역\\보내는함\\real.md": "file",
+    "C:\\data\\통역\\보내는함\\folder-like": "dir",
+  };
+  const ref = "C:\\data\\통역\\보내는함\\alias.md";
+  const control = withRealpathAlias(base, {
+    [ref]: "C:\\data\\통역\\보내는함\\real.md",
+  });
+  assert.deepEqual(verifyRefUnderRoot(ref, WIN_ROOT, OUT, control), {
+    ok: true,
+  });
+  const toFolder = withRealpathAlias(base, {
+    [ref]: "C:\\data\\통역\\보내는함\\folder-like",
+  });
+  const a = verifyRefUnderRoot(ref, WIN_ROOT, OUT, toFolder);
+  assert.equal(a.ok, false, JSON.stringify(a));
+  assert.equal(a.status, "REF_OUTSIDE_ROOT");
+  assert.equal(a.detail, "reason_ref is not a regular file");
+  const toMissing = withRealpathAlias(base, {
+    [ref]: "C:\\data\\통역\\보내는함\\ghost.md",
+  });
+  const b = verifyRefUnderRoot(ref, WIN_ROOT, OUT, toMissing);
+  assert.equal(b.ok, false, JSON.stringify(b));
+  assert.equal(
+    b.detail,
+    "reason_ref / evidence root could not be resolved (ENOENT)",
+  );
+});
+
+test("HYK-474 7R evidence [one resolution shared by both checks · layer «root real path is a folder»; win32 rules, SYNTHESIZED virtual file system]: the root spelling stats as a FOLDER but the shared module's real path is a FILE -> «evidence root is not a folder»; a real path that really is a folder is accepted (control)", () => {
+  const withAlias = { ...WIN_TREE, "C:\\data\\alias-root": "dir" };
+  const base = { ...withAlias, "C:\\data\\통역": "file" };
+  const control = withRealpathAlias(withAlias, {
+    "C:\\data\\alias-root": "C:\\data\\통역",
+  });
+  assert.deepEqual(
+    verifyRefUnderRoot(WIN_REF, "C:\\data\\alias-root", OUT, control),
+    { ok: true },
+  );
+  const toFile = withRealpathAlias(base, {
+    "C:\\data\\alias-root": "C:\\data\\통역",
+  });
+  const r = verifyRefUnderRoot(WIN_REF, "C:\\data\\alias-root", OUT, toFile);
+  assert.equal(r.ok, false, JSON.stringify(r));
+  assert.equal(r.status, "REF_OUTSIDE_ROOT");
+  assert.equal(r.detail, "evidence root is not a folder");
+});
+
+// 좁히는 한 줄의 짝(근거의 빈 칸 · `.` · `..` 마디): 공용 모듈은 이 마디를 «글자로» 접어 풀지만
+// 리눅스 커널은 «실제로» 푼다(`file/` = ENOTDIR · `ghost/..` = ENOENT). Windows 는 두 판 모두 글자로
+// 접어 같다(입력 꼴 표). 가상 파일시스템 · 실제 트리 두 쪽으로 같은 거부를 본다.
+const NONCANON_POSIX_REFS = [
+  [
+    "trailing separator after a FILE (kernel: ENOTDIR)",
+    "/data/통역/보내는함/ruling.md/",
+  ],
+  [
+    "`..` through a folder that does not exist (kernel: ENOENT)",
+    "/data/통역/보내는함/ghost/../ruling.md",
+  ],
+  [
+    "`.` segment after the file (kernel: ENOTDIR)",
+    "/data/통역/보내는함/ruling.md/.",
+  ],
+  ["doubled separator", "/data/통역//보내는함/ruling.md"],
+];
+
+test(`HYK-474 7R evidence [narrowing line's partner · empty / '.' / '..' segment in the reason_ref; posix rules injected via platform:'linux' on a SYNTHESIZED virtual file system; denominator: ${NONCANON_POSIX_REFS.length}]: the shared module folds these segments by TEXT while a Linux kernel resolves them for real -- the pure function refuses them itself (the operating path already does in checkReason); the clean spelling is accepted (control)`, () => {
+  const io = { ...makeVirtualFs(POSIX_TREE), platform: "linux" };
+  assert.deepEqual(
+    verifyRefUnderRoot("/data/통역/보내는함/ruling.md", "/data/통역", OUT, io),
+    { ok: true },
+  );
+  for (const [name, ref] of NONCANON_POSIX_REFS) {
+    const r = verifyRefUnderRoot(ref, "/data/통역", OUT, io);
+    assert.equal(r.ok, false, `${name}: ${JSON.stringify(r)}`);
+    assert.equal(r.status, "REF_OUTSIDE_ROOT", name);
+    assert.equal(r.detail, NON_CANONICAL_DETAIL, name);
+  }
+});
+
+test("HYK-474 7R evidence [narrowing line's partner · REAL tree]: a real outbox file spelled with a trailing separator · a `.` segment · a `..` segment through an existing folder · a doubled separator is refused as not normalised (Windows folds all of them to the real file, so the pre-6R adapter accepted them); the clean absolute path is accepted (control)", () => {
+  withEvidenceTree((t) => {
+    const f = t.outFile;
+    const spellings = [
+      `${f}${sepN}`,
+      `${t.outbox}${sepN}.${sepN}ruling.md`,
+      `${t.outbox}${sepN}..${sepN}보내는함${sepN}ruling.md`,
+      `${t.outbox}${sepN}${sepN}ruling.md`,
+    ];
+    for (const ref of spellings) {
+      const r = verifyRefUnderRoot(ref, t.root, OUT);
+      assert.equal(r.ok, false, `${ref}: ${JSON.stringify(r)}`);
+      assert.equal(r.detail, NON_CANONICAL_DETAIL, ref);
+    }
+    assert.deepEqual(verifyRefUnderRoot(f, t.root, OUT), { ok: true });
+  });
 });
