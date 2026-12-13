@@ -1,6 +1,7 @@
 import { readFileSync, realpathSync, statSync } from "node:fs";
 import { hostname, networkInterfaces } from "node:os";
 import { execSync } from "node:child_process";
+import { win32 as win32Path } from "node:path";
 import {
   normalizeAbsolute,
   normalizeToRepoRelative,
@@ -78,9 +79,12 @@ function checkPacketDirective({ filePath, toolInput }) {
 // normalizer (path-normalize.mjs) is deliberately untouched (HYK-512); every
 // extra step lives here and runs for the unset/unknown-role case only.
 
-// Names that mean "this machine" inside a UNC host position.
+// Names that mean "this machine" inside a UNC host position. HYK-512 slice 0
+// round 3: an IPv6 address (`::1`, `fe80::...`) is not a spelling Windows takes
+// as a UNC host (it wants `...ipv6-literal.net`); the text would be handed to a
+// name lookup, so it is not "surely local" and is left out (denied).
 function localHostNames() {
-  const names = new Set(["localhost", "127.0.0.1", "::1"]);
+  const names = new Set(["localhost", "127.0.0.1"]);
   try {
     names.add(hostname().toLowerCase());
   } catch {
@@ -89,7 +93,8 @@ function localHostNames() {
   try {
     for (const infos of Object.values(networkInterfaces())) {
       for (const info of infos ?? []) {
-        names.add(String(info.address).toLowerCase());
+        const address = String(info.address).toLowerCase();
+        if (!address.includes(":")) names.add(address);
       }
     }
   } catch {
@@ -98,9 +103,12 @@ function localHostNames() {
   return names;
 }
 
+// HYK-512 slice 0 round 3: `127.x.x.x` means loopback only as a full dotted
+// quad. A host NAME that merely starts with `127.` (`127.0.0.1.example`) is an
+// ordinary remote name, so a bare prefix test would open a stat on it.
 function isLocalHost(host) {
   const h = host.toLowerCase();
-  return /^127\./.test(h) || localHostNames().has(h);
+  return /^127(?:\.\d{1,3}){3}$/.test(h) || localHostNames().has(h);
 }
 
 // Peels the Windows spellings that name the SAME local file as an ordinary
@@ -144,6 +152,10 @@ function peelPathAlias(slashed) {
 // asked, so the decision is made on the name alone, failing closed: a leaf
 // that is the cap file's name, or any segment that looks like an 8.3 short
 // name (`NAME~1`), may be the cap file -> treat it as the cap file.
+// HYK-512 slice 0 round 3: only a spelling that is surely local reaches this
+// name judgement (a spelling that is not surely local is denied before any
+// judgement, see isKnownLocalSpelling), and the identity of a surely local
+// spelling is asked from the file system first, so the literal compare is enough.
 function mayBeCapByName(p) {
   const segments = p.split("/").filter(Boolean);
   const leaf = (segments[segments.length - 1] ?? "").toLowerCase();
@@ -210,12 +222,194 @@ function realpathOrNull(p) {
 // (`dev` or `ino` is 0): the caller falls back to the name judgement below.
 function fileIdentity(p) {
   try {
-    const s = statSync(p, { bigint: true });
+    const s = statImpl(p, { bigint: true });
     if (s.dev === 0n || s.ino === 0n) return null;
     return { dev: s.dev, ino: s.ino };
   } catch {
     return null;
   }
+}
+
+// HYK-512 slice 0: the stat function used by fileIdentity. The default is
+// node's statSync. The only way to replace it is this exported function, which
+// a test imports and calls in-process; the hook CLI, its stdin and the
+// environment cannot reach it (no env switch, by design).
+let statImpl = statSync;
+export function swapStatForTest(fn) {
+  const previous = statImpl;
+  statImpl = fn;
+  return previous;
+}
+
+// HYK-512 slice 0 round 3 (owner ruling 2120 section 1, 2-1): the ONE list of
+// spellings that are SURELY local, decided from the text alone (round 4: from
+// the received text AND its fold, see foldWindowsSpelling below). A name check
+// cannot see a hard link under another name or an alternate data stream, so
+// for an unset / unknown role every spelling that is not on this list is
+// DENIED outright: no stat, no realpath, no name judgement (a stat would also
+// open an SMB connection from the hook and can block for seconds). A spelling
+// that is on the list keeps the real stat and the file-identity judgement, which
+// is what sees hard links and streams. No DNS, no network: host names are only
+// compared with this PC's own names (isLocalHost; a wrong comparison -- trailing
+// dot, FQDN, short vs long name -- lands on "not local = denied").
+// Every branch is exclusive of the others (a drive never also counts as
+// "relative"), so removing one branch removes exactly its spellings; `why` is
+// the reason it is surely local (the measured "cells if removed" per branch are
+// in the round 3 result, and a test cell pins each branch).
+// Windows only: elsewhere these are ordinary file names.
+const SURELY_LOCAL = [
+  {
+    id: "drive",
+    why: "a drive letter (`C:\\x`, `C:x`) names a volume of this PC; a mapped network drive is indistinguishable without asking the network (stated limit)",
+    matches: (s) => /^[a-zA-Z]:/.test(s),
+  },
+  {
+    id: "device-prefixed-drive",
+    why: "`\\\\?\\C:`, `\\\\.\\C:`, `\\??\\C:` only add a long-path / device prefix in front of the same drive",
+    matches: (s) => /^(?:\/\/[?.]|\/\?\?)\/[a-zA-Z]:/.test(s),
+  },
+  {
+    id: "volume-guid",
+    why: "`\\\\?\\Volume{GUID}` names a volume object of this PC, never a host",
+    matches: (s) =>
+      /^(?:\/\/[?.]|\/\?\?)\/Volume\{[0-9a-fA-F-]+\}(?:\/|$)/i.test(s),
+  },
+  {
+    id: "this-pc-unc",
+    why: "`\\\\host\\share` (also `\\\\?\\UNC\\`, `\\\\.\\UNC\\`, `\\??\\UNC\\`) whose host is this PC's own name, loopback or own address: the share is served by this PC",
+    matches: (s) => {
+      const device = s.match(/^(?:\/\/[?.]|\/\?\?)\/UNC\/(.*)$/i);
+      const unc = device
+        ? `//${device[1]}`
+        : /^(?:\/\/[?.]|\/\?\?)\//.test(s)
+          ? null
+          : s.startsWith("//")
+            ? s
+            : null;
+      const m = unc?.match(/^\/\/([^/]+)\/([^/]+)(?:\/|$)/);
+      return Boolean(m) && isLocalHost(m[1]);
+    },
+  },
+  {
+    id: "cwd-relative",
+    why: "no drive and no host (`x\\y`, `\\x`): resolved by whoever opens it against its own working directory, which is local while that directory is on a drive letter",
+    matches: (s) => {
+      if (/^(?:\/\/|\/\?\?\/|[a-zA-Z]:)/.test(s)) return false;
+      try {
+        return /^[a-zA-Z]:[\\/]/.test(process.cwd());
+      } catch {
+        return false;
+      }
+    },
+  },
+];
+
+function isOnSurelyLocalList(s) {
+  return SURELY_LOCAL.some((branch) => branch.matches(s));
+}
+
+// HYK-512 slice 0 round 4 (owner ruling 0420 section 2-1): the list above reads
+// the HEAD of a spelling, but `..` can erase that head (`\\.\C:\..\UNC\<host>\x`
+// starts like a drive and is opened by Node as `\\.\UNC\<host>\x`). So the
+// received text is FOLDED first -- no file system, no network, text only -- into
+// the shape Node actually opens, and the list is applied to that. The fold is the
+// ONE place that knows the rules of `.` / `..`; no branch of the list does.
+//   * a device prefix (`\\?\`, `\\.\`) is only a prefix: `..` can erase the first
+//     segment after it (drive, `Volume{GUID}`, `UNC`, the host ...);
+//   * a UNC root (`\\host\share`), a drive root (`C:\`) and a lone `\` cannot be
+//     climbed above; `\??\` is no prefix to Node, just a first segment of a
+//     rooted path;
+//   * `.` and repeated separators vanish; `/` and `\` are the same.
+// null = the fold cannot say where the spelling leads (a `//` that is neither a
+// device prefix nor host + share, or a segment made only of dots and spaces other
+// than `.` / `..`, which the operating system may trim into one): not surely local.
+// Input uses `/` only; the output keeps the same shape the list reads.
+export function foldWindowsSpelling(s) {
+  const root = splitFoldRoot(s);
+  if (root === null) return null;
+  const kept = [];
+  for (const segment of root.rest.split("/")) {
+    if (segment === "" || segment === ".") continue;
+    if (segment === "..") {
+      if (kept.length > 0 && kept[kept.length - 1] !== "..") kept.pop();
+      else if (root.relative) kept.push("..");
+      continue;
+    }
+    if (/^[. ]+$/.test(segment)) return null;
+    kept.push(segment);
+  }
+  return root.head + kept.join("/");
+}
+
+// The part of a spelling that `..` cannot climb above (`head`), what follows it
+// (`rest`), and whether there is no such part (`relative`: a leading `..` stays).
+// null = a `//` that is neither a device prefix nor host + share.
+function splitFoldRoot(s) {
+  let m = /^(\/\/[?.]\/)(.*)$/s.exec(s);
+  if (m) return { head: m[1], rest: m[2], relative: false };
+  if (s.startsWith("//")) {
+    m = /^(\/\/[^/]+\/[^/]+)(?:\/(.*))?$/s.exec(s);
+    return m ? { head: `${m[1]}/`, rest: m[2] ?? "", relative: false } : null;
+  }
+  if (/^[a-zA-Z]:\//.test(s))
+    return { head: s.slice(0, 3), rest: s.slice(3), relative: false };
+  if (/^[a-zA-Z]:/.test(s))
+    return { head: s.slice(0, 2), rest: s.slice(2), relative: true };
+  if (s.startsWith("/"))
+    return { head: "/", rest: s.slice(1), relative: false };
+  return { head: "", rest: s, relative: true };
+}
+
+// The function that says what Node opens. The default is the real
+// path.win32.toNamespacedPath. Like the stat seat, the only way to replace it is
+// this exported function, which a test imports and calls in-process (no env
+// switch, the hook CLI cannot reach it): it lets a test stand in for a Node that
+// folds a spelling differently from the fold above.
+let namespacedImpl = (p) => win32Path.toNamespacedPath(p);
+export function swapNamespacedPathForTest(fn) {
+  const previous = namespacedImpl;
+  namespacedImpl = fn;
+  return previous;
+}
+
+// What Node opens for a folded spelling that does not depend on the working
+// directory: a drive root or a UNC root gets its long-path prefix, a device
+// spelling is left as it is. Anything else (relative, `C:x`, a lone `\`) depends
+// on the working directory and has no fixed shape.
+function openedShapeOf(folded) {
+  if (/^\/\/[?.]\//.test(folded)) return folded;
+  if (folded.startsWith("//")) return `//?/UNC/${folded.slice(2)}`;
+  if (/^[a-zA-Z]:\//.test(folded)) return `//?/${folded}`;
+  return null;
+}
+
+// "what the fold says" against "what Node opens" (path.win32.toNamespacedPath,
+// a pure string function: no file system): both must be on the list, and where
+// the fold has a fixed shape the two must be the same text. Any difference (a
+// Node version that folds less, a spelling the fold models differently) means the
+// fold cannot be trusted for this spelling: not surely local.
+function foldAgreesWithNode(received, folded) {
+  let opened;
+  try {
+    opened = namespacedImpl(received).replace(/\\/g, "/");
+  } catch {
+    return false;
+  }
+  if (!isOnSurelyLocalList(opened)) return false;
+  const expected = openedShapeOf(folded);
+  if (expected === null) return true;
+  return opened.replace(/\/+$/, "") === expected.replace(/\/+$/, "");
+}
+
+function isKnownLocalSpelling(p) {
+  if (process.platform !== "win32") return true;
+  const s = p.replace(/\\/g, "/");
+  // The received text must be on the list AND so must its fold: the fold can
+  // only take spellings away from the round 3 list, never add one.
+  if (!isOnSurelyLocalList(s)) return false;
+  const folded = foldWindowsSpelling(s);
+  if (folded === null || !isOnSurelyLocalList(folded)) return false;
+  return foldAgreesWithNode(p, folded);
 }
 
 // A path whose meaning does not depend on the current directory of whoever
@@ -281,6 +475,18 @@ function capUnresolvedDenial(role, filePath) {
   };
 }
 
+// HYK-512 slice 0 round 3 (owner ruling 2120 section 2-4): the message a person
+// reads when a spelling that is not surely local is refused.
+const NOT_LOCAL_HINT =
+  "역할이 정해지지 않은 좌석은 이 PC 밖 경로에 쓸 수 없다 · 역할을 정하거나 드라이브 경로로 써라";
+
+function notLocalDenial(role, filePath) {
+  return {
+    ok: false,
+    reason: `role-guard: '${filePath}' is not a path known to be on this PC (a drive path, this PC's own UNC name, or a path relative to a drive); the hook does not ask the file system or the network about it, and it is denied when HARNESS_ROLE is unset or unrecognized ('${role ?? ""}') — ${NOT_LOCAL_HINT} (판정 2120 §1)`,
+  };
+}
+
 // HYK-474 slice C (owner ruling 2125 section 4-5): HARNESS_ROLE unset or
 // unrecognized. The concurrency cap file is the one in-repo path that is
 // denied in this case; every other path keeps the warn-and-allow behavior.
@@ -309,6 +515,10 @@ export function checkRoleWrite({ role, filePath, repoRoot: root, toolInput }) {
   }
 
   if (!role || !KNOWN_ROLES.includes(role)) {
+    // HYK-512 slice 0 round 3: not surely local -> denied, nothing is asked.
+    if (!isKnownLocalSpelling(filePath)) {
+      return notLocalDenial(role, filePath);
+    }
     const capJudgement = judgeCapTarget(filePath, root);
     if (capJudgement === "same") {
       return decideWithoutKnownRole(role, CAP_FILE_RELATIVE);
