@@ -4,6 +4,8 @@ import {
   checkPmGuard,
   CONTROL_ROOM_ROOT,
   isControlRoomPath,
+  resolveTempRoot,
+  startsUnderScratchpad,
 } from "./pm-guard.mjs";
 import { normalizeAbsolute } from "./path-normalize.mjs";
 import { spawnSync } from "node:child_process";
@@ -13,6 +15,7 @@ import {
   mkdirSync,
   mkdtempSync,
   readFileSync,
+  realpathSync,
   rmSync,
   rmdirSync,
   symlinkSync,
@@ -32,6 +35,11 @@ import { fileURLToPath } from "node:url";
 // full sweep). Deriving from the import makes the fixtures automatically
 // correct wherever this file runs, live or installed.
 const CONTROL_ROOM = `${CONTROL_ROOM_ROOT}/STATUS.md`;
+// HYK-512-pm-temp-1: this literal used to be the "allowed scratchpad" fixture
+// of cell (3). The temp-folder allow now means "starts under THIS user's real
+// temp root + claude", so a literal with somebody else's spelling is exactly
+// the hole it closed: cell (3b) pins that it is refused, and cell (3) was
+// re-pointed to a synthetic real temp root (see withSyntheticTemp below).
 const SCRATCHPAD =
   "C:/Users/anyuser/AppData/Local/Temp/claude/some-project/scratch.md";
 // A generic repo path, deliberately unrelated to CONTROL_ROOM_ROOT and to
@@ -68,13 +76,28 @@ test("(2) PM writing the control room is allowed", () => {
   assert.equal(result.ok, true);
 });
 
-test("(3) PM writing the scratchpad is allowed", () => {
-  const result = checkPmGuard({
-    role: "PM",
-    toolName: "Write",
-    filePath: SCRATCHPAD,
+test("(3) PM writing the scratchpad (this user's real temp root + claude) is allowed", () => {
+  withSyntheticTemp(({ claude, env }) => {
+    const result = checkPmGuard({
+      role: "PM",
+      toolName: "Write",
+      filePath: `${fwd(claude)}/some-project/scratch.md`,
+      env,
+    });
+    assert.equal(result.ok, true);
   });
-  assert.equal(result.ok, true);
+});
+
+test("(3b) HYK-512-pm-temp-1: the old spelled-only scratchpad fixture (someone else's temp folder) is now refused", () => {
+  withSyntheticTemp(({ env }) => {
+    const result = checkPmGuard({
+      role: "PM",
+      toolName: "Write",
+      filePath: SCRATCHPAD,
+      env,
+    });
+    assert.equal(result.ok, false);
+  });
 });
 
 test("(4) non-PM role is not regulated by pm-guard", () => {
@@ -290,7 +313,6 @@ test("(19) a synthetic root's sibling-name path is still correctly rejected, ind
 // ---------------------------------------------------------------------------
 const PM_GUARD_CLI = fileURLToPath(new URL("./pm-guard.mjs", import.meta.url));
 const SHADOW_ENV = "HARNESS_PATH_SHADOW_LOG";
-const SCRATCH_MARKER = "appdata/local/temp/claude/";
 
 function pmShadowRun({ role = "PM", toolInput, log }) {
   const env = { ...process.env };
@@ -343,17 +365,18 @@ const pmShadowLines = (log) =>
         .map((l) => JSON.parse(l))
     : [];
 
-test("(S1) shadow: a scratchpad path that is really a junction to elsewhere -> verdict unchanged; divergence line only where the old judgement was allow", () => {
-  withPmShadowDirs(({ base, other, log }) => {
+// HYK-512-pm-temp-1: this cell used to expect "hook allow + one shadow
+// divergence line" for a scratchpad path that is really a junction to
+// elsewhere (the old hook judged the SPELLING; the shadow judged the real
+// location). The hook itself now resolves the real location, so the junction
+// escape is refused by the hook (exit 2) and the shadow agrees: nothing is
+// recorded. Expectation changed allow -> refuse (listed in the round result).
+// It holds on every machine: where the temp root is readable the junction
+// target is outside <temp root>/claude; where it is not (e.g. no TMPDIR on a
+// CI runner) the temp allow is closed.
+test("(S1) shadow: a scratchpad path that is really a junction to elsewhere -> the hook now refuses it (exit 2) and the shadow records nothing; log on/off identical", () => {
+  withPmShadowDirs(({ base, log }) => {
     const input = { file_path: `${base}/jx/x.md`, content: "x" };
-    const hasMarker = input.file_path
-      .replace(/\\/g, "/")
-      .toLowerCase()
-      .includes(SCRATCH_MARKER);
-    const otherHasMarker = other
-      .replace(/\\/g, "/")
-      .toLowerCase()
-      .includes(SCRATCH_MARKER);
     const baseRun = pmShadowRun({ toolInput: input });
     const withLog = pmShadowRun({ toolInput: input, log });
     assert.deepEqual(
@@ -361,32 +384,12 @@ test("(S1) shadow: a scratchpad path that is really a junction to elsewhere -> v
       baseRun,
       "exit code, stdout and stderr identical with the shadow on",
     );
-    const lines = pmShadowLines(log);
-    if (hasMarker && otherHasMarker) {
-      // The junction target is ALSO under the scratchpad marker (the machine's
-      // temp dir itself sits under it): old and new agree -> nothing recorded.
-      assert.equal(baseRun.status, 0);
-      assert.equal(lines.length, 0);
-    } else if (hasMarker) {
-      assert.equal(
-        baseRun.status,
-        0,
-        "old: the scratchpad marker is in the spelled path -> allow",
-      );
-      assert.equal(lines.length, 1);
-      assert.equal(lines[0].guard, "pm");
-      assert.equal(lines[0].role, "PM");
-      assert.equal(lines[0].old, "allow");
-      assert.equal(lines[0].new, "deny");
-      assert.equal(lines[0].new_reason, "outside");
-    } else {
-      assert.equal(
-        baseRun.status,
-        2,
-        "no scratchpad marker in this machine's temp path -> old deny",
-      );
-      assert.equal(lines.length, 0, "old deny = new deny -> nothing recorded");
-    }
+    assert.equal(baseRun.status, 2, "junction escape out of the scratchpad");
+    assert.equal(
+      pmShadowLines(log).length,
+      0,
+      "old = new (both refuse) -> nothing recorded",
+    );
   });
 });
 
@@ -470,5 +473,384 @@ test("(S6) shadow: a missing or broken path-identity.mjs next to the hook cannot
         rmSync(sandbox, { recursive: true, force: true });
       }
     }
+  });
+});
+
+// ---------------------------------------------------------------------------
+// HYK-512-pm-temp-1 (owner ruling 2026-12-13 2120 §1): the temp-folder allow is
+// "the path, resolved to its real location, STARTS under <this user's real
+// temp root>/claude/" -- not "the spelling contains appdata/local/temp/claude/".
+// Every cell below builds its OWN synthetic temp root (a folder spelled
+// <mkdtemp>/AppData/Local/Temp) and injects it through the `env` argument, so
+// no cell depends on the machine's real temp root, and none writes outside the
+// folder it creates (removed, junctions first, in `finally`).
+//
+// Platform branches carry hand-written expected values for BOTH sides: where a
+// behaviour exists only on Windows (8.3 short names, drive-letter spellings,
+// case-insensitive names) the other side's expected value is "refused" -- the
+// cell never silently skips.
+// ---------------------------------------------------------------------------
+const WIN = process.platform === "win32";
+const CASE_FOLDING_FS = WIN || process.platform === "darwin";
+
+function fwd(p) {
+  return p.replace(/\\/g, "/");
+}
+
+function pmAllows(filePath, env) {
+  return checkPmGuard({ role: "PM", toolName: "Write", filePath, env }).ok;
+}
+
+function withSyntheticTemp(fn) {
+  const top = realpathSync.native(mkdtempSync(join(tmpdir(), "hyk512pt-")));
+  const root = join(top, "AppData", "Local", "Temp");
+  const claude = join(root, "claude");
+  mkdirSync(join(claude, "sess"), { recursive: true });
+  const links = [];
+  const link = (target, at) => {
+    symlinkSync(target, at, WIN ? "junction" : "dir");
+    links.push(at);
+  };
+  const env = { TEMP: root, TMP: root, TMPDIR: root };
+  try {
+    return fn({ top, root, claude, env, link });
+  } finally {
+    for (const at of links) rmSync(at, { recursive: true, force: true });
+    rmSync(top, { recursive: true, force: true });
+  }
+}
+
+test("(T1) PM writing under <real temp root>/claude is allowed: existing folder, new file, missing parents, backslash spelling", () => {
+  withSyntheticTemp(({ claude, env }) => {
+    const c = fwd(claude);
+    assert.equal(pmAllows(`${c}/sess/a.md`, env), true, "existing folder");
+    assert.equal(
+      pmAllows(`${c}/sess/new/deeper/b.md`, env),
+      true,
+      "parents missing",
+    );
+    assert.equal(
+      pmAllows(`${c}/fresh-session/c.md`, env),
+      true,
+      "new session folder",
+    );
+    assert.equal(
+      pmAllows(`${claude.replace(/\//g, "\\")}\\sess\\d.md`, env),
+      true,
+      "backslash spelling",
+    );
+  });
+});
+
+test("(T2) the hole: a path that merely SPELLS appdata/local/temp/claude/ somewhere else is refused", () => {
+  withSyntheticTemp(({ top, root, claude, env }) => {
+    const other = join(top, "Other", "AppData", "Local", "Temp", "claude");
+    mkdirSync(other, { recursive: true });
+    const cases = [
+      [
+        "another folder that really exists, same spelling",
+        `${fwd(other)}/x.md`,
+      ],
+      [
+        "another drive, same spelling",
+        "D:/elsewhere/AppData/Local/Temp/claude/y.md",
+      ],
+      [
+        "a drive that is not there",
+        "Z:/hyk512pt-nowhere/AppData/Local/Temp/claude/x.md",
+      ],
+      [
+        "spelling nested inside the real temp root",
+        `${fwd(root)}/zz/AppData/Local/Temp/claude/x.md`,
+      ],
+      [
+        "a UNC-spelled share",
+        "//hyk512pt-nohost/share/AppData/Local/Temp/claude/x.md",
+      ],
+      ["sibling name claude-evil", `${fwd(root)}/claude-evil/x.md`],
+      ["the claude folder itself, no trailing part", `${fwd(claude)}`],
+      ["a file directly in the temp root", `${fwd(root)}/x.md`],
+      ["dot-dot out of claude", `${fwd(claude)}/../x.md`],
+    ];
+    for (const [label, p] of cases) {
+      assert.equal(pmAllows(p, env), false, label);
+    }
+  });
+});
+
+test("(T3) root unreadable or unresolvable -> ONLY the temp allow closes; control room, non-PM and tools are untouched", () => {
+  withSyntheticTemp(({ top, claude, env }) => {
+    const inside = `${fwd(claude)}/sess/a.md`;
+    assert.equal(pmAllows(inside, env), true, "baseline with a readable root");
+    const unreadable = [
+      ["no temp variable at all", {}],
+      ["empty values", { TEMP: "", TMP: "", TMPDIR: "" }],
+      [
+        "relative value",
+        { TEMP: "relative/tmp", TMP: "relative/tmp", TMPDIR: "relative/tmp" },
+      ],
+      [
+        "absolute but not there",
+        {
+          TEMP: join(top, "nope"),
+          TMP: join(top, "nope"),
+          TMPDIR: join(top, "nope"),
+        },
+      ],
+    ];
+    for (const [label, e] of unreadable) {
+      assert.equal(pmAllows(inside, e), false, `temp allow closed: ${label}`);
+      assert.equal(
+        pmAllows(`${CONTROL_ROOM_ROOT}/STATUS.md`, e),
+        true,
+        `control room allow untouched: ${label}`,
+      );
+      assert.equal(
+        checkPmGuard({
+          role: "CODER",
+          toolName: "Write",
+          filePath: inside,
+          env: e,
+        }).ok,
+        true,
+        `non-PM not regulated: ${label}`,
+      );
+      assert.equal(
+        checkPmGuard({ role: "PM", toolName: "Read", filePath: inside, env: e })
+          .ok,
+        true,
+        `non-write tool not regulated: ${label}`,
+      );
+    }
+  });
+});
+
+test("(T3b) an injected env is authoritative: an unreadable one never falls back to the process's own temp variables; the default env IS the process env", () => {
+  withSyntheticTemp(({ claude, root }) => {
+    const names = ["TEMP", "TMP", "TMPDIR"];
+    const saved = Object.fromEntries(names.map((n) => [n, process.env[n]]));
+    try {
+      for (const n of names) process.env[n] = root;
+      const inside = `${fwd(claude)}/sess/a.md`;
+      assert.equal(
+        pmAllows(inside, {}),
+        false,
+        "empty injected env must not borrow process.env",
+      );
+      assert.equal(
+        checkPmGuard({ role: "PM", toolName: "Write", filePath: inside }).ok,
+        true,
+        "no env argument -> the process's own environment",
+      );
+    } finally {
+      for (const n of names) {
+        if (saved[n] === undefined) delete process.env[n];
+        else process.env[n] = saved[n];
+      }
+    }
+  });
+});
+
+test("(T4) which variable is read: Windows TEMP then TMP; elsewhere TMPDIR, TMP, TEMP; first non-empty wins; nothing readable -> null", () => {
+  withSyntheticTemp(({ top }) => {
+    const [a, b, c] = ["ta", "tb", "tc"].map((n) => {
+      const d = join(top, n);
+      mkdirSync(d);
+      return d;
+    });
+    const key = (d) => (CASE_FOLDING_FS ? fwd(d).toLowerCase() : fwd(d));
+    assert.equal(resolveTempRoot({ TEMP: a, TMP: b }, "win32"), key(a));
+    assert.equal(resolveTempRoot({ TEMP: "", TMP: b }, "win32"), key(b));
+    assert.equal(resolveTempRoot({ TMP: b }, "win32"), key(b));
+    assert.equal(
+      resolveTempRoot({ TMPDIR: a }, "win32"),
+      null,
+      "win32 ignores TMPDIR",
+    );
+    assert.equal(
+      resolveTempRoot({ TMPDIR: a, TMP: b, TEMP: c }, "linux"),
+      key(a),
+    );
+    assert.equal(resolveTempRoot({ TMP: b, TEMP: c }, "linux"), key(b));
+    assert.equal(resolveTempRoot({ TEMP: c }, "linux"), key(c));
+    assert.equal(resolveTempRoot({}, "win32"), null);
+    assert.equal(resolveTempRoot({}, "linux"), null);
+    assert.equal(resolveTempRoot({ TEMP: "relative" }, "win32"), null);
+    assert.equal(resolveTempRoot({ TEMP: join(top, "nope") }, "win32"), null);
+  });
+});
+
+function shortPathOf(p) {
+  const r = spawnSync(
+    "cmd.exe",
+    ["/d", "/c", `for %I in ("${p}") do @echo %~sI`],
+    { encoding: "utf8", windowsVerbatimArguments: true },
+  );
+  const out = (r.stdout || "").trim();
+  return r.status === 0 && out !== "" ? out : p;
+}
+
+test("(T5) 8.3 short names: Windows resolves a short spelling of the real temp root (expected allow); elsewhere an 8.3-looking name is just a name (expected refuse)", () => {
+  withSyntheticTemp(({ top, root, claude, env }) => {
+    if (WIN) {
+      const shortRoot = shortPathOf(root);
+      const shortClaude = shortPathOf(claude);
+      assert.equal(
+        pmAllows(`${fwd(shortClaude)}/sess/short.md`, env),
+        true,
+        "path spelled short, root long",
+      );
+      assert.equal(
+        pmAllows(`${fwd(claude)}/sess/long.md`, {
+          TEMP: shortRoot,
+          TMP: shortRoot,
+        }),
+        true,
+        "root spelled short in the env, path long",
+      );
+      assert.equal(
+        pmAllows(`${fwd(shortClaude)}/sess/both.md`, {
+          TEMP: shortRoot,
+          TMP: shortRoot,
+        }),
+        true,
+        "both spelled short",
+      );
+    } else {
+      assert.equal(
+        pmAllows(`${fwd(top)}/APPDA~1/Local/Temp/claude/x.md`, env),
+        false,
+      );
+      assert.equal(resolveTempRoot({ TMPDIR: `${root}~1` }, "linux"), null);
+    }
+  });
+});
+
+test("(T6) spellings: case, git-bash (/c/...) and WSL (/mnt/c/...) forms -- allowed on Windows, refused where a drive letter is not a path", () => {
+  withSyntheticTemp(({ claude, env }) => {
+    const c = fwd(claude);
+    assert.equal(
+      pmAllows(c.toUpperCase() + "/SESS/A.MD", env),
+      CASE_FOLDING_FS,
+      "all-upper-case spelling: allowed only on a case-insensitive filesystem",
+    );
+    if (WIN) {
+      const drive = c[0].toLowerCase();
+      const rest = c.slice(3);
+      assert.equal(
+        pmAllows(`/${drive}/${rest}/sess/g.md`, env),
+        true,
+        "git-bash form",
+      );
+      assert.equal(
+        pmAllows(`/mnt/${drive}/${rest}/sess/w.md`, env),
+        true,
+        "WSL form",
+      );
+    } else {
+      assert.equal(
+        pmAllows("/c/hyk512pt-nowhere/AppData/Local/Temp/claude/g.md", env),
+        false,
+      );
+      assert.equal(
+        pmAllows("/mnt/c/hyk512pt-nowhere/AppData/Local/Temp/claude/w.md", env),
+        false,
+      );
+    }
+  });
+});
+
+test("(T7) links: a junction/symlink out of claude is refused; one that stays inside claude is allowed", () => {
+  withSyntheticTemp(({ top, claude, env, link }) => {
+    const outside = join(top, "outside");
+    mkdirSync(outside);
+    link(outside, join(claude, "jx"));
+    link(join(claude, "sess"), join(claude, "jy"));
+    assert.equal(pmAllows(`${fwd(claude)}/jx/x.md`, env), false, "escape");
+    assert.equal(
+      pmAllows(`${fwd(claude)}/jx/deeper/new/x.md`, env),
+      false,
+      "escape, missing parents",
+    );
+    assert.equal(pmAllows(`${fwd(claude)}/jy/x.md`, env), true, "internal hop");
+  });
+});
+
+test("(T8) the comparison itself, on synthetic strings: it must START under <root>/claude/, not merely contain it", () => {
+  const root = "/tmp/u/appdata/local/temp";
+  assert.equal(startsUnderScratchpad(`${root}/claude/s/x.md`, root), true);
+  assert.equal(
+    startsUnderScratchpad(`/pre${root}/claude/s/x.md`, root),
+    false,
+    "contained, not started",
+  );
+  assert.equal(
+    startsUnderScratchpad(`${root}/claude`, root),
+    false,
+    "the folder itself",
+  );
+  assert.equal(
+    startsUnderScratchpad(`${root}/claude-evil/x.md`, root),
+    false,
+    "sibling name",
+  );
+  assert.equal(
+    startsUnderScratchpad(`${root}/zz/appdata/local/temp/claude/x.md`, root),
+    false,
+    "claude folder must be directly under the root",
+  );
+  assert.equal(startsUnderScratchpad(`${root}/x.md`, root), false);
+  assert.equal(
+    startsUnderScratchpad(`${root}-2/claude/x.md`, root),
+    false,
+    "sibling root name",
+  );
+});
+
+function pmHookRunEnv({ filePath, extra, dropTemp }) {
+  const env = {};
+  for (const [k, v] of Object.entries(process.env)) {
+    if (dropTemp && /^(temp|tmp|tmpdir)$/i.test(k)) continue;
+    env[k] = v;
+  }
+  delete env[SHADOW_ENV];
+  Object.assign(env, { HARNESS_ROLE: "PM" }, extra);
+  const r = spawnSync(process.execPath, [PM_GUARD_CLI], {
+    input: JSON.stringify({
+      tool_name: "Write",
+      tool_input: { file_path: filePath, content: "x" },
+    }),
+    encoding: "utf8",
+    env,
+  });
+  return { status: r.status, stderr: r.stderr };
+}
+
+test("(T9) the real hook entry point reads the temp root from ITS environment: inside -> exit 0, hole -> exit 2, no temp variables -> only the control room passes", () => {
+  withSyntheticTemp(({ top, root, claude }) => {
+    const e = { TEMP: root, TMP: root, TMPDIR: root };
+    const inside = `${fwd(claude)}/sess/a.md`;
+    const hole = `${fwd(top)}/Other/AppData/Local/Temp/claude/x.md`;
+    assert.equal(
+      pmHookRunEnv({ filePath: inside, extra: e, dropTemp: true }).status,
+      0,
+    );
+    const refused = pmHookRunEnv({ filePath: hole, extra: e, dropTemp: true });
+    assert.equal(refused.status, 2);
+    assert.match(refused.stderr, /PM may not write/);
+    assert.equal(
+      pmHookRunEnv({ filePath: inside, extra: {}, dropTemp: true }).status,
+      2,
+      "root unreadable -> temp allow closed",
+    );
+    assert.equal(
+      pmHookRunEnv({
+        filePath: `${CONTROL_ROOM_ROOT}/STATUS.md`,
+        extra: {},
+        dropTemp: true,
+      }).status,
+      0,
+      "control room unaffected",
+    );
   });
 });
