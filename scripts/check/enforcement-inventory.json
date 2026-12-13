@@ -999,6 +999,20 @@
       "claude_only": false,
       "self_registration_note": "HYK-476-abs-guard-ab1-1 self-registration (OBSERVER / shadow convention, same as ci-skip-observe and ci-fail-annotate). Slice A + B-1 of HYK-476 (owner ruling 0520 section 1): the guard core + synthetic tests + one report-only CI step; B-2 (red) and B-3 (pre-commit) are later slices. Honesty: single-file, text-level analysis -- a path handed to another module, built from an env var / os.homedir(), or touched inside a called helper is not seen (the one production line the design doc left, scripts/supervisor/partial-count-report.mjs, is of that kind and is counted as V3); name collisions can give a false V2; the workflow step cannot be run locally (first real CI run = first measurement) and CI pins Node 20 while the tests here ran on a newer Node. The guard's own source and test are excluded (exact two paths). Gap number 117. See docs/enforcement-known-gaps.md gap#117.",
       "invocation_note": "Called by `.github/workflows/enforce.yml` step 'abs-path-literal-guard -- ... (report-only, HYK-476 ...)' right after the live-harness-scratch-guard step: one `--mode ci` run on the PR's changed files and one `--mode full` run for the repository-wide count. No `continue-on-error`, no `|| true`: the script itself exits 0. Not hook-installed (hooks/pre-commit is B-3)."
+    },
+    {
+      "id": "worker-hook-shadow",
+      "substrate": "manual",
+      "script": "scripts/check/worker-hook-shadow.mjs",
+      "test": "scripts/check/worker-hook-shadow.test.mjs",
+      "install_targets": [],
+      "expected_bad": "n/a -- this is a SHADOW recorder (an OBSERVER, never a gate; state = shadow, live 0). Fed a write-tool PreToolUse payload it asks role-guard.mjs checkRoleWrite and done-line-write-guard.mjs checkDoneLineWrite what they WOULD decide and appends one jsonl line to the file named by env HARNESS_HOOK_SHADOW_LOG; it NEVER blocks: exit 0 and empty stdout for every input, including broken stdin, a guard module that cannot be imported, an unwritable log and a log at its 5 MiB cap.",
+      "expected_good": "n/a -- run against a synthetic git repository and a synthetic control room under a fresh temp directory (zero real paths, zero network): env unset or empty -> no record and no file; env set -> exactly one whole line per judged write (role, tool, path, verdict, v1_exit, per-guard code); the recorded v1_exit equals the real exit of the enforce hook commands for every row of the legitimate / known-bad / R1 tables in scripts/supervisor/worker-seat-settings.test.mjs; the written content is never stored. Six layered mutations (always-exit-1 on error, always-allow verdict, matcher without Write, enforce without `|| exit 2`, codex file creation, record without env) turn named tests red.",
+      "failure_exit": null,
+      "uncertain_exit": null,
+      "owner": "ORCH",
+      "claude_only": true,
+      "self_registration_note": "HYK-513-seat-hook-shadow-1 self-registration (OBSERVER convention, same as judge-root-guard). Honesty: install_targets is EMPTY on purpose -- this slice merges with live 0: nothing calls the recorder or the settings generator (scripts/supervisor/worker-seat-settings.mjs) except tests; the launcher patch (docs/control-room-patches/HYK-513-seat-hook-settings.md) is NOT applied and goes live only in slice 2 after the owner's explicit yes. Once applied it covers only NEW Claude worker seats, only Edit/Write-family tool calls (not shell writes), only inside the hook's git root (role-guard does not regulate paths outside it); the same-permission actor can change the launcher, the generated file, the log and the main-clone guards; the --settings layer's merge with other settings layers is undocumented and measured only in slice 3."
     }
   ]
 }

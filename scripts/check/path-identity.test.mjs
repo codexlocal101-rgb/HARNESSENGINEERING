@@ -352,9 +352,11 @@ describe("denied families for a regulated role (unresolvable / non-canonical)", 
       assert.equal(r.reason, reason);
     });
   }
-  test("an unset role only fails closed for a name that may be the cap file", () => {
-    const warn = judgeWin(`${S}${S}otherhost\\share\\x.txt`, { role: null });
-    assert.equal(warn.r.verdict, "warn");
+  test("an unset role fails closed for a remote name, with no name judgement (same as slice 0)", () => {
+    const ordinary = judgeWin(`${S}${S}otherhost\\share\\x.txt`, {
+      role: null,
+    });
+    assert.equal(ordinary.r.verdict, "deny");
     const cap = judgeWin(`${S}${S}otherhost\\share\\concurrency-cap.json`, {
       role: null,
     });
@@ -363,6 +365,15 @@ describe("denied families for a regulated role (unresolvable / non-canonical)", 
       role: null,
     });
     assert.equal(short.r.verdict, "deny");
+    // P2-2: the other remote spellings fail closed for an unset role too.
+    const forwardSlash = judgeWin("//otherhost/share/x.txt", { role: null });
+    assert.equal(forwardSlash.r.verdict, "deny");
+    assert.equal(forwardSlash.r.reason, "remote:unc-remote");
+    const ntNamespace = judgeWin(`${S}??${S}UNC\\otherhost\\share\\x.txt`, {
+      role: null,
+    });
+    assert.equal(ntNamespace.r.verdict, "deny");
+    assert.equal(ntNamespace.r.reason, "remote:unc-remote");
   });
   test("pm guard: only the PM role is denied on a remote path", () => {
     const base = {
@@ -373,6 +384,81 @@ describe("denied families for a regulated role (unresolvable / non-canonical)", 
     };
     assert.equal(judgeShadow({ ...base, role: "PM" }).verdict, "deny");
     assert.equal(judgeShadow({ ...base, role: "CODER" }).verdict, "allow");
+  });
+});
+
+// ----------------- shadow-pre: unset / unknown role, remote kind only (slice 0)
+describe("unset / empty / unknown role: only `remote` skips the name judgement", () => {
+  const S = "\\";
+  const remoteRaw = `${S}${S}otherhost\\share\\x.txt`;
+  test("remote is denied by kind; unresolvable / non-canonical keep the name judgement", () => {
+    for (const role of [undefined, null, "", "INTRUDER"]) {
+      const tag = `role=${JSON.stringify(role)}`;
+      const remote = judgeWin(remoteRaw, { extra: { role } });
+      assert.equal(remote.r.verdict, "deny", tag);
+      assert.equal(remote.r.reason, "remote:unc-remote", tag);
+      assert.deepEqual(remote.fs.calls, [], tag);
+      const drive = judgeWin("C:x\\y.txt", { extra: { role } });
+      assert.equal(drive.r.verdict, "warn", tag);
+      assert.equal(drive.r.reason, "unresolvable:drive-relative", tag);
+      const dot = judgeWin("C:\\repo\\notes.", { extra: { role } });
+      assert.equal(dot.r.verdict, "warn", tag);
+      assert.equal(dot.r.reason, "noncanonical:trailing-dot-space", tag);
+      const cap = judgeWin("C:x\\concurrency-cap.json", { extra: { role } });
+      assert.equal(cap.r.verdict, "deny", tag);
+    }
+    // P2-1 (mutation X2): a case / whitespace variant of a known role is an
+    // UNKNOWN role -- the comparison is exact, as in slice 0. A remote name is
+    // still denied by kind; the non-remote spellings keep today's name
+    // judgement (warn), not the known-role deny.
+    for (const role of ["coder", "Coder", " CODER"]) {
+      const tag = `role=${JSON.stringify(role)}`;
+      const remote = judgeWin(remoteRaw, { extra: { role } });
+      assert.equal(remote.r.verdict, "deny", tag);
+      assert.equal(remote.r.reason, "remote:unc-remote", tag);
+      assert.deepEqual(remote.fs.calls, [], tag);
+      const drive = judgeWin("C:x\\y.txt", { extra: { role } });
+      assert.equal(drive.r.verdict, "warn", tag);
+      assert.equal(drive.r.reason, "unresolvable:drive-relative", tag);
+      const dot = judgeWin("C:\\repo\\notes.", { extra: { role } });
+      assert.equal(dot.r.verdict, "warn", tag);
+      assert.equal(dot.r.reason, "noncanonical:trailing-dot-space", tag);
+      const cap = judgeWin("C:x\\concurrency-cap.json", { extra: { role } });
+      assert.equal(cap.r.verdict, "deny", tag);
+    }
+    // P2-2 (mutation X5): `remote` is decided by the resolved kind, not by a
+    // leading double backslash -- the forward-slash UNC and the NT-namespace
+    // UNC spellings are remote too (denied, no name judgement, no stat).
+    const otherSpellings = [
+      ["forward-slash UNC", "//otherhost/share/x.txt"],
+      ["NT-namespace UNC", `${S}??${S}UNC\\otherhost\\share\\x.txt`],
+    ];
+    for (const [name, raw] of otherSpellings) {
+      for (const role of [undefined, null, "", "INTRUDER", "coder"]) {
+        const tag = `${name}, role=${JSON.stringify(role)}`;
+        const remote = judgeWin(raw, { extra: { role } });
+        assert.equal(remote.r.verdict, "deny", tag);
+        assert.equal(remote.r.reason, "remote:unc-remote", tag);
+        assert.deepEqual(remote.fs.calls, [], tag);
+      }
+    }
+  });
+  test("known roles and the pm guard are unchanged", () => {
+    for (const role of ["CODER", "REVIEW", "ORCH", "PM", "VERIFY"]) {
+      const tag = `role=${role}`;
+      assert.equal(judgeWin(remoteRaw, { role }).r.verdict, "deny", tag);
+      assert.equal(judgeWin("C:x\\y.txt", { role }).r.verdict, "deny", tag);
+    }
+    for (const role of [undefined, null, "", "INTRUDER"]) {
+      const pm = judgeShadow({
+        guard: "pm",
+        role,
+        rawPath: remoteRaw,
+        platform: "win32",
+        decide: () => "allow",
+      });
+      assert.equal(pm.verdict, "allow", `guard pm, role=${role}`);
+    }
   });
 });
 
@@ -534,6 +620,33 @@ describe("identity: hard link, ancestors, no cache", () => {
     const { r } = judgeWin("C:\\repo\\hard.md");
     assert.equal(r.verdict, "deny");
     assert.equal(r.reason, "member:.harness/review.md");
+  });
+  test("same ino on a DIFFERENT volume (dev) is not the protected file; same dev + same ino is (P2-3)", () => {
+    const fs = winFs();
+    fs.addFile("C:\\repo\\twin.md", 100n); // same ino as .harness\review.md
+    const devOf = (p) => (/twin\.md$/i.test(p) ? 2n : 1n);
+    const statFn = (p) => ({ ...fs.statFn(p), dev: devOf(p) });
+    const opts = {
+      root: ROOT,
+      platform: "win32",
+      statFn,
+      realpathFn: fs.realpathFn,
+      protectedFiles: [".harness/review.md"],
+    };
+    const twin = resolveWriteTarget("C:\\repo\\twin.md", opts).candidates[0];
+    assert.equal(twin.kind, "local");
+    assert.equal(twin.member, null, "other volume, same ino: not a member");
+    assert.equal(twin.inside, true);
+    assert.equal(twin.relative, "twin.md");
+    const twinJudged = judgeWin("C:\\repo\\twin.md", { fs, extra: { statFn } });
+    assert.equal(twinJudged.r.verdict, "allow");
+    assert.equal(twinJudged.r.reason, "inside");
+    // control: same ino AND same dev (the hard link) is the protected file
+    const same = resolveWriteTarget("C:\\repo\\hard.md", opts).candidates[0];
+    assert.equal(same.member, ".harness/review.md");
+    const sameJudged = judgeWin("C:\\repo\\hard.md", { fs, extra: { statFn } });
+    assert.equal(sameJudged.r.verdict, "deny");
+    assert.equal(sameJudged.r.reason, "member:.harness/review.md");
   });
   test("no cache: the same path is re-judged from the live fs every call", () => {
     const fs = winFs();
