@@ -365,6 +365,15 @@ describe("denied families for a regulated role (unresolvable / non-canonical)", 
       role: null,
     });
     assert.equal(short.r.verdict, "deny");
+    // P2-2: the other remote spellings fail closed for an unset role too.
+    const forwardSlash = judgeWin("//otherhost/share/x.txt", { role: null });
+    assert.equal(forwardSlash.r.verdict, "deny");
+    assert.equal(forwardSlash.r.reason, "remote:unc-remote");
+    const ntNamespace = judgeWin(`${S}??${S}UNC\\otherhost\\share\\x.txt`, {
+      role: null,
+    });
+    assert.equal(ntNamespace.r.verdict, "deny");
+    assert.equal(ntNamespace.r.reason, "remote:unc-remote");
   });
   test("pm guard: only the PM role is denied on a remote path", () => {
     const base = {
@@ -397,6 +406,41 @@ describe("unset / empty / unknown role: only `remote` skips the name judgement",
       assert.equal(dot.r.reason, "noncanonical:trailing-dot-space", tag);
       const cap = judgeWin("C:x\\concurrency-cap.json", { extra: { role } });
       assert.equal(cap.r.verdict, "deny", tag);
+    }
+    // P2-1 (mutation X2): a case / whitespace variant of a known role is an
+    // UNKNOWN role -- the comparison is exact, as in slice 0. A remote name is
+    // still denied by kind; the non-remote spellings keep today's name
+    // judgement (warn), not the known-role deny.
+    for (const role of ["coder", "Coder", " CODER"]) {
+      const tag = `role=${JSON.stringify(role)}`;
+      const remote = judgeWin(remoteRaw, { extra: { role } });
+      assert.equal(remote.r.verdict, "deny", tag);
+      assert.equal(remote.r.reason, "remote:unc-remote", tag);
+      assert.deepEqual(remote.fs.calls, [], tag);
+      const drive = judgeWin("C:x\\y.txt", { extra: { role } });
+      assert.equal(drive.r.verdict, "warn", tag);
+      assert.equal(drive.r.reason, "unresolvable:drive-relative", tag);
+      const dot = judgeWin("C:\\repo\\notes.", { extra: { role } });
+      assert.equal(dot.r.verdict, "warn", tag);
+      assert.equal(dot.r.reason, "noncanonical:trailing-dot-space", tag);
+      const cap = judgeWin("C:x\\concurrency-cap.json", { extra: { role } });
+      assert.equal(cap.r.verdict, "deny", tag);
+    }
+    // P2-2 (mutation X5): `remote` is decided by the resolved kind, not by a
+    // leading double backslash -- the forward-slash UNC and the NT-namespace
+    // UNC spellings are remote too (denied, no name judgement, no stat).
+    const otherSpellings = [
+      ["forward-slash UNC", "//otherhost/share/x.txt"],
+      ["NT-namespace UNC", `${S}??${S}UNC\\otherhost\\share\\x.txt`],
+    ];
+    for (const [name, raw] of otherSpellings) {
+      for (const role of [undefined, null, "", "INTRUDER", "coder"]) {
+        const tag = `${name}, role=${JSON.stringify(role)}`;
+        const remote = judgeWin(raw, { extra: { role } });
+        assert.equal(remote.r.verdict, "deny", tag);
+        assert.equal(remote.r.reason, "remote:unc-remote", tag);
+        assert.deepEqual(remote.fs.calls, [], tag);
+      }
     }
   });
   test("known roles and the pm guard are unchanged", () => {
