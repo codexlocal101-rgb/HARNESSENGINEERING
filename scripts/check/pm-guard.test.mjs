@@ -760,6 +760,26 @@ test("(T6) spellings: case, git-bash (/c/...) and WSL (/mnt/c/...) forms -- allo
   });
 });
 
+test("(T6b) first-ever scratch write: <root>/claude does not exist yet -> lower-case spelling allowed everywhere; spelled CLAUDE allowed only where the filesystem folds case", () => {
+  withSyntheticTemp(({ top }) => {
+    const root2 = join(top, "Fresh", "AppData", "Local", "Temp");
+    mkdirSync(root2, { recursive: true });
+    const env2 = { TEMP: root2, TMP: root2, TMPDIR: root2 };
+    const r = fwd(root2);
+    assert.equal(pmAllows(`${r}/claude/sess/a.md`, env2), true);
+    assert.equal(pmAllows(`${r}/CLAUDE/sess/a.md`, env2), CASE_FOLDING_FS);
+  });
+});
+
+test("(T10) monotonic: a temp root whose spelling lacks the old marker (appdata/local/temp) is still refused -- the new allow never exceeds the old one", () => {
+  withSyntheticTemp(({ top }) => {
+    const plain = join(top, "PlainTemp");
+    mkdirSync(join(plain, "claude", "sess"), { recursive: true });
+    const env = { TEMP: plain, TMP: plain, TMPDIR: plain };
+    assert.equal(pmAllows(`${fwd(plain)}/claude/sess/a.md`, env), false);
+  });
+});
+
 test("(T7) links: a junction/symlink out of claude is refused; one that stays inside claude is allowed", () => {
   withSyntheticTemp(({ top, claude, env, link }) => {
     const outside = join(top, "outside");
