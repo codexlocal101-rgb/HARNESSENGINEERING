@@ -63,6 +63,7 @@
       ],
       "expected_bad": "CODER writes .harness/review.md (or any role writing outside its own lane) -> exit 2, reason on stderr",
       "expected_good": "CODER writes a file in its own lane -> exit 0",
+      "hyk512_shadow_note": "HYK-512 slice 1: the expected behavior above (exit code, stdout, stderr) is unchanged. After the verdict is final the entry point also computes a location+identity judgement (scripts/check/path-identity.mjs) and, only when env HARNESS_PATH_SHADOW_LOG is set, appends a divergence / timeout line -- see the path-shadow entry.",
       "failure_exit": 2,
       "uncertain_exit": 0,
       "owner": "ORCH",
@@ -99,6 +100,7 @@
       "hyk267_layer_note": "This matcher (and pm-guard.mjs's own LINEAR_WRITE_TOOL_RE) is the 2nd-layer, name-matching defense, principled-incomplete by construction -- it only lists mcp__ prefixes for connectors known today (linear-server, claude_ai_Linear as of HYK-273/HYK-267). The 1st layer is keeping the session's MCP config empty at launch so no mcp__* tool exists to call; that layer lives in the session's launch line, not in this manifest, and this checker cannot verify it. Do not read a passing selfcheck against this matcher as 'Linear writes are blocked' -- read it as 'the connectors we know about today are blocked.'",
       "expected_bad": "HARNESS_ROLE=PM writes inside the repo or a non-control-room path, or calls a save_/create_/delete_ tool under mcp__linear-server__ or mcp__claude_ai_Linear__ -> exit 2",
       "expected_good": "HARNESS_ROLE=PM writes inside the control room / scratchpad -> exit 0",
+      "hyk512_shadow_note": "HYK-512 slice 1: the expected behavior above (exit code, stdout, stderr) is unchanged. For HARNESS_ROLE=PM only, after the verdict is final the entry point also computes a location+identity judgement (scripts/check/path-identity.mjs) and, only when env HARNESS_PATH_SHADOW_LOG is set, appends a divergence / timeout line -- see the path-shadow entry.",
       "failure_exit": 2,
       "uncertain_exit": 0,
       "owner": "ORCH",
@@ -480,6 +482,7 @@
       "uncertain_exit": 0,
       "owner": "ORCH",
       "claude_only": true,
+      "hyk512_shadow_note": "HYK-512 slice 1: the expected behavior above (exit code, stdout, stderr) is unchanged. After the verdict is final the entry point also computes a location+identity judgement (scripts/check/path-identity.mjs) and, only when env HARNESS_PATH_SHADOW_LOG is set, appends a divergence / timeout line -- see the path-shadow entry.",
       "self_registration_note": "HYK-143 사이클1 자기 등재, same convention as reject-streak/selfcheck-freshness above -- this checker audits its own manifest presence the same way it audits every other check.",
       "invocation_note": "PreToolUse hook (Write/Edit matcher), same substrate as role-guard. HYK-160 라이더ⓐ (07-18): install_targets was left [] after the HYK-143 round even though the .claude/settings.local.json PreToolUse wiring was actually completed (verify-2, 07-18 독립 확인) -- this entry now reflects the real wiring, closing that ledger/reality drift.",
       "portability": {
@@ -730,6 +733,21 @@
       "self_registration_note": "HYK-183-skipreview-count-1 self-registration, same convention as quality-check/nul-byte-guard above. This check is intentionally classified as a reporting/observability tool, not an enforcement gate -- review-gate.mjs's skip-review trailer logic and threshold were explicitly out of scope for this track (task instruction: count usage, do not add a new block)."
     },
     {
+      "id": "path-shadow",
+      "substrate": "manual",
+      "script": "scripts/check/path-shadow-report.mjs",
+      "test": "scripts/check/path-shadow-report.test.mjs",
+      "install_targets": [],
+      "expected_bad": "n/a -- this is an OBSERVER (shadow), not a gate. It never blocks a write, commit, PR or CI run and ALWAYS exits 0: `node scripts/check/path-shadow-report.mjs --log <file>` only reads the jsonl shadow log that the four write hooks' entry points (role-guard, pm-guard, done-line-write-guard, report-style-guard) append to when env HARNESS_PATH_SHADOW_LOG is set, and prints one summary line plus one line per divergence / time-budget skip / shadow exception. The hooks' own verdicts (exit code, stdout, stderr) are the OLD ones and are unchanged; the new location+identity judgement (scripts/check/path-identity.mjs) is computed after the old verdict is final and its result is only recorded.",
+      "expected_good": "n/a -- a missing/unreadable log or no --log argument prints ONE explanatory line (never a silent zero); an empty log prints all-zero counts; a broken jsonl line is counted as `broken`, not dropped silently. The log holds divergences, timeouts and exceptions only, so `calls` and `same` print as `na` (the number of agreeing calls is not recorded).",
+      "failure_exit": null,
+      "uncertain_exit": null,
+      "owner": "ORCH",
+      "claude_only": false,
+      "self_registration_note": "HYK-512-path-shadow-1-1 self-registration (OBSERVER convention, same as ci-skip-observe and skip-review-usage). Slice 1 of HYK-512 (owner rulings 1358 section 3-2 and 1620 sections 2-3): record, from the live hooks, how often a location(realpath)+file-identity judgement would have decided differently from the current string-spelling judgement, before any enforcement (slice 2, a separate PR carrying these values). Honesty: the sample only comes from seats that run these hooks (the main-checkout root seat and the control-room seat; worker seats have no role-guard installed, HYK-513); a remote UNC path is never stat'ed so a UNC alias of this very machine that is not an administrative-share spelling is judged `remote`; one synchronous stat cannot be interrupted (the 200 ms budget is checked between steps); the `\\\\?\\` and `\\??\\` leak cells are synthetic because Node cannot open `\\??\\` while the writer can; Linux and Node 20 (CI) were not run on this machine. See docs/enforcement-known-gaps.md gap#117.",
+      "invocation_note": "Not hook-installed as a device: the hooks' entry points call scripts/check/path-identity.mjs (dynamic import inside try/catch) only when HARNESS_PATH_SHADOW_LOG is set; putting that variable into the main-checkout and control-room settings is a separate, human-approved step. This report tool is run by hand."
+    },
+    {
       "id": "ci-fail-annotate",
       "substrate": "manual",
       "script": "scripts/check/ci-fail-annotate.mjs",
@@ -750,14 +768,14 @@
       "script": "scripts/check/ci-skip-observe.mjs",
       "test": "scripts/check/ci-skip-observe.test.mjs",
       "install_targets": [],
-      "expected_bad": "n/a -- this is an OBSERVER (shadow), not a gate. It never blocks a commit, PR, or CI run and never changes the job result: `node scripts/check/ci-skip-observe.mjs [<runner-log-dir> [<registry.json>]]` ALWAYS exits 0. It reads the per-run spec logs the test runner already writes (`.harness/full-runner-<N>.log` + `-serial.log`, highest N), extracts the names of every skipped test cell, compares them with the hand-written CI-legitimate-skip registry `scripts/check/ci-legit-skips.json`, and prints `::notice` annotation lines only: a summary line, at most 5 NOT-registered skip names (+ one count line for the rest), the registry entries that matched nothing, and one cross-check line against the runner's own `skipped N` summary.",
-      "expected_good": "n/a -- a missing/unreadable log directory, no full-runner-<N>.log, an unreadable log, or an unreadable/invalid registry prints ONE `OBSERVATION UNAVAILABLE -- <reason>` notice (never a silent zero); a log without a summary line, or with an extracted count different from the runner's `skipped N`, prints a cross-check notice. Names are scrubbed (same scrubber as ci-fail-annotate) and workflow-command-escaped.",
-      "failure_exit": null,
-      "uncertain_exit": null,
+      "expected_bad": "A skipped test cell that is NOT in the hand-written CI-legitimate-skip registry -> exit 1 (a CI-step gate, HYK-368 slice 2; it is not a hook and not a commit gate): `node scripts/check/ci-skip-observe.mjs [<runner-log-dir> [<registry.json>]]` exits 1 for such a cell and also when it cannot tell (see expected_good); the CI step 'ambient-sweep report (HYK-477)' calls it and fails when it does. It reads the per-run spec logs the test runner already writes (`.harness/full-runner-<N>.log` + `-serial.log`, highest N), extracts the names of every skipped test cell, compares them with the hand-written CI-legitimate-skip registry `scripts/check/ci-legit-skips.json`, and prints annotations: a summary notice, one `unregistered` ::error listing every NOT-registered skipped cell (one body line per cell, at most 60 lines, then one `N more ... not shown` line) and where the fix goes (append one object to the `entries` array of scripts/check/ci-legit-skips.json), one `registered` notice in the same shape for the cells the registry covers, a ::warning for the registry entries that matched nothing (at most 8 ids, then `(+N more)`; never red), and a ::error cross-check line when the extracted count differs from the runner's own `skipped N` summary or that summary is missing.",
+      "expected_good": "Every skipped cell is in the registry and the extracted count equals the runner's `skipped N` -> exit 0 (registry entries nobody skipped are only a ::warning). When the observer cannot tell -- a missing/unreadable log directory, no full-runner-<N>.log, an unreadable log, an unreadable/invalid registry, an internal error, or (in the calling step) a missing or broken observer module -- it prints ONE `OBSERVATION UNAVAILABLE -- <reason> -- <where to look>` ::error and exits 1 (the closed side, never a silent zero). Names are scrubbed (same scrubber as ci-fail-annotate) and workflow-command-escaped.",
+      "failure_exit": 1,
+      "uncertain_exit": 1,
       "owner": "ORCH",
       "claude_only": false,
-      "self_registration_note": "HYK-368-ci-skip-observe-1 self-registration (OBSERVER convention, same as ci-fail-annotate and skip-review-usage). Slice 1 of the HYK-368 PM design (owner ruling 0620 section 4): make the CI run's skipped cells visible so a skip the job itself should have prevented (pwsh / gitleaks / POSIX sh absent -- those are deliberately NOT in the registry) shows up as NOT registered. Shadow only: turning NOT registered into a red job is slice 2 and needs the owner's answer on the shadow values first (ruling 0620 section 4-2). Honesty: the spec skip-line shape was captured on Node v26 and CI pins Node 20 (not run here); the registry was derived from reading sources, not from a measured CI skip set; the workflow step could not be run locally (first real CI run = first measurement); a test that silently returns instead of skipping is invisible; the runner is unchanged, so skip names carry no test file path. Gap number 115. See docs/enforcement-known-gaps.md gap#115.",
-      "invocation_note": "Called from `scripts/check/ambient-sweep-report.mjs`'s CLI block (the existing enforce.yml step 'ambient-sweep report (HYK-477)', workflow text unchanged) AFTER its original report line; the report line's bytes and the step's exit code are unchanged. Also runnable by hand against any directory holding full-runner-<N>.log files. Not hook-installed."
+      "self_registration_note": "HYK-368-ci-skip-observe-1 self-registration (slice 1, OBSERVER convention, same as ci-fail-annotate and skip-review-usage), turned into a CI-step GATE by HYK-368-skip-red-2-1 (slice 2, owner ruling 1920 section 2 on submission 1917: a NOT-registered skip and an observer error are red, a registry entry nobody skipped stays a warning). Slice 1 of the HYK-368 PM design (owner ruling 0620 section 4): make the CI run's skipped cells visible so a skip the job itself should have prevented (pwsh / gitleaks / POSIX sh absent -- those are deliberately NOT in the registry) shows up as NOT registered; since slice 2 that also changes the CI job result once merged (a PR that adds a skip without a registry entry is red). Honesty: the first CI run of the slice-2 change is the first measurement of the red wording, of the exit code in the workflow step and of the Node 20 cross-check (all of them unmeasured on Linux / Node 20 here); the spec skip-line shape was captured on Node v26 and CI pins Node 20 (not run here); the registry was derived from reading sources, not from a measured CI skip set; the workflow step could not be run locally (first real CI run = first measurement); a test that silently returns instead of skipping is invisible; the runner is unchanged, so skip names carry no test file path. Gap number 115. See docs/enforcement-known-gaps.md gap#115.",
+      "invocation_note": "Called from `scripts/check/ambient-sweep-report.mjs`'s CLI block (the existing enforce.yml step 'ambient-sweep report (HYK-477)', workflow text unchanged) AFTER its original report line; the report line's bytes are unchanged and the step's exit code is now the sweep verdict OR the observer verdict (either red -> exit 1; a missing or broken observer module is red too). Also runnable by hand against any directory holding full-runner-<N>.log files. Not hook-installed."
     },
     {
       "id": "hook-sync-check",
@@ -966,6 +984,35 @@
       "owner": "ORCH",
       "claude_only": false,
       "self_registration_note": "HYK-402-seat-bind-s3-2 self-registration (OBSERVER convention, same as judge-root-guard). Honesty: install_targets is EMPTY on purpose -- this round writes NO live control-room file; the patch goes live only after merge + the ORCH applies it, and the marker file is never created by this round. UNDECIDABLE and ERROR (registry empty, pane registered after delivery, hand-launched unregistered seat, CLI missing, 20 s timeout) are recorded, not blocked; the live block discards the CLI exit code (Start-Job) so the signal is one stdout JSON field; the marker is writable by the ORCH; a worker that calls `orca orchestration dispatch` directly bypasses the dispatcher; the correction-key skip rule stays an aggregate-only rule; the exit number 13 is a candidate not checked against the control-room exit-code ledger; the known-gaps entry is left to the ORCH after PR 403 merges."
+    },
+    {
+      "id": "abs-path-literal-guard",
+      "substrate": "manual",
+      "script": "scripts/check/abs-path-literal-guard.mjs",
+      "test": "scripts/check/abs-path-literal-guard.test.mjs",
+      "install_targets": [],
+      "expected_bad": "n/a -- this is a REPORT-ONLY observer (shadow), not a gate, in this slice. `node scripts/check/abs-path-literal-guard.mjs --mode ci --base-sha <sha> --report-only` (or `--mode staged`, `--mode full`) scans *.mjs/*.cjs/*.js for absolute-path literals that point outside the repository (C:\\Users, C:/Users, orca/workspaces, /Users/ -- backslash x1, x2 and slash spellings) and prints one `::warning file=..,line=..::` per finding plus ONE `::notice::` summary; it exits 0 BY ITSELF (also on an internal error, which becomes a `::warning`), so the CI job result is unchanged. Findings: V1 = a literal used directly in a node:fs / node:child_process call argument or as a `cwd:` value; V2 = a `const X = <literal>` that flows into such a call or `cwd:` later in the same file (the HYK-476 incident shape); V3 = a literal that flows nowhere (counted only); V4 = a literal in a comment (ignored). Without `--report-only` any V1/V2/invalid-marker finding exits 1 (the slot HYK-476 B-2 will use; not wired anywhere yet).",
+      "expected_good": "n/a -- a changed set with no such literal, or every V1/V2 covered by a well-formed `// abs-path-ok(<kind>): <reason of at least 10 characters>` marker on the same or the previous line (kind = synthetic | frozen-fixture | env-gated | production-default) -> no warning for it. An empty reason, a too-short reason or an unknown kind is itself a finding; a well-formed marker with no literal beside it is a stale-marker warning.",
+      "failure_exit": null,
+      "uncertain_exit": null,
+      "owner": "ORCH",
+      "claude_only": false,
+      "self_registration_note": "HYK-476-abs-guard-ab1-1 self-registration (OBSERVER / shadow convention, same as ci-skip-observe and ci-fail-annotate). Slice A + B-1 of HYK-476 (owner ruling 0520 section 1): the guard core + synthetic tests + one report-only CI step; B-2 (red) and B-3 (pre-commit) are later slices. Honesty: single-file, text-level analysis -- a path handed to another module, built from an env var / os.homedir(), or touched inside a called helper is not seen (the one production line the design doc left, scripts/supervisor/partial-count-report.mjs, is of that kind and is counted as V3); name collisions can give a false V2; the workflow step cannot be run locally (first real CI run = first measurement) and CI pins Node 20 while the tests here ran on a newer Node. The guard's own source and test are excluded (exact two paths). Gap number 117. See docs/enforcement-known-gaps.md gap#117.",
+      "invocation_note": "Called by `.github/workflows/enforce.yml` step 'abs-path-literal-guard -- ... (report-only, HYK-476 ...)' right after the live-harness-scratch-guard step: one `--mode ci` run on the PR's changed files and one `--mode full` run for the repository-wide count. No `continue-on-error`, no `|| true`: the script itself exits 0. Not hook-installed (hooks/pre-commit is B-3)."
+    },
+    {
+      "id": "worker-hook-shadow",
+      "substrate": "manual",
+      "script": "scripts/check/worker-hook-shadow.mjs",
+      "test": "scripts/check/worker-hook-shadow.test.mjs",
+      "install_targets": [],
+      "expected_bad": "n/a -- this is a SHADOW recorder (an OBSERVER, never a gate; state = shadow, live 0). Fed a write-tool PreToolUse payload it asks role-guard.mjs checkRoleWrite and done-line-write-guard.mjs checkDoneLineWrite what they WOULD decide and appends one jsonl line to the file named by env HARNESS_HOOK_SHADOW_LOG; it NEVER blocks: exit 0 and empty stdout for every input, including broken stdin, a guard module that cannot be imported, an unwritable log and a log at its 5 MiB cap.",
+      "expected_good": "n/a -- run against a synthetic git repository and a synthetic control room under a fresh temp directory (zero real paths, zero network): env unset or empty -> no record and no file; env set -> exactly one whole line per judged write (role, tool, path, verdict, v1_exit, per-guard code); the recorded v1_exit equals the real exit of the enforce hook commands for every row of the legitimate / known-bad / R1 tables in scripts/supervisor/worker-seat-settings.test.mjs; the written content is never stored. Six layered mutations (always-exit-1 on error, always-allow verdict, matcher without Write, enforce without `|| exit 2`, codex file creation, record without env) turn named tests red.",
+      "failure_exit": null,
+      "uncertain_exit": null,
+      "owner": "ORCH",
+      "claude_only": true,
+      "self_registration_note": "HYK-513-seat-hook-shadow-1 self-registration (OBSERVER convention, same as judge-root-guard). Honesty: install_targets is EMPTY on purpose -- this slice merges with live 0: nothing calls the recorder or the settings generator (scripts/supervisor/worker-seat-settings.mjs) except tests; the launcher patch (docs/control-room-patches/HYK-513-seat-hook-settings.md) is NOT applied and goes live only in slice 2 after the owner's explicit yes. Once applied it covers only NEW Claude worker seats, only Edit/Write-family tool calls (not shell writes), only inside the hook's git root (role-guard does not regulate paths outside it); the same-permission actor can change the launcher, the generated file, the log and the main-clone guards; the --settings layer's merge with other settings layers is undocumented and measured only in slice 3."
     }
   ]
 }

@@ -25,7 +25,7 @@ import { test, after } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import {
   runWatchOnce,
@@ -83,6 +83,14 @@ const NOW_MS = Date.parse("2026-08-07T20:00:00+09:00");
 
 function tmpDir() {
   return fs.mkdtempSync(join(tmpdir(), "nc-watch-run-cap-"));
+}
+
+// HYK-510 b-1: watchDir 의 부모(dirname)를 이 칸만의 폴더로 -- 감시 폴더의 부모에서
+// 통제 파일을 읽는 생산 코드가 공용 임시 폴더의 남의 파일을 읽지 않게 한다.
+function tmpWatchDir() {
+  const watchDir = join(tmpDir(), "watch");
+  fs.mkdirSync(watchDir);
+  return watchDir;
 }
 
 function writeCap(dir, content) {
@@ -298,7 +306,7 @@ test("buildLogLine: cap segment follows axisLogSegment's 4-field shape and defau
 // mkdtemp로 명시 주입(실물 concurrency-cap.json 미접촉).
 // ---------------------------------------------------------------------------
 test("runWatchOnce: value file swapped between runs -> watch.log cap segment follows it (production entry point wiring) (1/1)", () => {
-  const watchDir = tmpDir();
+  const watchDir = tmpWatchDir();
   const capDir = tmpDir();
   try {
     const capPath = writeCap(
@@ -324,13 +332,13 @@ test("runWatchOnce: value file swapped between runs -> watch.log cap segment fol
       /cap_status=OK cap_verdict=DECIDED cap_value=4 cap_source=/,
     );
   } finally {
-    fs.rmSync(watchDir, { recursive: true, force: true });
+    fs.rmSync(dirname(watchDir), { recursive: true, force: true });
     fs.rmSync(capDir, { recursive: true, force: true });
   }
 });
 
 test("runWatchOnce: value file missing -> watch.log cap segment reports CAP_READ_FAILED, and the other four axes still run (fail-closed, no crash) (1/1)", () => {
-  const watchDir = tmpDir();
+  const watchDir = tmpWatchDir();
   const capDir = tmpDir();
   try {
     const result = runWatchOnce({
@@ -360,13 +368,13 @@ test("runWatchOnce: value file missing -> watch.log cap segment reports CAP_READ
     const record = JSON.parse(fs.readFileSync(result.aliveRecordPath, "utf8"));
     assert.equal(record.verdict, "PROGRESSING");
   } finally {
-    fs.rmSync(watchDir, { recursive: true, force: true });
+    fs.rmSync(dirname(watchDir), { recursive: true, force: true });
     fs.rmSync(capDir, { recursive: true, force: true });
   }
 });
 
 test("runWatchOnce: default capPath (no override) reads the real committed concurrency-cap.json read-only and does not throw (1/1)", () => {
-  const watchDir = tmpDir();
+  const watchDir = tmpWatchDir();
   try {
     // HYK-510: 이 칸의 목적은 «실제 저장소에 커밋된 concurrency-cap.json 을 기본
     // capPath 로 읽는다» 이므로 repoRoot 는 실제 저장소(ROOT)로 둔다(커밋된 파일
@@ -384,7 +392,7 @@ test("runWatchOnce: default capPath (no override) reads the real committed concu
     assert.equal(result.capResult.status, "OK");
     assert.equal(typeof result.capResult.value, "number");
   } finally {
-    fs.rmSync(watchDir, { recursive: true, force: true });
+    fs.rmSync(dirname(watchDir), { recursive: true, force: true });
   }
 });
 

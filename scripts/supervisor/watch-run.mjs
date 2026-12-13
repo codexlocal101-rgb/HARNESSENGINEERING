@@ -788,17 +788,37 @@ function parseDetectorStdout(stdout) {
 // (watchDir 안, unconsumed-vanish-state.json 과 나란히 -- 같은 side-channel
 // 관례). ⛔이 파일은 감지기가 «자기 발신 기록»으로만 쓰며 판정 근거가
 // 아니다(orch-stall-detect.mjs 의 §0.1 정합 논증 주석 참조).
-function runDetector({ execFn, nodePath, detectorPath, repoRoot, watchDir }) {
+function runDetector({
+  execFn,
+  nodePath,
+  detectorPath,
+  repoRoot,
+  watchDir,
+  dispatchStartStorePath,
+}) {
   const noticeStateArgs = watchDir
     ? [
         "--unconsumed-notice-state",
         path.join(watchDir, "unconsumed-notice-state.json"),
       ]
     : [];
+  // ★HYK-510 2R 조각 a(판정 2322 §3-1): 좌석 시작 관측 저장소 경로 주입 인자 1개를 «그대로»
+  // 자식 감지기로 넘긴다. ⛔주지 않으면(undefined) argv 는 옛 모양과 정확히 같다.
+  const dispatchStartStoreArgs =
+    typeof dispatchStartStorePath === "string"
+      ? ["--dispatch-start-store", dispatchStartStorePath]
+      : [];
   try {
     const stdout = execFn(
       nodePath,
-      [detectorPath, "--repo-root", repoRoot, "--json", ...noticeStateArgs],
+      [
+        detectorPath,
+        "--repo-root",
+        repoRoot,
+        "--json",
+        ...noticeStateArgs,
+        ...dispatchStartStoreArgs,
+      ],
       {
         cwd: repoRoot,
       },
@@ -7042,9 +7062,6 @@ function runWatchOnceCore(params) {
   const {
     repoRoot,
     watchDir,
-    nodePath,
-    detectorPath,
-    execFn,
     now,
     maxLogLines,
     readFn,
@@ -7066,13 +7083,10 @@ function runWatchOnceCore(params) {
     resourceResidue = null,
   } = params;
   mkdirFn(watchDir, { recursive: true });
-  const detectorResult = runDetector({
-    execFn,
-    nodePath,
-    detectorPath,
-    repoRoot,
-    watchDir,
-  });
+  // HYK-510 2R 조각 a: eslint max-lines-per-function(80) 때문에 runDetector 가 읽는 필드
+  // (execFn · nodePath · detectorPath · repoRoot · watchDir · dispatchStartStorePath)는 여기서
+  // 구조분해하지 않고 params 째 넘긴다 -- runDetector 가 이름으로 골라 읽으므로 값·순서 무변.
+  const detectorResult = runDetector(params);
   const capResult = computeCapResult({ repoRoot, capPath, capReadFn });
   const {
     escalationDedupe,
@@ -7210,6 +7224,9 @@ export function runWatchOnce({
   // HYK-395-overstop-wire-1: 설정 파일 경로 재정의(시험 전용). 안 주면 저장소 안
   // scripts/supervisor/idle-overstop-config.json -- 문턱의 «한 곳».
   idleOverstopConfigPath,
+  // HYK-510 2R 조각 a(판정 2322 §3-1): 좌석 시작 관측 저장소 경로 주입 -- 생략하면(기존
+  // 호출자 전부) 자식 감지기 argv 는 옛 모양 그대로 · 저장소는 관제실 고정 경로.
+  dispatchStartStorePath,
 }) {
   const fsFns = resolveWatchOnceFsFns({
     readFn,
@@ -7245,6 +7262,7 @@ export function runWatchOnce({
     usageThreshold,
     anchorSeal,
     idleOverstopConfigPath,
+    dispatchStartStorePath,
   });
 }
 
@@ -7389,6 +7407,8 @@ if (invokedDirectly) {
   let wakeFakeExecFail = false;
   let wakeFakeExecFailSubmit = false;
   let wakeFakeTerminalListJson = null;
+  // HYK-510 2R 조각 a: 좌석 시작 관측 저장소 경로 주입(생략 = undefined = 옛 동작).
+  let dispatchStartStorePath;
   // HYK-342/HYK-249 §4 요구7: `--blocked-termination-harness-dir`을 생략
   //하면(기본값) 이 축은 아예 실행되지 않는다(admissionSweep/wake와 동일한
   // opt-in 관례 -- 기존 호출자·기존 시험은 회귀 0).
@@ -7426,6 +7446,11 @@ if (invokedDirectly) {
       wakeFakeExecFailSubmit = true;
     else if (argv[i] === "--wake-fake-terminal-list-json")
       wakeFakeTerminalListJson = argv[++i];
+    // HYK-510 2R 조각 a(판정 2322 §3-1): 경로 주입 인자 1개. 값이 없으면 "" -- 자식
+    // 감지기가 저장소 쓰기 실패(STORE_FAILED)로 겉에 드러낸다(관제실 경로로 조용히
+    // 떨어지지 않는다). 생략하면 undefined = 옛 동작.
+    else if (argv[i] === "--dispatch-start-store")
+      dispatchStartStorePath = argv[++i] ?? "";
   }
   if (!repoRoot || !watchDir) {
     console.error("usage: watch-run.mjs --repo-root <path> --watch-dir <path>");
@@ -7517,6 +7542,7 @@ if (invokedDirectly) {
     // HYK-255-s1-anchor-seal-1: 기본 꺼짐 -- --anchor-seal-remote 가 있을 때만 켜진다.
     // 이 인자들은 기본 ledgerDir 을 repoRoot/.harness 로 채워 준다(아래).
     anchorSeal: withAnchorSealDefaults(buildAnchorSealFromArgv(argv), repoRoot),
+    dispatchStartStorePath,
   });
   if (!noPartialCount) {
     // HYK-255-watch-wire-1 (coder-task.md §1 항2): 실패는 감시 로그 줄로

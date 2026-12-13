@@ -10,7 +10,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import {
   runPartialCountStep,
@@ -20,8 +20,13 @@ import { runReachOnce } from "./reach-report.mjs";
 
 const NOW = Date.parse("2026-08-14T12:00:00.000Z");
 
+// HYK-510 b-1: 이 시험의 tmpDir 은 전부 «감시 폴더(watchDir)» 다 -- 그 부모를 이 칸만의
+// 폴더로 둔다(부분 계수 · 아침 보고 판독이 감시 폴더의 부모에서 orca-direct-ledger.jsonl 등을
+// 읽어도 공용 임시 폴더의 남의 파일이 아니게). 정리는 칸 뒤 부모째(dirname(watchDir)).
 function tmpDir(prefix) {
-  return fs.mkdtempSync(join(tmpdir(), prefix));
+  const watchDir = join(fs.mkdtempSync(join(tmpdir(), prefix)), "watch");
+  fs.mkdirSync(watchDir);
+  return watchDir;
 }
 
 test("실제 경로: runPartialCountStep이 부분 계수 파일을 만들고(진짜 runPartialCountOnce 경유, 비-git 디렉터리라 분모는 UNKNOWN이어도 PARTIAL 배너는 실제로 찍힌다), runReachOnce가 그 내용을 UNKNOWN 대신 아침 보고에 편입한다", async () => {
@@ -60,7 +65,7 @@ test("실제 경로: runPartialCountStep이 부분 계수 파일을 만들고(�
     assert.ok(reach.reportText.includes("집계 성격: PARTIAL — 전수 아님"));
     assert.ok(!reach.reportText.includes("UNKNOWN — 부분 계수 보고 파일 없음"));
   } finally {
-    fs.rmSync(watchDir, { recursive: true, force: true });
+    fs.rmSync(dirname(watchDir), { recursive: true, force: true });
   }
 });
 
@@ -99,7 +104,7 @@ test("음성 시험: 부분 계수 수집이 실패하면(주입된 실패) ⓐ�
     });
     assert.ok(reach.reportText.includes("UNKNOWN — 부분 계수 보고 파일 없음"));
   } finally {
-    fs.rmSync(watchDir, { recursive: true, force: true });
+    fs.rmSync(dirname(watchDir), { recursive: true, force: true });
   }
 });
 
@@ -175,7 +180,7 @@ test("ORCH 정정 고정: 실제 생산 경로가 만든 부분 계수 파일에
     // 줄이라 이 좁은 검사에 걸리지 않고, ⓐ의 assert.ok 두 건이 독립적으로
     // 계속 부정문의 존재를 고정한다.
   } finally {
-    fs.rmSync(watchDir, { recursive: true, force: true });
+    fs.rmSync(dirname(watchDir), { recursive: true, force: true });
   }
 });
 
@@ -244,7 +249,7 @@ test("watch-run 통지: 전달 파일 대조의 ㄴ 후보·형식 오류가 바
       "ㄴ 후보 K가 바뀌었는데 통지가 안 생겼다",
     );
   } finally {
-    fs.rmSync(watchDir, { recursive: true, force: true });
+    fs.rmSync(dirname(watchDir), { recursive: true, force: true });
   }
 });
 
@@ -276,7 +281,7 @@ test("watch-run 통지: 전달 파일 읽기 실패가 있으면 통지 문면�
       text.includes("대응 없음(ㄴ 후보): 1건(전달 파일 읽기 실패로 불확실)"),
     );
   } finally {
-    fs.rmSync(watchDir, { recursive: true, force: true });
+    fs.rmSync(dirname(watchDir), { recursive: true, force: true });
   }
 });
 
@@ -307,7 +312,7 @@ test("watch-run 통지: relayResult가 없거나(미결선) known:false(폴더 �
     assert.equal(stepB.relayNotify.attempted, false);
     assert.equal(fs.existsSync(notifyDir), false);
   } finally {
-    fs.rmSync(watchDir, { recursive: true, force: true });
+    fs.rmSync(dirname(watchDir), { recursive: true, force: true });
   }
 });
 
@@ -376,7 +381,7 @@ test("경로 위생: partialCountOut 기본값은 호출자가 준 watchDir에�
         .includes("B"),
     );
   } finally {
-    fs.rmSync(watchDirA, { recursive: true, force: true });
-    fs.rmSync(watchDirB, { recursive: true, force: true });
+    fs.rmSync(dirname(watchDirA), { recursive: true, force: true });
+    fs.rmSync(dirname(watchDirB), { recursive: true, force: true });
   }
 });

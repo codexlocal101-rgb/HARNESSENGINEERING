@@ -4811,11 +4811,17 @@ function normalizeChildStdout(out, taskId) {
 // logFn을 통해 남는다(§2⑵, normalizeChildStdout/shadowLine이 그 계약을
 // 강제한다) -- 1R의 try/catch 이중 방어선(§3, 되돌림 변이 ⓒ의 대상) 구조
 // 자체는 바꾸지 않았다.
+//
+// HYK-419-autoauthor-shadow-2 (판정 1822 §4): `observationPoint` 는 «어느
+// 소비 순간에서 불렀는가» 표지다 -- 주면 CLI 인자 끝에 `--at=<값>` 한 개가
+// 더 붙고(CLI 가 그 줄 끝에 문 닫힘 사유를 덧붙인다), 안 주면(= 기존 DONE
+// 길 호출) 인자 목록이 이 판 이전과 바이트 같다.
 export function runRetireAuthorShadowObservation({
   role,
   harnessDir,
   taskId,
   doneAt,
+  observationPoint,
   execFileFn = execFileSync,
   logFn = console.log,
   timeoutMs = resolveShadowCliTimeoutMs(SHADOW_CLI_TIMEOUT_MS),
@@ -4825,9 +4831,12 @@ export function runRetireAuthorShadowObservation({
       dirname(fileURLToPath(new URL(import.meta.url))),
       "retirement-auto-author-shadow-cli.mjs",
     );
-    const args = harnessDir
+    const baseArgs = harnessDir
       ? [cliPath, role, taskId, harnessDir, doneAt]
       : [cliPath, role, taskId];
+    const args = observationPoint
+      ? [...baseArgs, `--at=${observationPoint}`]
+      : baseArgs;
     // killSignal: SIGKILL -- SIGTERM은 자식이 무시/트랩할 수 있어(예:
     // 정확히 이 결함이 되돌림 변이 ⓐ가 지우는 것 -- timeout 없이 걸리는
     // 자식) "멈추지 않는다"는 비타협을 SIGTERM 하나로는 끝까지 보장할 수
@@ -5068,6 +5077,22 @@ function runBlockedTerminationSideEffectsIfApplicable({
   now,
 }) {
   if (state !== "BLOCKED" && state !== "NEEDS_INPUT") return;
+
+  // HYK-419-autoauthor-shadow-2 (판정 1822 §4 · 1520 §2): «막힌 라운드» 를
+  // 그림자가 보게 하는 호출 자리 -- 이 정지 종결 길의 «가장 이른 소비
+  // 순간»이다. ★아래 봉투 보관·자리 반납보다 «먼저» 불러야 한다: 그 효과들이
+  // 끝나면 원장이 ACTIVE 가 아니게 되고(LEDGER_NOT_ACTIVE) 결과 아카이브가
+  // 생겨(RESULT_ARCHIVE_ALREADY_EXISTS) 문이 «구조적으로» 닫히기 때문이다
+  // (docs/HYK-419-wire-design.md §8 실측 표). 이 호출은 이 함수의 어떤 값도
+  // 바꾸지 않는다(관측만 · 자체 try/catch · 반환값 void). recordedAt 은
+  // 소비 시각(`now`)을 KST 초 단위 문면으로 넘긴다.
+  runRetireAuthorShadowObservation({
+    role,
+    harnessDir,
+    taskId,
+    doneAt: formatKstLike(new Date(now).getTime(), "00:00:00"),
+    observationPoint: "BLOCKED_TERMINATION",
+  });
 
   // ⚠️인자 순서가 runCompletionSideEffects의 동일 호출과 다르다(의도적 --
   // 동작은 완전히 같지만, envelope-archive-mutation.test.mjs/hyk241-task-

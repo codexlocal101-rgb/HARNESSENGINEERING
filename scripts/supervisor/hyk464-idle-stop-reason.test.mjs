@@ -734,7 +734,13 @@ test("watch-run buildLogLine: 세 새 필드(idleWorstWorktrees/idleParked*/idle
 // run.test.mjs의 기존 "HYK-185-seat-idle-1" 시험과 같은 층위).
 // ---------------------------------------------------------------------------
 test("end-to-end: 감지기 stdout의 seatIdle.{worstWorktreePaths,parkedCount,parkedWorktreePaths,parkedReasonIds,stopReasonsStatus}가 watch.log와 last-run.json 모두에 닿는다", () => {
-  const watchDir = mkdtempSync(join(tmpdir(), "hyk464-idle-stop-e2e-"));
+  // HYK-510 b-1: watchDir 의 부모(dirname)를 이 칸만의 폴더로(공용 임시 폴더의 남의
+  // stop-reasons.json · admission-ledger.json 을 읽지 않게). 정리는 부모째.
+  const watchDir = join(
+    mkdtempSync(join(tmpdir(), "hyk464-idle-stop-e2e-")),
+    "watch",
+  );
+  mkdirSync(watchDir);
   try {
     const result = runWatchOnce({
       repoRoot: SYNTHETIC_ROOT,
@@ -787,7 +793,7 @@ test("end-to-end: 감지기 stdout의 seatIdle.{worstWorktreePaths,parkedCount,p
       "SEAT_IDLE_STOP_REASONS_PRESENT",
     );
   } finally {
-    rmSync(watchDir, { recursive: true, force: true });
+    rmSync(dirname(watchDir), { recursive: true, force: true });
   }
 });
 

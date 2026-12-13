@@ -6,7 +6,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { execFileSync } from "node:child_process";
 import { runWatchOnce } from "./watch-run.mjs";
@@ -54,8 +54,15 @@ test("HYK-510: 합성 repoRoot 의 .harness/aborts 만 중단 종결 축에 보�
 });
 const NOW_MS = Date.parse("2026-08-05T00:00:00+09:00");
 
+// HYK-510 b-1: watchDir 의 부모(dirname)를 이 칸만의 폴더로(공용 임시 폴더의 남의
+// 통제 파일을 읽지 않게). 정리는 칸 뒤 부모째.
 function tmpWatchDir() {
-  return fs.mkdtempSync(join(tmpdir(), "nc-watch-run-reach-"));
+  const watchDir = join(
+    fs.mkdtempSync(join(tmpdir(), "nc-watch-run-reach-")),
+    "watch",
+  );
+  fs.mkdirSync(watchDir);
+  return watchDir;
 }
 
 function idleAbandonedExec() {
@@ -95,7 +102,7 @@ test("notifyDir supplied: a run whose detector output is anomalous writes a noti
       /좌석 유휴 방치/,
     );
   } finally {
-    fs.rmSync(watchDir, { recursive: true, force: true });
+    fs.rmSync(dirname(watchDir), { recursive: true, force: true });
   }
 });
 
@@ -151,7 +158,7 @@ test("HYK-240 §4c 실증: a synthetic binding-axis MISMATCH surfaces in the mor
       "sanity: binding axis must actually be registered in AXES",
     );
   } finally {
-    fs.rmSync(watchDir, { recursive: true, force: true });
+    fs.rmSync(dirname(watchDir), { recursive: true, force: true });
   }
 });
 
@@ -167,7 +174,7 @@ test("notifyDir omitted (default): reach step is skipped entirely -- no morning-
     assert.equal(result.reachResult.notRun, true);
     assert.equal(fs.existsSync(join(watchDir, "morning-report.md")), false);
   } finally {
-    fs.rmSync(watchDir, { recursive: true, force: true });
+    fs.rmSync(dirname(watchDir), { recursive: true, force: true });
   }
 });
 
@@ -203,7 +210,7 @@ test("HYK-198-capwire-2 §2: an unreadable concurrency-cap.json surfaces in the 
     const noticeText = fs.readFileSync(result.reachResult.noticePath, "utf8");
     assert.match(noticeText, /동시 실행 상한 읽기 실패/);
   } finally {
-    fs.rmSync(watchDir, { recursive: true, force: true });
+    fs.rmSync(dirname(watchDir), { recursive: true, force: true });
   }
 });
 
@@ -248,7 +255,7 @@ test("HYK-198-capwire-2 §2-4: a healthy cap read (verdict=DECIDED) never appear
       ),
     );
   } finally {
-    fs.rmSync(watchDir, { recursive: true, force: true });
+    fs.rmSync(dirname(watchDir), { recursive: true, force: true });
   }
 });
 
@@ -279,6 +286,6 @@ test("reach step failure (unwritable notifyDir) does not throw and does not stop
       "last-run.json must still exist despite reach failure",
     );
   } finally {
-    fs.rmSync(watchDir, { recursive: true, force: true });
+    fs.rmSync(dirname(watchDir), { recursive: true, force: true });
   }
 });

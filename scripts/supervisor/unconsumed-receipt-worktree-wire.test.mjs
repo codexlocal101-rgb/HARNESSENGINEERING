@@ -45,6 +45,7 @@ import {
   writeFileSync,
   mkdirSync,
   readFileSync,
+  existsSync,
   utimesSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -65,6 +66,15 @@ const ROOT = repoRoot();
 
 function tmpDir(prefix) {
   return mkdtempSync(join(tmpdir(), prefix));
+}
+
+// HYK-510 b-1: watchDir 의 부모(dirname)를 이 칸만의 폴더로 -- 감시 폴더의 부모에서 통제
+// 파일(stop-reasons.json · admission-ledger.json 등)을 읽는 자식 감지기가 공용 임시 폴더의
+// 남의 파일을 읽지 않게 한다. 정리는 칸 뒤 부모째.
+function privateWatchDir(prefix) {
+  const watchDir = join(tmpDir(prefix), "watch");
+  mkdirSync(watchDir);
+  return watchDir;
 }
 
 function git(cwd, args, env) {
@@ -197,11 +207,14 @@ function makeConsumedWorktree(mainDir, label) {
 // spawn으로 orch-stall-detect.mjs를 실행한다. detectorPath만 이 저장소의
 // 실물 경로로 명시한다(파일 헤더 "정직 기재" 참조 -- mainDir이 합성
 // 저장소라 CLI의 기본 계산이 통하지 않는다).
-function runWatchRun(mainDir, watchDir) {
+function runWatchRun(mainDir, watchDir, detectorPath = DETECTOR_PATH) {
   return runWatchOnce({
     repoRoot: mainDir,
     watchDir,
-    detectorPath: DETECTOR_PATH,
+    detectorPath,
+    // HYK-510 2R 조각 a(판정 2322 §3-1): 자식 감지기의 좌석 시작 관측 저장소를 이 칸의
+    // 합성 watchDir 로 돌린다 -- 관제실 `watch/dispatch-start-observations.json` 접촉 0.
+    dispatchStartStorePath: join(watchDir, "dispatch-start-observations.json"),
   });
 }
 
@@ -248,11 +261,11 @@ function withMainWorktreeRepo(prefix, fn) {
 }
 
 function withWatchDir(prefix, fn) {
-  const watchDir = tmpDir(prefix);
+  const watchDir = privateWatchDir(prefix);
   try {
     return fn(watchDir);
   } finally {
-    rmSync(watchDir, { recursive: true, force: true });
+    rmSync(dirname(watchDir), { recursive: true, force: true });
   }
 }
 
@@ -433,7 +446,7 @@ test("HYK-328-receipt-name-1: 미소비 의심 없음(CONSUMED) -- unconsumedWor
 // 자신은 여전히 프로덕션 코드 그대로 실행된다).
 // ---------------------------------------------------------------------------
 test("HYK-328-receipt-name-1: 감지기 stdout 파싱 실패 -> emptyDetectorFields 기본 모양에도 unconsumedWorktreePath/unconsumedWorstWorktrees가 null로 존재한다 (1/1)", () => {
-  const watchDir = tmpDir("hyk328-parsefail-watch-");
+  const watchDir = privateWatchDir("hyk328-parsefail-watch-");
   try {
     runWatchOnce({
       repoRoot: "C:/wt",
@@ -444,7 +457,7 @@ test("HYK-328-receipt-name-1: 감지기 stdout 파싱 실패 -> emptyDetectorFie
     assert.equal(record.unconsumedWorktreePath, null);
     assert.equal(record.unconsumedWorstWorktrees, null);
   } finally {
-    rmSync(watchDir, { recursive: true, force: true });
+    rmSync(dirname(watchDir), { recursive: true, force: true });
   }
 });
 
@@ -459,7 +472,9 @@ test("HYK-328-receipt-name-1: 감지기 stdout 파싱 실패 -> emptyDetectorFie
 // 보장"의 살아있는 저장소 실측).
 // ---------------------------------------------------------------------------
 test("★CLI 배선 실측: node watch-run.mjs --repo-root <이 저장소> 를 실제 프로세스로 실행해도 죽지 않고, last-run.json에 unconsumedWorktreePath/unconsumedWorstWorktrees 키가 존재한다 (1/1)", () => {
-  const watchDir = tmpDir("hyk328-cli-live-watch-");
+  // HYK-510 b-1: «살아있는 저장소 실측»(ROOT 를 감시 대상으로 하는 것)은 의도된 실물 대조라
+  // 그대로 두고(판정 2322 §3-2), 감시 폴더(watchDir)만 전용 부모 아래로 옮긴다.
+  const watchDir = privateWatchDir("hyk328-cli-live-watch-");
   try {
     const r = spawnSync(
       "node",
@@ -471,6 +486,10 @@ test("★CLI 배선 실측: node watch-run.mjs --repo-root <이 저장소> 를 �
         watchDir,
         "--no-reach",
         "--no-partial-count",
+        // HYK-510 2R 조각 a(판정 2322 §3-1): 이 칸의 자식은 이 저장소(ROOT)의 «실제 워크트리들»을
+        // 열거해 관제실 관측 파일에 관측을 이어붙였다 -- 합성 경로를 주입해 돌린다(단언 무변).
+        "--dispatch-start-store",
+        join(watchDir, "dispatch-start-observations.json"),
       ],
       { encoding: "utf8" },
     );
@@ -480,7 +499,106 @@ test("★CLI 배선 실측: node watch-run.mjs --repo-root <이 저장소> 를 �
     const record = readLastRun(watchDir);
     assert.ok("unconsumedWorktreePath" in record);
     assert.ok("unconsumedWorstWorktrees" in record);
+    // HYK-510-inject-cells-1(b-1 검토 P2-1): 위 `--dispatch-start-store` 주입을 가르는 단언(덧붙임).
+    // 자식 감지기가 관측 파일을 «쓰는» 것은 열거한 워크트리에 활성 배달이 있어 start 축이 JUDGED 로
+    // 판정될 때뿐이다 -- 그때는 주입한 합성 경로에 파일이 있고 키가 1개 이상이어야 한다(주입을 빼면
+    // 관제실 경로로 새고, 값을 바꾸면 다른 경로에 쓰여 여기가 빨개진다). 워크트리가 하나뿐인 단일
+    // 체크아웃(CI · 활성 배달 0 -> start 축 NOT_APPLICABLE · 관측 파일 없음)에서는 이 단언이 비어 있다.
+    if (record.startStatus === "DISPATCH_START_JUDGED") {
+      assertSyntheticStoreWritten(
+        join(watchDir, "dispatch-start-observations.json"),
+      );
+    }
   } finally {
-    rmSync(watchDir, { recursive: true, force: true });
+    rmSync(dirname(watchDir), { recursive: true, force: true });
   }
+});
+
+// ---------------------------------------------------------------------------
+// HYK-510 b-1 ⓓ(S5 · S6) -- «주입이 있다» 를 가르는 칸. 조각 a 가 넣은 합성 관측 경로 주입
+// (`--dispatch-start-store <합성 경로>`)은 빼도 위 칸들이 전부 초록이다(빼면 자식 감지기가
+// 관제실 `watch/dispatch-start-observations.json` 에 쓸 뿐 · 이 칸들의 단언은 그 파일을 안 본다).
+// 진짜 감지기가 관측 파일을 쓰는 것은 «좌석이 살아 있을 때» 뿐이라(진짜 orca 조회) 좌석 없는
+// CI 에서는 파일이 안 생긴다 -- 그래서 이 칸들은 «가짜 감지기»(임시 폴더에 쓴 스크립트)가
+// 받은 `--dispatch-start-store` 경로에 관측 1건을 쓰게 해, 주입이 자식 argv 까지 닿았는지만
+// 값으로 본다. 인자가 안 닿으면 가짜 감지기는 아무 데도 쓰지 않는다(관제실 경로로 안 떨어진다).
+// ⚠️못 보는 것: 진짜 감지기가 좌석을 관측해 관측 파일에 «쓰는» 동작(조각 a 의
+// dispatch-start-wire 시험 몫).
+// ---------------------------------------------------------------------------
+const FAKE_DETECTOR_SOURCE = [
+  'import fs from "node:fs";',
+  "const argv = process.argv.slice(2);",
+  'const at = argv.lastIndexOf("--dispatch-start-store");',
+  'if (at >= 0 && typeof argv[at + 1] === "string" && argv[at + 1] !== "") {',
+  "  fs.writeFileSync(",
+  "    argv[at + 1],",
+  '    JSON.stringify({ "synthetic-key": { dispatchId: ".harness/coder-task.md", observations: [{ observedAtMs: 1, lastOutputAt: 1 }] } }),',
+  "  );",
+  "}",
+  'console.log(JSON.stringify({ verdict: "PROGRESSING", reasonCode: "OK" }));',
+].join("\n");
+
+function assertSyntheticStoreWritten(storePath) {
+  assert.equal(
+    existsSync(storePath),
+    true,
+    `합성 관측 파일이 생기지 않았다: ${storePath}`,
+  );
+  const keys = Object.keys(JSON.parse(readFileSync(storePath, "utf8")));
+  assert.ok(keys.length >= 1, `합성 관측 파일에 키가 없다: ${keys.length}`);
+}
+
+test("HYK-510 b-1 ⓓ S6(runWatchRun 도우미 주입): 이 파일의 도우미 runWatchRun 이 합성 watchDir 안 경로를 자식 감지기에 넘기면 그 경로에 관측 파일이 생기고 키가 1개 이상이다 (1/1)", () => {
+  withWatchDir("hyk510b1-run-store-", (watchDir) => {
+    const detectorDir = tmpDir("hyk510b1-fake-detector-");
+    const mainDir = tmpDir("hyk510b1-run-main-");
+    try {
+      const detectorPath = join(detectorDir, "fake-detector.mjs");
+      writeFileSync(detectorPath, FAKE_DETECTOR_SOURCE, "utf8");
+      runWatchRun(mainDir, watchDir, detectorPath);
+      assertSyntheticStoreWritten(
+        join(watchDir, "dispatch-start-observations.json"),
+      );
+    } finally {
+      rmSync(detectorDir, { recursive: true, force: true });
+      rmSync(mainDir, { recursive: true, force: true });
+    }
+  });
+});
+
+test("HYK-510 b-1 ⓓ S5(watch-run CLI 인자): node watch-run.mjs --dispatch-start-store <합성 경로> 를 합성 저장소(가짜 감지기)로 실제 프로세스 실행하면 그 경로에 관측 파일이 생기고 키가 1개 이상이다 (1/1)", () => {
+  withWatchDir("hyk510b1-cli-store-", (watchDir) => {
+    const repo = tmpDir("hyk510b1-cli-repo-");
+    try {
+      // watch-run CLI 는 감지기 경로를 `<repoRoot>/scripts/supervisor/orch-stall-detect.mjs` 로
+      // 고정 계산한다(머리 «정직 기재») -- 합성 저장소의 그 자리에 가짜 감지기를 둔다.
+      mkdirSync(join(repo, "scripts", "supervisor"), { recursive: true });
+      writeFileSync(
+        join(repo, "scripts", "supervisor", "orch-stall-detect.mjs"),
+        FAKE_DETECTOR_SOURCE,
+        "utf8",
+      );
+      mkdirSync(join(repo, ".harness"));
+      const store = join(watchDir, "dispatch-start-observations.json");
+      const r = spawnSync(
+        "node",
+        [
+          WATCH_RUN_PATH,
+          "--repo-root",
+          repo,
+          "--watch-dir",
+          watchDir,
+          "--no-reach",
+          "--no-partial-count",
+          "--dispatch-start-store",
+          store,
+        ],
+        { encoding: "utf8" },
+      );
+      assert.equal(r.status, 0, r.stderr);
+      assertSyntheticStoreWritten(store);
+    } finally {
+      rmSync(repo, { recursive: true, force: true });
+    }
+  });
 });

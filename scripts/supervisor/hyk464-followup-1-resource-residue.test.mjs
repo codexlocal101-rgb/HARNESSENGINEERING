@@ -17,7 +17,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import {
   runWatchOnce,
@@ -63,8 +63,15 @@ test("HYK-510: 합성 repoRoot 의 .harness/aborts 만 중단 종결 축에 보�
 });
 const NOW_MS = Date.parse("2026-09-16T20:00:00+09:00");
 
+// HYK-510 b-1: watchDir 의 부모(dirname)를 이 칸만의 폴더로(공용 임시 폴더의 남의
+// 통제 파일을 읽지 않게). 정리는 칸 뒤 부모째.
 function tmpWatchDir() {
-  return fs.mkdtempSync(join(tmpdir(), "nc-watch-run-residue-"));
+  const watchDir = join(
+    fs.mkdtempSync(join(tmpdir(), "nc-watch-run-residue-")),
+    "watch",
+  );
+  fs.mkdirSync(watchDir);
+  return watchDir;
 }
 function progressingExec() {
   return JSON.stringify({ verdict: "PROGRESSING", reasonCode: "OK" });
@@ -262,7 +269,7 @@ test("HYK-464-followup-1 축C 회귀 0: resourceResidue를 opt-in으로 주지 �
     });
     assert.equal(result.line.includes("residue_"), false);
   } finally {
-    fs.rmSync(watchDir, { recursive: true, force: true });
+    fs.rmSync(dirname(watchDir), { recursive: true, force: true });
   }
 });
 
@@ -325,7 +332,7 @@ test("opt-in: resourceResidue를 주면 실제 runWatchOnce 진입점을 통해�
     );
     assert.match(result.line, /residue_node_status=OK residue_node=1/);
   } finally {
-    fs.rmSync(watchDir, { recursive: true, force: true });
+    fs.rmSync(dirname(watchDir), { recursive: true, force: true });
     fs.rmSync(registryDir, { recursive: true, force: true });
   }
 });
@@ -362,7 +369,7 @@ test("opt-in: 잔재가 하나도 없으면 세 값 다 0/OK로 조용하다(거
     );
     assert.match(result.line, /residue_node_status=OK residue_node=0/);
   } finally {
-    fs.rmSync(watchDir, { recursive: true, force: true });
+    fs.rmSync(dirname(watchDir), { recursive: true, force: true });
     fs.rmSync(registryDir, { recursive: true, force: true });
   }
 });
@@ -388,7 +395,7 @@ test("opt-in: registryPath를 안 주면 idle-seat 축은 UNDETERMINED로 보고
     assert.match(result.line, /residue_worktree_no_reason=1/);
     assert.match(result.line, /residue_node_status=OK residue_node=0/);
   } finally {
-    fs.rmSync(watchDir, { recursive: true, force: true });
+    fs.rmSync(dirname(watchDir), { recursive: true, force: true });
   }
 });
 

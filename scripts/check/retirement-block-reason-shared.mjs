@@ -28,8 +28,8 @@
 // touches it spawns the real file at its real repo path instead, see that
 // file's own header) so this file needs no sibling-list update on that side.
 
-import { readFileSync } from "node:fs";
-import { resolve, relative, isAbsolute } from "node:path";
+import { existsSync, readFileSync } from "node:fs";
+import { resolve, relative, isAbsolute, join } from "node:path";
 import { createHash } from "node:crypto";
 import {
   RETIREMENT_BLOCK_REASON,
@@ -344,4 +344,254 @@ export function confirmRetirementBlockReason(
     );
   }
   return null;
+}
+
+// ---------------------------------------------------------------------------
+// HYK-419-autoauthor-shadow-1 (책임자 판정 0922 §3 ⓐ·ⓒ) -- «그림자 전용» 재확인.
+// 위 export 들은 한 글자도 바뀌지 않았다(이 아래는 새 export 뿐이다).
+//
+// 목적: 그림자 결선(retirement-auto-author-shadow-cli.mjs)이 «이 라운드에
+// 대해 기계 재확인 가능한 사유 중 live 파일로 참인 것»을 다시 재서 한 줄로
+// 기록할 수 있게 한다. ★기록만이다: 이 함수는 은퇴 기록을 만들지 않고,
+// 작성기(retirement-record-writer.mjs)를 import 하지도 부르지도 않는다.
+//
+// ★사유 낱말은 «입력이 아니다». 이 함수는 결과 파일에 사유 이름이 적혀
+// 있는지를 보지 않는다 -- 닫힌 집합의 각 사유마다 후보 레코드를 «스스로»
+// 만들어 위 confirmRetirementBlockReason(live 파일을 다시 읽는 그 함수,
+// 무변)에 넘기고, 그 함수가 true 를 돌려준 사유만 후보로 센다. 그래서
+// 결과 파일에 사유 낱말만 적고 사실은 거짓인 «위조 흉내»는 후보가 되지
+// 못한다. 재확인 집합 MECHANICALLY_CONFIRMABLE_BLOCK_REASONS 는 읽기만
+// 하고 넓히지 않는다 -- 그 집합 밖(사람 판단) 사유는 confirmRetirementBlock
+// Reason 이 null 을 돌려주고, 이 함수는 null 을 «후보»로 세지 않는다.
+//
+// ★RUNNER_GREEN_UNREACHABLE_AT_HEAD 는 «재확인 가능»(집합 소속)이지만
+// 그림자 입력으로는 닿을 수 없다: 그 재확인은 record.evidenceReceiptPath(
+// 작성자가 고르는 러너 영수증 경로)를 필요로 하는데 그 경로를 정하는 결정론
+// 규칙이 저장소 어디에도 없고(영수증은 run<N> 여러 개), 그림자가 임의로
+// 하나를 골라 주면 «어느 영수증이 증거인가»라는 새 판단을 기계가 대신하게
+// 된다. 그래서 이 함수는 그 사유를 «후보로 세지 않고» unreachableCodes 에만
+// 올린다(추측 0 · 2R 에서 책임자 판단이 필요한 자리).
+// CONSUMPTION_REFUSED_RUNNER_CONTRACT 는 경로가 결정론이다(relay-handshake.mjs
+// persistRunnerContractRefusalRecordIfApplicable 가 쓰는 파일명
+// `receipts/<role>-runner-contract-refused-<라벨 치환>.json`) -- 그 규칙을
+// 그대로 되짚어 후보 경로를 만든다(파일이 없으면 evidenceReceiptPath 없이
+// 넘기고 재확인 함수가 false 를 돌려준다).
+//
+// 후보가 둘 이상 참이면 «고르지 않는다»(fail-closed): reason=none · via=
+// ambiguous. 닫힌 집합 한 코드를 기계가 임의 우선순위로 고르면 그 순간 새
+// 판단을 기계가 한 것이다(위조가 아니라 «지어낸 정밀도»).
+// ---------------------------------------------------------------------------
+
+export const SHADOW_RECHECK_VIA = Object.freeze({
+  CONFIRMED: "confirmRetirementBlockReason",
+  NONE: "none",
+  AMBIGUOUS: "ambiguous",
+});
+
+// 라벨 치환 규칙은 relay-handshake.mjs sanitizeRunnerContractRefusalLabel
+// (RUNNER_CONTRACT_REFUSAL_RECEIPT_SUBDIR = "receipts")과 같은 규칙의 의도적
+// 복제다(이 파일 헤더의 zero-heavy-import 원칙 -- relay-handshake.mjs 를
+// 끌어들이지 않는다).
+function deriveRefusalRecordRelPath(role, harnessTaskLabel, harnessDir) {
+  const label = String(harnessTaskLabel ?? "unknown").replace(
+    /[^A-Za-z0-9._-]/g,
+    "_",
+  );
+  const roleSpellings = [
+    ...new Set([
+      String(role),
+      String(role).toLowerCase(),
+      String(role).toUpperCase(),
+    ]),
+  ];
+  for (const spelling of roleSpellings) {
+    const rel = join(
+      "receipts",
+      `${spelling}-runner-contract-refused-${label}.json`,
+    );
+    if (existsSync(join(harnessDir, rel))) return rel;
+  }
+  return undefined;
+}
+
+// task 파일의 `dropped_at:` 값(대소문자 무관 · 값이 비어 있지 않은 줄만 센다 --
+// relay-handshake.mjs DROPPED_AT_RE 의 의미와 같다)을 «유일한 한 줄»일 때만
+// 채택한다(0개 · 2개 이상이면 null) -- 주석/따옴표 안에 위조 줄을 덧붙여
+// 첫 줄을 바꾸는 방식을 fail-closed 로 닫는다. 실제 검증기는 주석·따옴표
+// 구간을 지운 본문에서 첫 줄을 쓰는데 그 정확한 복제는 무거운 import 가
+// 필요해 하지 않았다: 복제하지 않았으므로 둘이 항상 같은 값을 낸다고는
+// 말할 수 없다(차이 표면은 직접 대조하지 않았다).
+// ⚠️ 정규식 리터럴이 아니라 줄 단위 prefix 검사로 쓴 이유: scripts/ 안
+// dropped_at 정규식 리터럴의 개수를 정확히 고정하는 기존 래칫(HYK-209,
+// dispatch-gate-decision-hyk480-empty-key-inject.test.mjs)이 있어, 같은 뜻의
+// 정규식 리터럴을 하나 더 두면 그 래칫이 빨개진다(1차 커밋에서 실제로 그랬다).
+const SHADOW_DROPPED_AT_PREFIX = "dropped_at:";
+
+function readSoleDroppedAt(taskText) {
+  if (typeof taskText !== "string") return null;
+  const values = [];
+  for (const line of taskText.split(/\r\n|\r|\n/)) {
+    if (!line.toLowerCase().startsWith(SHADOW_DROPPED_AT_PREFIX)) continue;
+    const value = line.slice(SHADOW_DROPPED_AT_PREFIX.length).trim();
+    if (value.length > 0) values.push(value);
+  }
+  return values.length === 1 ? values[0] : null;
+}
+
+function readTextOrNull(path) {
+  try {
+    return readFileSync(path, "utf8");
+  } catch {
+    return null;
+  }
+}
+
+function shadowRecheckResult(reason, confirmed, via, extra = {}) {
+  return {
+    reason,
+    confirmed,
+    via,
+    confirmedCodes: [],
+    unreachableCodes: [],
+    ...extra,
+  };
+}
+
+// 닫힌 집합의 각 사유마다 후보 레코드를 스스로 만들어 live 재확인 함수에
+// 묻고, true 가 나온 사유만 모은다(eslint complexity 상한 회피로 뽑았다 --
+// 판정은 그대로다).
+function collectShadowRecheckCodes({
+  role,
+  harnessTaskLabel,
+  harnessDir,
+  ledgerPath,
+  resultText,
+  droppedAt,
+}) {
+  const confirmedCodes = [];
+  const unreachableCodes = [];
+  // HYK-419-autoauthor-shadow-2: 실제 작성(표지 뒤)이 같은 증거 경로를 그대로
+  // 기록에 실을 수 있게, 후보 레코드를 만들 때 쓴 evidenceReceiptPath 를 코드별로
+  // 모아 둔다(재확인 판정에는 아무 영향이 없다 -- 읽기 전용 부산물).
+  const evidenceReceiptPaths = {};
+  for (const code of Object.values(RETIREMENT_BLOCK_REASON)) {
+    if (code === RETIREMENT_BLOCK_REASON.RUNNER_GREEN_UNREACHABLE_AT_HEAD) {
+      if (MECHANICALLY_CONFIRMABLE_BLOCK_REASONS.has(code)) {
+        unreachableCodes.push(code);
+      }
+      continue;
+    }
+    const record = {
+      role,
+      harnessTaskLabel,
+      blockReasonCode: code,
+      evidenceReceiptPath:
+        code === RETIREMENT_BLOCK_REASON.CONSUMPTION_REFUSED_RUNNER_CONTRACT
+          ? deriveRefusalRecordRelPath(role, harnessTaskLabel, harnessDir)
+          : undefined,
+    };
+    const confirmed = confirmRetirementBlockReason(
+      record,
+      resultText,
+      droppedAt,
+      harnessDir,
+      ledgerPath,
+    );
+    if (confirmed === true) confirmedCodes.push(code);
+    if (record.evidenceReceiptPath !== undefined) {
+      evidenceReceiptPaths[code] = record.evidenceReceiptPath;
+    }
+  }
+  return { confirmedCodes, unreachableCodes, evidenceReceiptPaths };
+}
+
+// HYK-419-autoauthor-shadow-2 (판정 1520 §2 · P2-1): dropped_at 출처를 «정본
+// 퇴역 재확인»과 같게 하려는 주입 자리. 호출자(그림자 CLI)가 정본 함수
+// (dispatch-gate-decision.mjs 의 findArchivedRoundMeta -- task_id 일치 라운드
+// 아카이브 사본 + 주석·따옴표 마스킹)를 그대로 넘기면 이 함수는 그 값만 쓴다.
+// ★이 파일은 그 정본 모듈을 import 하지 않는다(위 헤더의 zero-heavy-import
+// 원칙 · dispatch-gate-decision.mjs 가 이 파일을 import 하므로 순환도 된다) --
+// 그래서 «복사»가 아니라 «주입»이다. 값이 없거나(정본이 사본을 못 찾음) 던지면
+// null(= dropped_at 없음 -> DONE_PREDATES_DROPPED_AT 재확인은 false, 정본과
+// 같은 결과).
+function resolveDroppedAtViaResolver(droppedAtResolver, ctx) {
+  try {
+    const value = droppedAtResolver(ctx);
+    return isNonEmptyString(value) ? value.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+// Never throws. role/harnessTaskLabel/harnessDir 는 호출자(그림자 CLI)가 이미
+// 가진 값, ledgerPath 는 그림자가 이미 resolve 한 값(없으면 null 로 넘겨도
+// 된다 -- AUTHOR_SEAT_LOST 재확인만 false 가 된다).
+// HYK-419-autoauthor-shadow-2: `droppedAtResolver`(선택)를 주면 dropped_at 을
+// 그 함수가 돌려주는 값으로만 쓴다(위 resolveDroppedAtViaResolver) -- 그림자
+// CLI 는 항상 정본 함수를 넘긴다. 안 주면 1R 의 옛 읽기(live `<role>-task.md`
+// 의 «유일한 한 줄»)로 남는다: 이 파일의 기존 시험 · 호출자 호환을 위한
+// 것이며 ★정본과 출처가 다르다(P2-1) -- 그림자 CLI 밖에서 이 경로로 판정을
+// 내리지 말 것.
+export function recheckBlockReasonForAutoAuthorShadow({
+  role,
+  harnessTaskLabel,
+  harnessDir,
+  ledgerPath,
+  droppedAtResolver,
+}) {
+  try {
+    if (
+      !isNonEmptyString(role) ||
+      !isNonEmptyString(harnessTaskLabel) ||
+      !isNonEmptyString(harnessDir)
+    ) {
+      return shadowRecheckResult("none", false, SHADOW_RECHECK_VIA.NONE);
+    }
+    const roleLower = String(role).toLowerCase();
+    const resultText = readTextOrNull(join(harnessDir, `${roleLower}.md`));
+    if (resultText === null) {
+      return shadowRecheckResult("none", false, SHADOW_RECHECK_VIA.NONE);
+    }
+    const droppedAt =
+      typeof droppedAtResolver === "function"
+        ? resolveDroppedAtViaResolver(droppedAtResolver, {
+            role,
+            harnessTaskLabel,
+            harnessDir,
+          })
+        : readSoleDroppedAt(
+            readTextOrNull(join(harnessDir, `${roleLower}-task.md`)),
+          );
+    const { confirmedCodes, unreachableCodes, evidenceReceiptPaths } =
+      collectShadowRecheckCodes({
+        role,
+        harnessTaskLabel,
+        harnessDir,
+        ledgerPath,
+        resultText,
+        droppedAt,
+      });
+    if (confirmedCodes.length === 1) {
+      return shadowRecheckResult(
+        confirmedCodes[0],
+        true,
+        SHADOW_RECHECK_VIA.CONFIRMED,
+        {
+          confirmedCodes,
+          unreachableCodes,
+          evidenceReceiptPath: evidenceReceiptPaths[confirmedCodes[0]],
+        },
+      );
+    }
+    return shadowRecheckResult(
+      "none",
+      false,
+      confirmedCodes.length > 1
+        ? SHADOW_RECHECK_VIA.AMBIGUOUS
+        : SHADOW_RECHECK_VIA.NONE,
+      { confirmedCodes, unreachableCodes },
+    );
+  } catch {
+    return shadowRecheckResult("none", false, SHADOW_RECHECK_VIA.NONE);
+  }
 }

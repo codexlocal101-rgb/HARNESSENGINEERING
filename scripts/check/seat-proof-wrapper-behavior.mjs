@@ -121,6 +121,13 @@ export function runWrapperBehavior(
     writeFileSync(dsShowPath, "{}", "utf8");
     writeFileSync(tsShowPath, "{}", "utf8");
 
+    // HYK-510 b-1 ⓔ(판정 0120 §2): 후보 함수 본문은 `$env:TEMP` 아래 고정 이름
+    // (`hyk299-seatproof-$Task-*.json` -- fixture 문면이라 바꾸면 FIXED_FUNCTION_TEXT 지문이
+    // 깨진다)에 쓴다. 자식 pwsh 에 TEMP/TMP(유닉스 TMPDIR 포함)를 칸마다 새 합성 폴더로 줘서
+    // 그 파일이 공용 임시 폴더에 쌓이지 않게 한다 -- 폴더는 `dir` 안이라 아래 finally 가 같이 지운다.
+    const childTemp = join(dir, "child-temp");
+    mkdirSync(childTemp);
+
     const harnessPath = join(dir, "harness.ps1");
     // Sets exactly the free variables the nine bypass forms (and the
     // canonical body) reference, then defines the candidate function and
@@ -157,7 +164,15 @@ export function runWrapperBehavior(
       stdout = execFileSync(
         exe,
         ["-NoProfile", "-ExecutionPolicy", "Bypass", "-File", harnessPath],
-        { encoding: "utf8" },
+        {
+          encoding: "utf8",
+          env: {
+            ...process.env,
+            TEMP: childTemp,
+            TMP: childTemp,
+            TMPDIR: childTemp,
+          },
+        },
       );
     } catch (err) {
       stdout = err.stdout ?? "";

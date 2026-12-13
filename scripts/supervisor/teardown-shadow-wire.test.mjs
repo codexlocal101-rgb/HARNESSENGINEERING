@@ -38,7 +38,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import {
   runWatchOnce,
@@ -94,8 +94,15 @@ const SHA_HEAD = "1".repeat(40);
 const SHA_HEAD_OTHER = "2".repeat(40);
 const SHA_REMOTE = "3".repeat(40);
 
+// HYK-510 b-1: watchDir 의 부모(dirname)를 이 칸만의 폴더로(공용 임시 폴더의 남의
+// 통제 파일을 읽지 않게). 정리는 칸 뒤 부모째.
 function tmpWatchDir() {
-  return fs.mkdtempSync(join(tmpdir(), "nc-watch-run-teardown-shadow-"));
+  const watchDir = join(
+    fs.mkdtempSync(join(tmpdir(), "nc-watch-run-teardown-shadow-")),
+    "watch",
+  );
+  fs.mkdirSync(watchDir);
+  return watchDir;
 }
 function tmpNotifyDir() {
   return fs.mkdtempSync(join(tmpdir(), "nc-teardown-shadow-notify-"));
@@ -189,7 +196,7 @@ test("HYK-464-teardown-shadow-1 회귀 0: resourceResidue.teardownShadow를 opt-
     });
     assert.equal(result.line.includes("teardown_shadow_"), false);
   } finally {
-    fs.rmSync(watchDir, { recursive: true, force: true });
+    fs.rmSync(dirname(watchDir), { recursive: true, force: true });
   }
 });
 
@@ -210,7 +217,7 @@ test("HYK-464-teardown-shadow-1 회귀 0: resourceResidue는 켜져 있어도 te
     assert.match(result.line, /residue_worktree_no_reason=0/);
     assert.equal(result.line.includes("teardown_shadow_"), false);
   } finally {
-    fs.rmSync(watchDir, { recursive: true, force: true });
+    fs.rmSync(dirname(watchDir), { recursive: true, force: true });
   }
 });
 
@@ -278,7 +285,7 @@ test("opt-in: 병합 완료 + keep-reason 없음 + 미소비 0 + 라운드 증�
     assert.match(noticeText, /orca worktree rm/);
     assert.match(noticeText, /git branch <branch-name>/);
   } finally {
-    fs.rmSync(watchDir, { recursive: true, force: true });
+    fs.rmSync(dirname(watchDir), { recursive: true, force: true });
     fs.rmSync(notifyDir, { recursive: true, force: true });
   }
 });
@@ -302,7 +309,7 @@ test("HYK-464-teardown-shadow-2 B1: 본체(인덱스 0)는 나머지 전제가 �
     assert.match(result.line, /teardown_shadow_eligible=0/);
     assert.match(result.line, /TEARDOWN_MAIN_CHECKOUT:1/);
   } finally {
-    fs.rmSync(watchDir, { recursive: true, force: true });
+    fs.rmSync(dirname(watchDir), { recursive: true, force: true });
   }
 });
 
@@ -342,7 +349,7 @@ test("HYK-464-teardown-shadow-3 P2-B: keep-reason.md가 있으면(existsFn이 '�
     assert.match(result.line, /teardown_shadow_eligible=0/);
     assert.match(result.line, /TEARDOWN_KEEP_REASON_PRESENT:1/);
   } finally {
-    fs.rmSync(watchDir, { recursive: true, force: true });
+    fs.rmSync(dirname(watchDir), { recursive: true, force: true });
   }
 });
 
@@ -367,7 +374,7 @@ test("HYK-464-teardown-shadow-2 B1: 라운드 증거(소비 영수증) 0건인 �
     assert.match(result.line, /teardown_shadow_eligible=0/);
     assert.match(result.line, /TEARDOWN_NO_ROUND_EVIDENCE:1/);
   } finally {
-    fs.rmSync(watchDir, { recursive: true, force: true });
+    fs.rmSync(dirname(watchDir), { recursive: true, force: true });
   }
 });
 
@@ -393,7 +400,7 @@ test("HYK-464-teardown-shadow-2 P1-3: 억제·수집 실패로 발화 대표값(
     assert.match(result.line, /teardown_shadow_eligible=0/);
     assert.match(result.line, /TEARDOWN_UNCONSUMED_ROUNDS_UNKNOWN:1/);
   } finally {
-    fs.rmSync(watchDir, { recursive: true, force: true });
+    fs.rmSync(dirname(watchDir), { recursive: true, force: true });
   }
 });
 
@@ -487,7 +494,7 @@ test("HYK-464-teardown-shadow-2 P1-5/C1(+shadow-3 P2-A/P2-C): 은퇴 기록은 r
     assert.match(oldRound.line, /teardown_shadow_eligible=0/);
     assert.match(oldRound.line, /TEARDOWN_UNCONSUMED_ROUNDS_PRESENT:1/);
   } finally {
-    fs.rmSync(watchDir, { recursive: true, force: true });
+    fs.rmSync(dirname(watchDir), { recursive: true, force: true });
   }
 });
 
@@ -521,7 +528,7 @@ test("HYK-464-teardown-shadow-2 P1-4: .harness가 디렉터리가 아니면(ENOE
     assert.match(result.line, /teardown_shadow_eligible=0/);
     assert.match(result.line, /TEARDOWN_ARCHIVE_MANIFEST_UNAVAILABLE:1/);
   } finally {
-    fs.rmSync(watchDir, { recursive: true, force: true });
+    fs.rmSync(dirname(watchDir), { recursive: true, force: true });
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
@@ -553,7 +560,7 @@ test("HYK-464-teardown-shadow-2 P1-4: 기본 fs 함수 -- `.harness`가 아예 �
     assert.match(result.line, /teardown_shadow_eligible=0/);
     assert.equal(result.line.includes("ARCHIVE_MANIFEST_UNAVAILABLE"), false);
   } finally {
-    fs.rmSync(watchDir, { recursive: true, force: true });
+    fs.rmSync(dirname(watchDir), { recursive: true, force: true });
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
@@ -598,7 +605,7 @@ test("opt-in: ELIGIBLE이 1건 이상이면 받는함에 통지 파일이 생기
       .filter((n) => n.startsWith("teardown-shadow-notify-"));
     assert.equal(afterSecond.length, 1);
   } finally {
-    fs.rmSync(watchDir, { recursive: true, force: true });
+    fs.rmSync(dirname(watchDir), { recursive: true, force: true });
     fs.rmSync(notifyDir, { recursive: true, force: true });
   }
 });
@@ -629,7 +636,7 @@ test("opt-in: ELIGIBLE 집합이 사라졌다가(0건) 같은 집합으로 다�
       .filter((n) => n.startsWith("teardown-shadow-notify-"));
     assert.equal(notices.length, 2, "사라졌다 재등장하면 재통지해야 한다");
   } finally {
-    fs.rmSync(watchDir, { recursive: true, force: true });
+    fs.rmSync(dirname(watchDir), { recursive: true, force: true });
     fs.rmSync(notifyDir, { recursive: true, force: true });
   }
 });
@@ -675,7 +682,7 @@ test("armed=false 고정: 이 축이 구동하는 어떤 gitFn/lsRemoteFn 호출
       assert.equal(argv.includes("reset"), false);
     }
   } finally {
-    fs.rmSync(watchDir, { recursive: true, force: true });
+    fs.rmSync(dirname(watchDir), { recursive: true, force: true });
   }
 });
 
@@ -778,7 +785,7 @@ test("HYK-464-teardown-shadow-2 P1-1: CLI 인자 파싱 경로로 조립된 reso
     assert.match(result.line, /teardown_shadow_status=OK/);
     assert.match(result.line, /teardown_shadow_total=1/);
   } finally {
-    fs.rmSync(watchDir, { recursive: true, force: true });
+    fs.rmSync(dirname(watchDir), { recursive: true, force: true });
     fs.rmSync(tmpRepo, { recursive: true, force: true });
   }
 });

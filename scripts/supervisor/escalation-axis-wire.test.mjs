@@ -405,12 +405,35 @@ test("§5-D dedupe: non-wake scopes are never notify candidates (1/1)", () => {
 // 변조[§7-5]의 표적).
 // ---------------------------------------------------------------------------
 
+// HYK-510 b-1: repoRoot 는 실제 워크트리(process.cwd())로 두되(커밋된 concurrency-cap.json 을
+// 읽는 입력은 그대로) 중단 종결 축이 읽는 .harness 만 합성 빈 .harness 로 돌린다 -- 실제
+// 워크트리의 .harness/aborts 가 그날 상태에 따라 결과를 가르지 않게(watch-run-cap 의 같은 칸과 같은 모양).
+const SYNTHETIC_HARNESS_ROOT = fs.mkdtempSync(
+  path.join(tmpdir(), "hyk510-escalation-harness-"),
+);
+fs.mkdirSync(path.join(SYNTHETIC_HARNESS_ROOT, ".harness"));
+process.on("exit", () => {
+  fs.rmSync(SYNTHETIC_HARNESS_ROOT, { recursive: true, force: true });
+});
+const SYNTHETIC_HARNESS_DIR = path.join(SYNTHETIC_HARNESS_ROOT, ".harness");
+
+// HYK-510 b-1: watchDir 의 부모(dirname)를 이 칸만의 폴더로(공용 임시 폴더의 남의 통제
+// 파일을 읽지 않게). 정리는 칸 뒤 부모째.
+function privateWatchDir(prefix) {
+  const watchDir = path.join(
+    fs.mkdtempSync(path.join(tmpdir(), prefix)),
+    "watch",
+  );
+  fs.mkdirSync(watchDir);
+  return watchDir;
+}
+
 test("static: 'escalation' is registered in reach-report-core.mjs AXES (closed array -- §4 요건3 최대 함정) (1/1)", () => {
   assert.ok(AXES.some((a) => a.key === "escalation"));
 });
 
 test("§4 요건3 end-to-end: runWatchOnce (the exact command §4 요건1 documents) with a live wake-worthy escalation actually writes a reach-notify-*.md file into notifyDir (1/1)", () => {
-  const watchDir = fs.mkdtempSync(path.join(tmpdir(), "hyk173-watch-"));
+  const watchDir = privateWatchDir("hyk173-watch-");
   const notifyDir = fs.mkdtempSync(path.join(tmpdir(), "hyk173-notify-"));
   try {
     const execFn = (nodePath, args) => {
@@ -445,6 +468,7 @@ test("§4 요건3 end-to-end: runWatchOnce (the exact command §4 요건1 docume
     };
     const result = runWatchOnce({
       repoRoot: process.cwd(),
+      blockedTerminationScan: { harnessDir: SYNTHETIC_HARNESS_DIR },
       watchDir,
       execFn,
       now: Date.parse("2026-08-09T12:00:00.000Z"),
@@ -465,13 +489,13 @@ test("§4 요건3 end-to-end: runWatchOnce (the exact command §4 요건1 docume
       .filter((f) => f.startsWith("reach-notify-"));
     assert.equal(noticeFiles.length, 1);
   } finally {
-    fs.rmSync(watchDir, { recursive: true, force: true });
+    fs.rmSync(path.dirname(watchDir), { recursive: true, force: true });
     fs.rmSync(notifyDir, { recursive: true, force: true });
   }
 });
 
 test("§4 요건3 negative control: the SAME open escalation on a second tick does not write a second notice file (reach-report-core's own sinceMs continuity dedupe, unaffected by this axis) (1/1)", () => {
-  const watchDir = fs.mkdtempSync(path.join(tmpdir(), "hyk173-watch2-"));
+  const watchDir = privateWatchDir("hyk173-watch2-");
   const notifyDir = fs.mkdtempSync(path.join(tmpdir(), "hyk173-notify2-"));
   try {
     const stdout = JSON.stringify({
@@ -498,6 +522,7 @@ test("§4 요건3 negative control: the SAME open escalation on a second tick do
     const execFn = () => stdout;
     const opts = {
       repoRoot: process.cwd(),
+      blockedTerminationScan: { harnessDir: SYNTHETIC_HARNESS_DIR },
       watchDir,
       execFn,
       notifyDir,
@@ -517,7 +542,7 @@ test("§4 요건3 negative control: the SAME open escalation on a second tick do
       .filter((f) => f.startsWith("reach-notify-"));
     assert.equal(noticeFiles.length, 1);
   } finally {
-    fs.rmSync(watchDir, { recursive: true, force: true });
+    fs.rmSync(path.dirname(watchDir), { recursive: true, force: true });
     fs.rmSync(notifyDir, { recursive: true, force: true });
   }
 });

@@ -1,8 +1,20 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { execSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
+import {
+  copyFileSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
+import { tmpdir } from "node:os";
+import { fileURLToPath } from "node:url";
 import {
   checkReportStyle,
   classifyWatchedPath,
@@ -351,4 +363,161 @@ test("self-registration: report-style-guard is listed in enforcement-inventory.j
   );
   assert.equal(entry.script, "scripts/check/report-style-guard.mjs");
   assert.equal(entry.test, "scripts/check/report-style-guard.test.mjs");
+});
+
+// ---------------------------------------------------------------------------
+// HYK-512 slice 1 (shadow): the entry point computes a new location+identity
+// verdict AFTER the old verdict is final and records only divergences, and only
+// when HARNESS_PATH_SHADOW_LOG is set. Real CLI, synthetic repo + synthetic log.
+// ---------------------------------------------------------------------------
+const STYLE_GUARD_CLI = fileURLToPath(
+  new URL("./report-style-guard.mjs", import.meta.url),
+);
+const SHADOW_ENV = "HARNESS_PATH_SHADOW_LOG";
+const LEAK_CONTENT = "## 기술 답변 톤\n본문\n";
+
+function styleShadowRun({ dir, filePath, log }) {
+  const env = { ...process.env, GIT_CEILING_DIRECTORIES: join(dir, "..") };
+  delete env[SHADOW_ENV];
+  if (log !== undefined) env[SHADOW_ENV] = log;
+  const r = spawnSync(process.execPath, [STYLE_GUARD_CLI], {
+    cwd: dir,
+    input: JSON.stringify({
+      tool_name: "Write",
+      tool_input: { file_path: filePath, content: LEAK_CONTENT },
+    }),
+    encoding: "utf8",
+    env,
+  });
+  return { status: r.status, stdout: r.stdout, stderr: r.stderr };
+}
+
+function withStyleShadowRepo(fn) {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "style-guard-shadow-")));
+  const logDir = realpathSync(
+    mkdtempSync(join(tmpdir(), "style-guard-shadowlog-")),
+  );
+  try {
+    mkdirSync(join(dir, "templates"), { recursive: true });
+    return fn(dir, join(logDir, "shadow.jsonl"), logDir);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(logDir, { recursive: true, force: true });
+  }
+}
+
+const styleShadowLines = (log) =>
+  existsSync(log)
+    ? readFileSync(log, "utf8")
+        .split("\n")
+        .filter(Boolean)
+        .map((l) => JSON.parse(l))
+    : [];
+
+test("(S1) shadow: a leading-space spelling of a templates/ file with the style heading -> old not watched (exit 0, unchanged); ONE line old=allow new=deny", () => {
+  withStyleShadowRepo((dir, log) => {
+    const filePath = ` ${dir}/templates/x.md`;
+    const base = styleShadowRun({ dir, filePath });
+    const withLog = styleShadowRun({ dir, filePath, log });
+    assert.equal(base.status, 0);
+    assert.deepEqual(
+      withLog,
+      base,
+      "exit code, stdout and stderr identical with the shadow on",
+    );
+    const lines = styleShadowLines(log);
+    assert.equal(lines.length, 1);
+    assert.equal(lines[0].guard, "style");
+    assert.equal(lines[0].old, "allow");
+    assert.equal(lines[0].new, "deny");
+    assert.equal(lines[0].shape, "ws");
+  });
+});
+
+test("(S2) shadow: env unset or empty -> no log file and the same verdict", () => {
+  withStyleShadowRepo((dir, log) => {
+    const filePath = ` ${dir}/templates/x.md`;
+    const unset = styleShadowRun({ dir, filePath });
+    const empty = styleShadowRun({ dir, filePath, log: "" });
+    assert.deepEqual(empty, unset);
+    assert.equal(existsSync(log), false);
+  });
+});
+
+test("(S3) shadow: same verdict (plain path, style heading -> BLOCK both) -> exit 2 unchanged and NO line", () => {
+  withStyleShadowRepo((dir, log) => {
+    const filePath = `${dir}/templates/x.md`;
+    const base = styleShadowRun({ dir, filePath });
+    const withLog = styleShadowRun({ dir, filePath, log });
+    assert.equal(base.status, 2);
+    assert.deepEqual(withLog, base);
+    assert.equal(existsSync(log), false);
+  });
+});
+
+test("(S4) shadow: an unusable log path cannot change the hook result", () => {
+  withStyleShadowRepo((dir, log, logDir) => {
+    const filePath = ` ${dir}/templates/x.md`;
+    const base = styleShadowRun({ dir, filePath });
+    assert.deepEqual(styleShadowRun({ dir, filePath, log: logDir }), base);
+    assert.deepEqual(
+      styleShadowRun({
+        dir,
+        filePath,
+        log: join(logDir, "no", "dir", "s.jsonl"),
+      }),
+      base,
+    );
+  });
+});
+
+test("(S5) shadow: a missing or broken path-identity.mjs next to the hook cannot change the verdict", () => {
+  withStyleShadowRepo((dir, log) => {
+    const filePath = ` ${dir}/templates/x.md`;
+    const base = styleShadowRun({ dir, filePath });
+    const bodies = [
+      null,
+      "export const x = ;",
+      "throw new Error('boom at load');",
+    ];
+    for (const body of bodies) {
+      const sandbox = realpathSync(
+        mkdtempSync(join(tmpdir(), "style-guard-broken-")),
+      );
+      try {
+        const sc = join(sandbox, "scripts", "check");
+        mkdirSync(sc, { recursive: true });
+        for (const f of ["report-style-guard.mjs", "path-normalize.mjs"]) {
+          copyFileSync(join(dirname(STYLE_GUARD_CLI), f), join(sc, f));
+        }
+        if (body !== null) writeFileSync(join(sc, "path-identity.mjs"), body);
+        const env = {
+          ...process.env,
+          GIT_CEILING_DIRECTORIES: join(dir, ".."),
+          [SHADOW_ENV]: log,
+        };
+        const r = spawnSync(
+          process.execPath,
+          [join(sc, "report-style-guard.mjs")],
+          {
+            cwd: dir,
+            input: JSON.stringify({
+              tool_name: "Write",
+              tool_input: { file_path: filePath, content: LEAK_CONTENT },
+            }),
+            encoding: "utf8",
+            env,
+          },
+        );
+        assert.deepEqual(
+          { status: r.status, stdout: r.stdout, stderr: r.stderr },
+          base,
+          String(body),
+        );
+        assert.equal(existsSync(log), false);
+      } finally {
+        rmSync(sandbox, { recursive: true, force: true });
+      }
+    }
+  });
 });

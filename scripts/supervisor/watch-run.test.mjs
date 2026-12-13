@@ -12,7 +12,7 @@ import { test, after } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import {
   runWatchOnce,
@@ -67,8 +67,16 @@ const preStatus = execFileSync("git", ["status", "--porcelain"], {
 });
 const NOW_MS = Date.parse("2026-08-03T18:00:00+09:00");
 
+// HYK-510 b-1: watchDir 의 부모(dirname)를 이 칸만의 폴더로 -- 감시 폴더의 부모에서
+// 통제 파일(stop-reasons.json · admission-ledger.json 등)을 읽는 생산 코드가 공용 임시
+// 폴더의 남의 파일을 읽지 않게 한다. 정리는 칸 뒤 부모째.
 function tmpWatchDir() {
-  return fs.mkdtempSync(join(tmpdir(), "nc-watch-run-"));
+  const watchDir = join(
+    fs.mkdtempSync(join(tmpdir(), "nc-watch-run-")),
+    "watch",
+  );
+  fs.mkdirSync(watchDir);
+  return watchDir;
 }
 
 function progressingExec() {
@@ -104,7 +112,7 @@ test("happy path: PROGRESSING run appends one log line and writes an alive recor
     assert.equal(record.recordedAtMs, NOW_MS);
     assert.equal(record.verdict, "PROGRESSING");
   } finally {
-    fs.rmSync(watchDir, { recursive: true, force: true });
+    fs.rmSync(dirname(watchDir), { recursive: true, force: true });
   }
 });
 
@@ -121,7 +129,7 @@ test("§3-e no-alert-on-false-positive: STALLED verdict produces only one log li
     assert.equal(logText.trim().split("\n").length, 1);
     assert.match(logText, /verdict=STALLED reason=DEADLINE_PASSED/);
   } finally {
-    fs.rmSync(watchDir, { recursive: true, force: true });
+    fs.rmSync(dirname(watchDir), { recursive: true, force: true });
   }
 });
 
@@ -142,7 +150,7 @@ test("runner failure (spawn itself fails) is distinguished from a detector-repor
     const record = JSON.parse(fs.readFileSync(result.aliveRecordPath, "utf8"));
     assert.equal(record.runnerFailure, true);
   } finally {
-    fs.rmSync(watchDir, { recursive: true, force: true });
+    fs.rmSync(dirname(watchDir), { recursive: true, force: true });
   }
 });
 
@@ -164,7 +172,7 @@ test("detector exit code (execFileSync-style thrown error with .status) is captu
     assert.equal(result.detectorResult.exitCode, 2);
     assert.equal(result.detectorResult.verdict, "STALLED");
   } finally {
-    fs.rmSync(watchDir, { recursive: true, force: true });
+    fs.rmSync(dirname(watchDir), { recursive: true, force: true });
   }
 });
 
@@ -218,7 +226,7 @@ test("HYK-467: 감지기가 비정상 종료(exit!=0)하면서 stdout이 파싱 
       new RegExp(`verdict=${DETECTOR_STDOUT_UNPARSEABLE_VERDICT}`),
     );
   } finally {
-    fs.rmSync(watchDir, { recursive: true, force: true });
+    fs.rmSync(dirname(watchDir), { recursive: true, force: true });
   }
 });
 
@@ -238,7 +246,7 @@ test("HYK-467 회귀: 감지기가 exit 0(정상)이지만 stdout이 파싱 불�
       "exit 0이라도 stdout을 못 읽으면 여전히 '정상'과 구별되는 신호여야 한다",
     );
   } finally {
-    fs.rmSync(watchDir, { recursive: true, force: true });
+    fs.rmSync(dirname(watchDir), { recursive: true, force: true });
   }
 });
 
@@ -254,7 +262,7 @@ test("HYK-467 대조(회귀 0): 감지기가 정상 종료 + 유효 JSON을 내�
     assert.equal(result.detectorResult.verdict, "PROGRESSING");
     assert.equal(result.detectorResult.reasonCode, "OK");
   } finally {
-    fs.rmSync(watchDir, { recursive: true, force: true });
+    fs.rmSync(dirname(watchDir), { recursive: true, force: true });
   }
 });
 
@@ -288,7 +296,7 @@ test("log rotation: a log pre-seeded at MAX_LOG_LINES stays capped after one mor
     );
     assert.match(lines[lines.length - 1], /verdict=PROGRESSING/);
   } finally {
-    fs.rmSync(watchDir, { recursive: true, force: true });
+    fs.rmSync(dirname(watchDir), { recursive: true, force: true });
   }
 });
 
@@ -327,7 +335,7 @@ test("HYK-228 5R regression: readFn:null on an existing on-disk log is NOT defau
     );
     assert.match(lines[0], /verdict=PROGRESSING/);
   } finally {
-    fs.rmSync(watchDir, { recursive: true, force: true });
+    fs.rmSync(dirname(watchDir), { recursive: true, force: true });
   }
 });
 
@@ -384,7 +392,7 @@ test("HYK-185-seat-idle-1: seatIdle fields from detector stdout are logged with 
     );
     assert.match(logText, /seat_status=SEAT_LIVENESS_NOT_APPLICABLE/);
   } finally {
-    fs.rmSync(watchDir, { recursive: true, force: true });
+    fs.rmSync(dirname(watchDir), { recursive: true, force: true });
   }
 });
 
@@ -421,7 +429,7 @@ test("HYK-185-startcheck-wire: dispatchStart fields from detector stdout are log
     assert.match(logText, /seat_status=SEAT_LIVENESS_NOT_APPLICABLE/);
     assert.match(logText, /idle_status=SEAT_IDLE_NOT_APPLICABLE/);
   } finally {
-    fs.rmSync(watchDir, { recursive: true, force: true });
+    fs.rmSync(dirname(watchDir), { recursive: true, force: true });
   }
 });
 
@@ -461,7 +469,7 @@ test("HYK-185-unconsumed-1: unconsumed fields from detector stdout are logged wi
     assert.match(logText, /idle_status=SEAT_IDLE_NOT_APPLICABLE/);
     assert.match(logText, /start_status=DISPATCH_START_NOT_APPLICABLE/);
   } finally {
-    fs.rmSync(watchDir, { recursive: true, force: true });
+    fs.rmSync(dirname(watchDir), { recursive: true, force: true });
   }
 });
 
@@ -496,7 +504,7 @@ test("HYK-265-observe-split-1: seatLiveness COLLECTION_FAILED with observationRe
       /seat_reason_detail=AMBIGUOUS:orca_terminal_list_failed:_multiple_candidates/,
     );
   } finally {
-    fs.rmSync(watchDir, { recursive: true, force: true });
+    fs.rmSync(dirname(watchDir), { recursive: true, force: true });
   }
 });
 
@@ -529,7 +537,7 @@ test("HYK-265-observe-split-1: unconsumed COLLECTION_FAILED with reason only (no
     assert.doesNotMatch(logText, /idle_reason_detail=/);
     assert.doesNotMatch(logText, /start_reason_detail=/);
   } finally {
-    fs.rmSync(watchDir, { recursive: true, force: true });
+    fs.rmSync(dirname(watchDir), { recursive: true, force: true });
   }
 });
 
@@ -546,7 +554,7 @@ test("HYK-185-unconsumed-1: missing unconsumed field in detector stdout logs unc
     const logText = fs.readFileSync(result.logPath, "utf8");
     assert.match(logText, /unconsumed_status=NONE/);
   } finally {
-    fs.rmSync(watchDir, { recursive: true, force: true });
+    fs.rmSync(dirname(watchDir), { recursive: true, force: true });
   }
 });
 
@@ -724,7 +732,7 @@ test("HYK-210-human-log-1: runWatchOnce with a synthetic multi-seat detector std
     );
     assert.doesNotMatch(logText, /\[object Object\]/);
   } finally {
-    fs.rmSync(watchDir, { recursive: true, force: true });
+    fs.rmSync(dirname(watchDir), { recursive: true, force: true });
   }
 });
 
@@ -764,7 +772,7 @@ test("HYK-421 1R ⑵: runWatchOnce -- detector stdout의 seatLiveness.liveDispat
       /seat_live_judged_count=1 seat_live_verdict=RESPONSIVE/,
     );
   } finally {
-    fs.rmSync(watchDir, { recursive: true, force: true });
+    fs.rmSync(dirname(watchDir), { recursive: true, force: true });
   }
 });
 
@@ -788,7 +796,7 @@ test("HYK-421 1R ⑵: detector stdout에 liveDispatchJudgedCount 필드가 아�
     assert.doesNotMatch(logText, /seat_live_judged_count=/);
     assert.doesNotMatch(logText, /seat_live_verdict=/);
   } finally {
-    fs.rmSync(watchDir, { recursive: true, force: true });
+    fs.rmSync(dirname(watchDir), { recursive: true, force: true });
   }
 });
 

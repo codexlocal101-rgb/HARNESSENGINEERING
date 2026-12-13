@@ -26,10 +26,27 @@
 // 때문에, exit 0이 아니면 부모의 execFileSync가 예외를 던져 그 stdout 자체를
 // 잃는다 -- 이 CLI는 그 경로를 만들지 않는다).
 import { existsSync, readFileSync, statSync } from "node:fs";
-import { join, dirname } from "node:path";
+import { join, dirname, relative } from "node:path";
 import { assembleAutoAuthorFacts } from "./retirement-auto-author-facts.mjs";
-import { evaluateAutoAuthorAuthorization } from "./retirement-auto-author-core.mjs";
+import {
+  evaluateAutoAuthorAuthorization,
+  AUTO_AUTHOR_STATE,
+} from "./retirement-auto-author-core.mjs";
 import { PERSISTENT_LEDGER_POINTER_FILENAME } from "./ledger-pointer-shared.mjs";
+import { recheckBlockReasonForAutoAuthorShadow } from "./retirement-block-reason-shared.mjs";
+// HYK-419-autoauthor-shadow-2: 이 CLI 는 relay-handshake.mjs 의 격리 픽스처 밖
+// (실제 저장소에서 «스폰»될 때만 로드된다)이라 아래 세 import 가 그 24개 격리
+// 시험의 정적 import 그래프를 건드리지 않는다. ⓒ dropped_at 정본 함수 · C 결속의
+// 정본 task_id 해석기 · ⓓ 표지 뒤 작성기.
+import { __probeFindArchivedRoundMeta } from "./dispatch-gate-decision.mjs";
+import { resolveHeaderTaskId } from "./header-task-id-shared.mjs";
+import { writeRetirementRecord } from "./retirement-record-writer.mjs";
+// HYK-419-autoauthor-shadow-4: 표지 기본 경로의 «관제실 루트» 는 글자로 적지
+// 않고 pm-guard.mjs 의 CONTROL_ROOM_ROOT(설치기가 대상마다 한 줄을 바꿔 쓰는
+// 상수 · install.mjs substitutePmGuardControlRoom)에서 파생한다. pm-guard.mjs
+// 는 설치 복사 목록이 아니라 설치기의 별도 치환 경로(installPmGuard)로 깔리는
+// 형제다(install-copylist-closure.test.mjs EXEMPT_FROM_CLOSURE).
+import { CONTROL_ROOM_ROOT } from "./pm-guard.mjs";
 
 // HYK-412 1R -- 이 CLI는 relay-handshake.mjs가 `env`를 명시로 넘기지 않고
 // 스폰하는데(부모 환경을 상속), 그 환경변수(ADMISSION_LEDGER_PATH/
@@ -243,7 +260,218 @@ function relabelUnresolvedPathReason(code, { ledgerPath, receiptPath }) {
   return code;
 }
 
-export function buildShadowLine({ role, taskId, harnessDir, doneAt }) {
+// HYK-419-autoauthor-shadow-1 (책임자 판정 0922 §3 ⓐ·ⓒ) -- «결선 한 자리».
+// 그림자 판정이 AUTHORIZED_DRAFT(= hyk412 문이 열린 라운드)일 때만, 기계
+// 재확인 가능한 사유를 live 파일로 «다시» 재서 줄 «끝»에 덧붙인다. 코어
+// 초안(blockReasonCode = null)과 HUMAN_REQUIRED_FIELDS 는 그대로고, 이
+// 함수는 작성기를 부르지 않는다 -- 기록만이다(실제 작성은 다음 라운드의
+// 표지 뒤). 재확인이 예외를 던져도 «JUDGED 줄 앞부분»을 건드리지 않도록
+// 이 덧붙임만 자체 try/catch 로 싼다.
+//
+// HYK-419-autoauthor-shadow-2 (판정 1520 §2 · 1822 §4 · 0520 §4) -- 이 판이 더한 것:
+//   ⓒ dropped_at 출처 = 정본 재확인과 «같은 함수»(resolveCanonicalDroppedAt)
+//   ⓒ(C) live 결과 파일이 «이 라벨의 것»일 때만 재확인(liveResultBelongsToLabel)
+//   ⓑ 관측 지점 꼬리표(`--at=` · 줄 «끝»에 `at= gate= successor=` 덧붙임 -- 지점이
+//      있을 때만, 기존 DONE 길 줄은 바이트 무변)
+//   ⓓ 표지 파일이 «있을 때만» 은퇴 기록 작성(tryWriteRetirementRecord, 기본 꺼짐)
+
+// ⓒ -- 정본 퇴역 재확인(dispatch-gate-decision.mjs evaluateRetirementDecision)이
+// 받는 droppedAt 은 같은 파일의 findArchivedRoundMeta(harnessDir, role, label)
+// -- task_id 가 일치하는 라운드 아카이브 사본(rounds/<role>-task-r<N>.md)에서
+// 주석·따옴표 가림(droppedAtScanText) 뒤 첫 매치 -- 의 .droppedAt 이다
+// (게이트의 1차 조회와 같은 호출 모양: 네 번째 인자 resolvedDispatchId 없이).
+// 그 함수를 «복사하지 않고» 그대로 부른다(dispatch-gate-decision.mjs 는 이
+// 시험용 이름(__probe...)으로만 내보내고 있어 그 export 를 쓴다 -- 게이트 파일은
+// 한 글자도 바꾸지 않았다).
+function resolveCanonicalDroppedAt({ role, harnessTaskLabel, harnessDir }) {
+  return __probeFindArchivedRoundMeta(harnessDir, role, harnessTaskLabel)
+    ?.droppedAt;
+}
+
+// ⓒ(C) -- 1R 검토 «보조(C)»: 재확인은 live `<role>.md` 가 이 라벨의 것인지 보지
+// 않았다. 정본 task_id 해석기(header-task-id-shared.mjs -- 게이트가 쓰는 그
+// 함수)로 live 결과 파일의 «선언된 task_id»를 읽는다.
+//   · 정확히 하나 선언 + 라벨과 같음        -> true
+//   · 정확히 하나 선언 + 다른 라벨          -> false (다른 라운드의 파일)
+//   · 둘 이상 선언(무엇이 맞는지 못 고름)  -> false (fail-closed)
+//   · 선언 0개(task_id 줄 자체가 없음)      -> true
+//     ★정직 한계: 선언이 없는 파일은 «다른 라운드 것»이라고 반증되지 않으므로
+//     막지 않는다. 소비 길(relay-handshake)은 결과 파일의 task_id 에코를 이미
+//     요구하므로 실운용 호출에서는 이 경우에 닿지 않는다 -- 단독 CLI 호출에서만
+//     통과한다. («0개도 false» 로 엄격히 바꾸면 헤더 없는 결과 텍스트를 쓰는
+//     1R 의 열린 문 칸 10개가 빨개진다 -- 다음 라운드에서 책임자가 고를 자리.)
+//   · 못 읽음 -> false
+function liveResultBelongsToLabel({ role, taskId, harnessDir }) {
+  try {
+    const text = readFileSync(
+      join(harnessDir, `${String(role).toLowerCase()}.md`),
+      "utf8",
+    );
+    const resolved = resolveHeaderTaskId(text);
+    if (resolved.ok === true) return resolved.id === taskId;
+    return resolved.count === 0;
+  } catch {
+    return false;
+  }
+}
+
+// 재확인 한 번 -- «넣기 직전 live 파일에서 다시 잰» 결과 객체. 줄 덧붙임과
+// 작성(tryWriteRetirementRecord)이 같은 한 번의 결과를 쓴다(둘 사이에 다른
+// 재확인이 끼지 않는다).
+function evaluateWouldAuthor({ role, taskId, harnessDir, ledgerPath }) {
+  try {
+    if (!liveResultBelongsToLabel({ role, taskId, harnessDir })) {
+      return {
+        reason: "none",
+        confirmed: false,
+        via: "resultLabelMismatch",
+      };
+    }
+    return recheckBlockReasonForAutoAuthorShadow({
+      role,
+      harnessTaskLabel: taskId,
+      harnessDir,
+      ledgerPath,
+      droppedAtResolver: resolveCanonicalDroppedAt,
+    });
+  } catch {
+    return { reason: "none", confirmed: false, via: "error" };
+  }
+}
+
+function formatWouldAuthorSuffix(recheck) {
+  return ` would-author reason=${recheck.reason} confirmed=${recheck.confirmed} via=${recheck.via}`;
+}
+
+// ⓓ -- 표지(= 파일 1개의 «존재»). 경로는 인자로 주입 가능하고, 안 주면 env,
+// 그것도 없으면 관제실 아래 기본 경로다. ⛔이 파일을 만드는 코드는 이 저장소에
+// 없다(기본 꺼짐) -- 켜기는 책임자 «예» 뒤에 사람이 한다.
+export const RETIRE_AUTHOR_WRITE_FLAG_ENV = "RETIRE_AUTHOR_WRITE_FLAG_PATH";
+export const RETIRE_AUTHOR_WRITE_FLAG_DEFAULT_PATH = `${CONTROL_ROOM_ROOT}/retire-author-write.flag`;
+
+export function resolveRetireAuthorWriteFlagPath(env = process.env) {
+  const fromEnv = env?.[RETIRE_AUTHOR_WRITE_FLAG_ENV];
+  return isNonEmptyString(fromEnv)
+    ? fromEnv
+    : RETIRE_AUTHOR_WRITE_FLAG_DEFAULT_PATH;
+}
+
+// 표지 «존재» 검사 -- 확인하다 던지면(권한 · 경로 형식) «없음» 으로 접는다
+// (기본 꺼짐 쪽이 안전측).
+function isWriteFlagOn(flagExistsFn, writeFlagPath) {
+  try {
+    return flagExistsFn(writeFlagPath) === true;
+  } catch {
+    return false;
+  }
+}
+
+function toPosixPath(p) {
+  return String(p).replace(/\\/g, "/");
+}
+
+function oneLine(text) {
+  return String(text ?? "")
+    .replace(/\r\n|\r|\n/g, " ")
+    .trim();
+}
+
+// ⓓ -- 작성기를 부르는 «단 한 자리». 순서가 계약이다: ① 표지 파일이 있는가
+// (없으면 아무것도 안 한다 -- 작성기는 import 만 되어 있고 호출 0) ② 문이
+// 열렸는가(AUTHORIZED_DRAFT) ③ 방금 live 파일로 다시 잰 재확인이 참인가.
+// 셋 중 하나라도 아니면 null(= 줄 · 파일 모두 표지 없음과 같다).
+function tryWriteRetirementRecord({
+  role,
+  taskId,
+  harnessDir,
+  verdict,
+  recheck,
+  writeFlagPath,
+  flagExistsFn,
+  writeRecordFn,
+}) {
+  if (!isWriteFlagOn(flagExistsFn, writeFlagPath)) return null;
+  if (verdict.state !== AUTO_AUTHOR_STATE.AUTHORIZED_DRAFT) return null;
+  if (recheck.confirmed !== true) return null;
+  const draft = verdict.draftRecord;
+  const outcome = writeRecordFn({
+    role: String(role).toUpperCase(),
+    harnessDir,
+    harnessTaskLabel: taskId,
+    archivePath: toPosixPath(draft.archivePath),
+    archiveFingerprintClaimed: draft.archiveFingerprintClaimed,
+    blockReasonCode: recheck.reason,
+    successorLabel: draft.successorLabel,
+    recordedAt: draft.recordedAt,
+    evidence: {
+      source: "retirement-auto-author-shadow-cli",
+      gateState: draft.evidence.gateState,
+      recheckVia: recheck.via,
+    },
+    evidenceReceiptPath:
+      recheck.evidenceReceiptPath === undefined
+        ? undefined
+        : toPosixPath(recheck.evidenceReceiptPath),
+  });
+  if (outcome?.ok === true) {
+    return ` wrote=${toPosixPath(relative(harnessDir, outcome.path))}`;
+  }
+  return ` write=FAILED(${oneLine(outcome?.reason)})`;
+}
+
+// ⓑ -- 관측 지점이 있을 때만 줄 «끝»에 붙는 꼬리: 어느 소비 순간인가 · 문이
+// 왜 닫혔나(gate=) · 후속 이름표를 이 순간에 알았나(successor=). 지점이
+// 없으면(기존 DONE 길) 빈 문자열이라 이 판 이전과 바이트가 같다.
+function buildPointSuffix({ observationPoint, gate, successorGiven }) {
+  if (!observationPoint) return "";
+  const successor = successorGiven ? "given" : "none(unknown-at-consume)";
+  return ` at=${observationPoint} gate=${gate} successor=${successor}`;
+}
+
+const OBSERVATION_POINT_RE = /^[A-Z][A-Z_]{0,39}$/;
+
+// 문이 «열린» 라운드(AUTHORIZED_DRAFT)의 줄 -- 앞부분(judgedLine)은 이 판
+// 이전과 바이트가 같고, 그 뒤에 재확인 꼬리 · (표지 뒤에만) 작성 꼬리가 붙는다.
+function buildOpenDoorLine({
+  role,
+  taskId,
+  harnessDir,
+  ledgerPath,
+  verdict,
+  judgedLine,
+  writeFlagPath,
+  flagExistsFn,
+  writeRecordFn,
+}) {
+  const recheck = evaluateWouldAuthor({ role, taskId, harnessDir, ledgerPath });
+  const writeSuffix = tryWriteRetirementRecord({
+    role,
+    taskId,
+    harnessDir,
+    verdict,
+    recheck,
+    writeFlagPath,
+    flagExistsFn,
+    writeRecordFn,
+  });
+  return `${judgedLine}${formatWouldAuthorSuffix(recheck)}${writeSuffix ?? ""}`;
+}
+
+export function buildShadowLine({
+  role,
+  taskId,
+  harnessDir,
+  doneAt,
+  successorLabel,
+  observationPoint,
+  writeFlagPath = resolveRetireAuthorWriteFlagPath(),
+  flagExistsFn = existsSync,
+  writeRecordFn = writeRetirementRecord,
+}) {
+  const point = OBSERVATION_POINT_RE.test(observationPoint ?? "")
+    ? observationPoint
+    : undefined;
+  const successorGiven = isNonEmptyString(successorLabel);
   try {
     const ledgerPath = resolveLedgerPathForShadow(harnessDir);
     const receiptPath = resolveReceiptPathForShadow(harnessDir);
@@ -254,19 +482,54 @@ export function buildShadowLine({ role, taskId, harnessDir, doneAt }) {
       ledgerPath,
       receiptPath,
       recordedAt: doneAt,
+      successorLabelForRecord: successorLabel ?? null,
     });
     if (!assembled.ok) {
       const reason = relabelUnresolvedPathReason(assembled.code, {
         ledgerPath,
         receiptPath,
       });
-      return `retire-author-shadow: ASSEMBLE_FAILED reason=${reason} label=${taskId} (shadow -- 아무것도 차단하지 않음)`;
+      const failedLine = `retire-author-shadow: ASSEMBLE_FAILED reason=${reason} label=${taskId} (shadow -- 아무것도 차단하지 않음)`;
+      return `${failedLine}${buildPointSuffix({ observationPoint: point, gate: "n/a", successorGiven })}`;
     }
     const verdict = evaluateAutoAuthorAuthorization(assembled.facts);
-    return `retire-author-shadow: JUDGED reason=${verdict.state} label=${taskId} (shadow -- 아무것도 차단하지 않음)`;
+    const judgedLine = `retire-author-shadow: JUDGED reason=${verdict.state} label=${taskId} (shadow -- 아무것도 차단하지 않음)`;
+    const gate =
+      verdict.state === AUTO_AUTHOR_STATE.GATE_CLOSED
+        ? verdict.gateState
+        : "OPEN";
+    const head =
+      verdict.state === AUTO_AUTHOR_STATE.AUTHORIZED_DRAFT
+        ? buildOpenDoorLine({
+            role,
+            taskId,
+            harnessDir,
+            ledgerPath,
+            verdict,
+            judgedLine,
+            writeFlagPath,
+            flagExistsFn,
+            writeRecordFn,
+          })
+        : judgedLine;
+    return `${head}${buildPointSuffix({ observationPoint: point, gate, successorGiven })}`;
   } catch (err) {
     return `retire-author-shadow: OBSERVATION_ERROR reason=${err.message} label=${taskId} (shadow -- 아무것도 차단하지 않음)`;
   }
+}
+
+// `--at=<지점>` 한 개를 위치 인자 어디에 놓여도 떼어 낸다(없으면 인자 해석이
+// 이 판 이전과 완전히 같다).
+function parseCliArgv(argv) {
+  let observationPoint;
+  const positional = [];
+  for (const arg of argv) {
+    const m = /^--at=(.*)$/.exec(arg);
+    if (m) observationPoint = m[1];
+    else positional.push(arg);
+  }
+  const [role, taskId, harnessDir, doneAt, successorLabel] = positional;
+  return { role, taskId, harnessDir, doneAt, successorLabel, observationPoint };
 }
 
 if (
@@ -275,7 +538,6 @@ if (
     .replace(/\\/g, "/")
     .endsWith("scripts/check/retirement-auto-author-shadow-cli.mjs")
 ) {
-  const [, , role, taskId, harnessDir, doneAt] = process.argv;
-  console.log(buildShadowLine({ role, taskId, harnessDir, doneAt }));
+  console.log(buildShadowLine(parseCliArgv(process.argv.slice(2))));
   process.exit(0);
 }

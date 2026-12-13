@@ -80,8 +80,15 @@ const preDiffStat = execFileSync("git", ["diff", "HEAD", "--stat"], {
 
 const NOW_MS = Date.parse("2026-08-03T18:00:00+09:00");
 
+// HYK-510 b-1: watchDir 의 부모(dirname)를 이 칸만의 폴더로(공용 임시 폴더의 남의
+// 통제 파일을 읽지 않게). 정리는 칸 뒤 부모째.
 function tmpWatchDir() {
-  return fs.mkdtempSync(join(tmpdir(), "nc-mem-reopen-watch-"));
+  const watchDir = join(
+    fs.mkdtempSync(join(tmpdir(), "nc-mem-reopen-watch-")),
+    "watch",
+  );
+  fs.mkdirSync(watchDir);
+  return watchDir;
 }
 
 function progressingExec() {
@@ -136,7 +143,7 @@ function withWatchDir(fn) {
   try {
     fn(watchDir);
   } finally {
-    fs.rmSync(watchDir, { recursive: true, force: true });
+    fs.rmSync(dirname(watchDir), { recursive: true, force: true });
   }
 }
 

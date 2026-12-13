@@ -237,6 +237,9 @@ export function parseArgs(argv) {
     // ★HYK-452 «억제» 층 -- 감시기 자신의 «발신 기억» 파일. ⛔주지 않으면
     // 억제는 아예 돌지 않는다(기존 호출자 회귀 0).
     unconsumedNoticeStatePath: null,
+    // ★HYK-510 2R 조각 a(판정 2322 §3-1) -- 좌석 시작 관측 저장소 경로 주입(인자 1개).
+    // ⛔주지 않으면 null = 지금과 똑같이 관제실 고정 경로(DEFAULT_DISPATCH_START_STORE_PATH).
+    dispatchStartStorePath: null,
   };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
@@ -252,7 +255,18 @@ export function parseArgs(argv) {
     else if (a === "--unconsumed-notice-state")
       parsed.unconsumedNoticeStatePath = argv[++i] ?? null;
   }
+  parsed.dispatchStartStorePath = parseDispatchStartStoreArg(argv);
   return parsed;
+}
+
+// ★HYK-510 2R 조각 a(판정 2322 §3-1): `--dispatch-start-store <경로>` -- 마지막 것이 이긴다
+// (parseArgs 다른 인자와 같은 규칙). 인자가 없으면 null(옛 동작). 인자는 있는데 값이 없으면 ""
+// -- 실제 관제실 경로로 조용히 떨어지지 않고 저장소 쓰기 실패(STORE_FAILED)로 겉에 드러나게
+// (fail-closed). parseArgs 의 eslint complexity 상한(12) 때문에 루프 밖 별도 함수로 뗐다.
+function parseDispatchStartStoreArg(argv) {
+  const at = argv.lastIndexOf("--dispatch-start-store");
+  if (at < 0) return null;
+  return argv[at + 1] ?? "";
 }
 
 // ★HYK-452 -- 발신 기억 읽기/쓰기. ⛔읽기 실패·형식 오류는 «억제 없음»
@@ -1626,8 +1640,21 @@ function resolveStopReasonsPathFromCli(cli) {
 // 값이 이긴다. CLI 유도(resolveStopReasonsPathFromCli)는 "안 줬을 때"만의
 // 기본값이다.
 function resolveSeatAxesOpts(opts, cli) {
-  if (opts.stopReasonsPath !== undefined) return opts;
-  return { ...opts, stopReasonsPath: resolveStopReasonsPathFromCli(cli) };
+  const withStopReasons =
+    opts.stopReasonsPath !== undefined
+      ? opts
+      : { ...opts, stopReasonsPath: resolveStopReasonsPathFromCli(cli) };
+  return resolveDispatchStartStoreOpts(withStopReasons, cli);
+}
+
+// ★HYK-510 2R 조각 a: `--dispatch-start-store <경로>` 가 있으면 opts.dispatchStartStorePath 로
+// 싣는다(함수 수준 주입 자리 persistAndJudgeDispatchStart 는 이미 있다). opts 로 이미 온 값이
+// 이기고(시험이 이 진입점을 통째로 부르며 오버라이드), 인자가 없으면(null) opts 를 그대로 돌려
+// 준다 -- 인자 없는 호출의 저장소 경로는 지금과 바이트로 같다(관제실 고정 경로).
+function resolveDispatchStartStoreOpts(opts, cli) {
+  if (opts.dispatchStartStorePath !== undefined) return opts;
+  if (typeof cli.dispatchStartStorePath !== "string") return opts;
+  return { ...opts, dispatchStartStorePath: cli.dispatchStartStorePath };
 }
 
 // 정지 사유 한 건의 최소 형식(coder-task.md §2ⓑ 원문): id(string) ·

@@ -12,12 +12,35 @@ import { runWatchOnce } from "./watch-run.mjs";
 import { AXES, parseLogLine } from "./reach-report-core.mjs";
 import { CHAIN_VERDICT } from "./orch-stall-detect.mjs";
 
+// HYK-510 b-1: repoRoot 는 실제 워크트리(process.cwd())로 두되(커밋된 concurrency-cap.json 을
+// 읽는 입력은 그대로) 중단 종결 축이 읽는 .harness 만 합성 빈 .harness 로 돌린다 -- 실제
+// 워크트리의 .harness/aborts 가 그날 상태에 따라 결과를 가르지 않게(watch-run-cap 의 같은 칸과 같은 모양).
+const SYNTHETIC_HARNESS_ROOT = fs.mkdtempSync(
+  path.join(tmpdir(), "hyk510-chain-harness-"),
+);
+fs.mkdirSync(path.join(SYNTHETIC_HARNESS_ROOT, ".harness"));
+process.on("exit", () => {
+  fs.rmSync(SYNTHETIC_HARNESS_ROOT, { recursive: true, force: true });
+});
+const SYNTHETIC_HARNESS_DIR = path.join(SYNTHETIC_HARNESS_ROOT, ".harness");
+
+// HYK-510 b-1: watchDir 의 부모(dirname)를 이 칸만의 폴더로(공용 임시 폴더의 남의 통제
+// 파일을 읽지 않게). 정리는 칸 뒤 부모째.
+function privateWatchDir(prefix) {
+  const watchDir = path.join(
+    fs.mkdtempSync(path.join(tmpdir(), prefix)),
+    "watch",
+  );
+  fs.mkdirSync(watchDir);
+  return watchDir;
+}
+
 test("static: 'chain' is registered in reach-report-core.mjs AXES (closed array)", () => {
   assert.ok(AXES.some((a) => a.key === "chain"));
 });
 
 test("§1 end-to-end: runWatchOnce with a TAMPER_DETECTED chain axis actually writes a reach-notify-*.md file into notifyDir, and the file names the tampered issue", () => {
-  const watchDir = fs.mkdtempSync(path.join(tmpdir(), "hyk239-watch-"));
+  const watchDir = privateWatchDir("hyk239-watch-");
   const notifyDir = fs.mkdtempSync(path.join(tmpdir(), "hyk239-notify-"));
   try {
     const execFn = () =>
@@ -37,6 +60,7 @@ test("§1 end-to-end: runWatchOnce with a TAMPER_DETECTED chain axis actually wr
       });
     const result = runWatchOnce({
       repoRoot: process.cwd(),
+      blockedTerminationScan: { harnessDir: SYNTHETIC_HARNESS_DIR },
       watchDir,
       execFn,
       now: Date.parse("2026-08-12T12:00:00.000Z"),
@@ -63,7 +87,7 @@ test("§1 end-to-end: runWatchOnce with a TAMPER_DETECTED chain axis actually wr
       .filter((f) => f.startsWith("reach-notify-"));
     assert.equal(noticeFiles.length, 1);
   } finally {
-    fs.rmSync(watchDir, { recursive: true, force: true });
+    fs.rmSync(path.dirname(watchDir), { recursive: true, force: true });
     fs.rmSync(notifyDir, { recursive: true, force: true });
   }
 });
@@ -105,6 +129,7 @@ test("§4 설계 제약 4 거짓 경보 0: runWatchOnce with a CLEAN chain axis 
       });
     const result = runWatchOnce({
       repoRoot: process.cwd(),
+      blockedTerminationScan: { harnessDir: SYNTHETIC_HARNESS_DIR },
       watchDir,
       execFn,
       now: Date.parse("2026-08-12T12:00:00.000Z"),
@@ -122,7 +147,7 @@ test("§4 설계 제약 4 거짓 경보 0: runWatchOnce with a CLEAN chain axis 
 });
 
 test("§1 설계 제약 5 판정 불가를 위조로 보고하지 않는다: CHAIN_QUERY_FAILED status alone (no TAMPER_DETECTED verdict) still opens an anomaly (badStatuses) but is never worded as TAMPER_DETECTED", () => {
-  const watchDir = fs.mkdtempSync(path.join(tmpdir(), "hyk239-watch-qf-"));
+  const watchDir = privateWatchDir("hyk239-watch-qf-");
   const notifyDir = fs.mkdtempSync(path.join(tmpdir(), "hyk239-notify-qf-"));
   try {
     const execFn = () =>
@@ -138,6 +163,7 @@ test("§1 설계 제약 5 판정 불가를 위조로 보고하지 않는다: CHA
       });
     const result = runWatchOnce({
       repoRoot: process.cwd(),
+      blockedTerminationScan: { harnessDir: SYNTHETIC_HARNESS_DIR },
       watchDir,
       execFn,
       now: Date.parse("2026-08-12T12:00:00.000Z"),
@@ -155,7 +181,7 @@ test("§1 설계 제약 5 판정 불가를 위조로 보고하지 않는다: CHA
       "a query failure must never be worded/matched as the TAMPER_DETECTED alarm",
     );
   } finally {
-    fs.rmSync(watchDir, { recursive: true, force: true });
+    fs.rmSync(path.dirname(watchDir), { recursive: true, force: true });
     fs.rmSync(notifyDir, { recursive: true, force: true });
   }
 });

@@ -1,12 +1,15 @@
-// HYK-368-ci-skip-observe-1 (slice 1, SHADOW): which test cells did the CI
-// run SKIP, and are they in the hand-written CI-legitimate-skip registry?
+// HYK-368-ci-skip-observe-1 (slice 1, shadow) + HYK-368-skip-red-2-1 (slice 2,
+// GATE): which test cells did the CI run SKIP, and are they in the
+// hand-written CI-legitimate-skip registry? A skipped cell that is NOT in the
+// registry -- or an observer that cannot tell -- turns the CI step RED.
 //
 // WHY: the green check a human sees at the merge button says nothing about
 // cells that were skipped. A skip caused by something the job itself is
 // supposed to guarantee (pwsh, gitleaks, POSIX sh) silently turns an
 // enforcement cell off. This observer makes the skip names visible, as
-// GitHub check-run annotations (readable anonymously), without ever changing
-// the job result.
+// GitHub check-run annotations (readable anonymously), and since slice 2 it
+// FAILS the step that calls it (ambient-sweep-report.mjs exits non-zero when
+// this observer does) instead of only printing.
 //
 // WHAT IT READS: the per-run logs the canonical runner (isolated-suite-
 // runner.mjs, via `npm test`) ALREADY writes inside the checkout --
@@ -17,25 +20,57 @@
 //   `﹣ <test name> (<ms>ms) # <reason>`   (U+FE63 symbol; `# SKIP` when no reason)
 // The runner is NOT touched (no change to isolated-suite-runner.mjs).
 //
-// WHAT IT PRINTS (notice annotations only; at most 9 lines -- GitHub shows
-// about 10 notices per step and ambient-sweep-report already uses 1):
-//   1 summary line, <= MAX_UNREGISTERED_SHOWN names NOT in the registry,
-//   1 "more" line, 1 registry-unseen line, 1 cross-check line.
-// A missing / unreadable / cut-off input is an "OBSERVATION UNAVAILABLE"
-// notice -- never a silent zero.
+// WHAT IT DECIDES (rc 1 = the calling step goes red; the closed side: whatever
+// the observer cannot decide is red, never a silent zero):
+//   rc 1  at least one skipped cell is NOT in the registry     -> ::error unregistered
+//   rc 1  extracted skip count != the runner's own `skipped N`   -> ::error mismatch
+//   rc 1  no `skipped N` summary line in the log(s)              -> ::error summary
+//   rc 1  runner log directory / full-runner-<N>.log missing or unreadable,
+//         registry unreadable or invalid, internal error
+//                                  -> ::error "OBSERVATION UNAVAILABLE"
+//   rc 0  everything else. A registry entry that matched no skipped cell this
+//         run is only a ::warning (registry-unseen), never red.
 //
-// WHAT IT IS NOT: a gate. Every function returns rc 0 and the CLI exits 0
-// for every input. Turning "NOT registered" into red is a later slice that
-// needs the owner's ruling on the shadow values first.
+// WHAT IT PRINTS (at most 5 annotations per run):
+//   1 summary notice (counts + `step result: pass|FAIL`),
+//   1 `unregistered` ERROR = EVERY skipped cell NOT in the registry, one body
+//     line per cell (at most MAX_UNREGISTERED_SHOWN lines, then one
+//     "N more ... not shown" line), then WHERE to add the missing entry: one
+//     object appended to the `entries` array of scripts/check/ci-legit-skips.json
+//     (with the shape of an existing entry) and the rule that a skip caused by
+//     pwsh / gitleaks / POSIX sh missing is never registered,
+//   1 `registered` notice = the same list shape for the cells the registry
+//     covers (what passed as a legitimate skip is visible too),
+//   1 registry-unseen WARNING, 1 cross-check ERROR (summary / mismatch).
+// An annotation body has several lines; they are joined with `%0A` (the
+// workflow-command data escape for a newline, with `%` -> `%25` first). An
+// OBSERVATION UNAVAILABLE error names what could not be done and where to look.
+//
+// WHAT IT IS NOT: a check of what PASSED. It gates the skip list only; a test
+// that never ran for another reason is not its business. It also cannot tell
+// a legitimate skip from a hidden one by name alone (see HONEST LIMITS 2, 3).
 //
 // HONEST LIMITS: (1) the spec skip-line shape was captured on Node v26; CI
-// pins Node 20 whose spec reporter was not run here -- the cross-check line
-// (extracted names vs the runner's own `skipped N` summary) is what notices a
-// shape change. (2) A test that silently `return`s instead of skipping is
+// pins Node 20 whose spec reporter was not run here -- the cross-check (extracted
+// names vs the runner's own `skipped N` summary) is what notices a shape
+// change, and since slice 2 that cross-check is RED, so a Node 20 shape that
+// differs turns the CI step red (the CI run of the slice-2 change is its first
+// measurement). (2) A test that silently `return`s instead of skipping is
 // invisible to any log reader. (3) A skip name carries no file path: the
-// registry matches by a literal substring of the cell name. (4) The registry
-// is hand-written from reading the sources; it has not been measured against
-// a real CI run.
+// registry matches by a literal substring of the cell name, so one registered
+// substring also covers any other cell whose name contains it. (4) The registry
+// is hand-written from reading the sources and holds 25 entries: entries 1-7
+// were counted at two real CI runs, entries 8-15 matched by name to CI notices
+// or derived from the sources, entries 16-25 found NOT registered in one CI
+// notice; a later CI run was reported (transcribed by the orchestrator, not
+// measured by this change) as `25 skipped, 25 registered, 0 NOT registered`.
+// (5) The number of annotations per group is a design choice, not a measured
+// GitHub limit: "about 10 per step, 50 per job" comes from a GitHub community
+// discussion (not from the docs), the maximum size of ONE annotation message
+// was not measured here, and whether the `%0A` newlines survive into the
+// anonymous REST `check-runs/<id>/annotations` `message` field is shown only
+// by a CI run with this format. (6) Neither the red wording nor the exit code
+// was run on Linux / Node 20 here; the CI run is the first real measurement.
 import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -45,7 +80,14 @@ import {
   scrubName,
 } from "./ci-fail-annotate.mjs";
 
-export const MAX_UNREGISTERED_SHOWN = 5;
+// Lines listed inside ONE notice per group (NOT registered / registered); the
+// rest is summed in a last "N more" line. Per-line text is cut to
+// MAX_NAME_SHOWN + MAX_REASON_SHOWN characters, so a full notice is about
+// 60 x 170 = 10 KB. (Size limit of one annotation message: see HONEST LIMITS.)
+export const MAX_UNREGISTERED_SHOWN = 60;
+export const MAX_REGISTERED_SHOWN = 60;
+export const MAX_NAME_SHOWN = 100;
+export const MAX_REASON_SHOWN = 60;
 export const MAX_UNSEEN_IDS_SHOWN = 8;
 export const DEFAULT_REGISTRY_PATH = fileURLToPath(
   new URL("./ci-legit-skips.json", import.meta.url),
@@ -137,13 +179,31 @@ function escapeData(s) {
     .replace(/\n/g, "%0A");
 }
 
-function notice(subtitle, body) {
+function annotation(level, subtitle, body) {
   const title = subtitle ? `${TITLE} ${subtitle}` : TITLE;
-  return `::notice title=${title}::${escapeData(body)}`;
+  return `::${level} title=${title}::${escapeData(body)}`;
 }
+const notice = (subtitle, body) => annotation("notice", subtitle, body);
+const warning = (subtitle, body) => annotation("warning", subtitle, body);
+const error = (subtitle, body) => annotation("error", subtitle, body);
 
-function unavailable(reason) {
-  return { rc: 0, lines: [notice("", `OBSERVATION UNAVAILABLE -- ${reason}`)] };
+// Where a human looks when the observer itself is what failed (slice 2: such a
+// failure is RED -- the closed side -- and the message says what to open).
+const REGISTRY_REL_PATH = "scripts/check/ci-legit-skips.json";
+const LOG_WHERE =
+  "red on purpose: without the runner log this step cannot tell which test cells were skipped. Look at the 'check test suites' step above: the runner writes .harness/full-runner-<N>.log inside the checkout (no log = the runner did not start or died early)";
+const REGISTRY_WHERE = `red on purpose: without a readable registry this step cannot tell which skips are legitimate. Open ${REGISTRY_REL_PATH}: it needs a top-level "entries" array, every entry a non-empty id / name_contains / reason / basis, and unique ids`;
+const INTERNAL_WHERE =
+  "red on purpose: the skip observer itself failed. Re-run the job; if it repeats, run `node scripts/check/ci-skip-observe.mjs .harness` in the same checkout";
+const CROSS_CHECK_WHERE =
+  "red on purpose: the skip list cannot be trusted without the cross-check. Compare the skipped cells with the `skipped N` line at the end of .harness/full-runner-<N>.log (the 'check test suites' step above)";
+
+// ONE red annotation + rc 1: the observer could not decide.
+function unavailable(reason, where) {
+  return {
+    rc: 1,
+    lines: [error("", `OBSERVATION UNAVAILABLE -- ${reason} -- ${where}`)],
+  };
 }
 
 function readRunnerLogs(dir, { readdir, readFile }) {
@@ -179,76 +239,148 @@ function readRunnerLogs(dir, { readdir, readFile }) {
   };
 }
 
+// One body line = one skipped cell. A name / reason cannot hold a line break:
+// SKIP_LINE_RE's `.` never matches CR, LF, U+2028 or U+2029, so a skip is
+// extracted only from one physical line. `%` is escaped later by escapeData
+// (`%` -> `%25` BEFORE the line joins become `%0A`), so a literal `%0A` typed
+// inside a name stays text instead of becoming a second body line, and
+// scrubName turns `::` into `: :` so a name cannot open a second workflow
+// command.
+function shorten(text, max) {
+  return text.length > max ? `${text.slice(0, max - 1)}…` : text;
+}
+
 function skipLabel(skip) {
-  const name = scrubName(skip.name);
-  const reason = skip.reason === "SKIP" ? "" : scrubName(skip.reason);
+  const name = shorten(scrubName(skip.name), MAX_NAME_SHOWN);
+  const reason =
+    skip.reason === "SKIP"
+      ? ""
+      : shorten(scrubName(skip.reason), MAX_REASON_SHOWN);
   return reason ? `${name} -- ${reason}` : name;
 }
 
-function buildLines({ run, entries }) {
+// The lines of ONE annotation for a whole group of skipped cells: a header
+// line, one line per cell (at most `cap`), and a last "N more ... not shown"
+// line when the group is longer than the cap. The lines are joined with "\n";
+// annotation() encodes them as `%0A` (GitHub workflow-command data escaping).
+function listBody(header, items, cap, moreWord) {
+  const body = [header, ...items.slice(0, cap)];
+  if (items.length > cap) {
+    body.push(
+      `${items.length - cap} more ${moreWord} skip(s) not shown (${items.length} total, ${cap} shown)`,
+    );
+  }
+  return body;
+}
+
+// The red message for NOT-registered cells (slice 2): the header says what is
+// wrong and where the fix goes, the cells follow, and the last lines show the
+// shape of ONE entry and the rule that decides whether a cell may be
+// registered at all.
+function unregisteredError(unregistered) {
+  const header = `NOT-registered skipped cells (${unregistered.length}) -- add ONE entry per cell to the \`entries\` array of ${REGISTRY_REL_PATH} (append an object after the last entry), or fix the cause of the skip:`;
+  return error(
+    "unregistered",
+    [
+      ...listBody(
+        header,
+        unregistered.map(skipLabel),
+        MAX_UNREGISTERED_SHOWN,
+        "NOT-registered",
+      ),
+      'Entry shape (copy an existing entry of that file): {"id": "<unique-short-id>", "name_contains": "<a literal part of the cell name above>", "file": "<test file path>", "reason": "...", "basis": "...", "why_ci_cannot": "...", "recheck_when": "..."}',
+      "Register ONLY a skip the CI job structurally cannot avoid. A skip caused by pwsh, gitleaks or POSIX sh missing is NOT registrable: the job guarantees those, so such a skip means the job itself broke -- fix the job.",
+    ].join("\n"),
+  );
+}
+
+function registeredNotice(registered) {
+  return notice(
+    "registered",
+    listBody(
+      `registered skipped cells (${registered.length}):`,
+      registered.map((skip) => `[${skip.id}] ${skipLabel(skip)}`),
+      MAX_REGISTERED_SHOWN,
+      "registered",
+    ).join("\n"),
+  );
+}
+
+// Splits the skipped cells into registered (with the matching entry id) and
+// NOT registered; `unseen` = registry entries that matched no skipped cell.
+function classifySkips(skips, entries) {
   const registered = [];
   const unregistered = [];
   const matchedIds = new Set();
-  for (const skip of run.skips) {
+  for (const skip of skips) {
     const hit = entries.find((e) => skip.name.includes(e.name_contains));
     if (hit) {
-      registered.push(skip);
+      registered.push({ ...skip, id: hit.id });
       matchedIds.add(hit.id);
     } else {
       unregistered.push(skip);
     }
   }
   const unseen = entries.filter((e) => !matchedIds.has(e.id));
+  return { registered, unregistered, unseen };
+}
+
+function unseenWarning(unseen) {
+  const shown = unseen.slice(0, MAX_UNSEEN_IDS_SHOWN).map((e) => e.id);
+  const more =
+    unseen.length > shown.length
+      ? ` (+${unseen.length - shown.length} more)`
+      : "";
+  return warning(
+    "registry-unseen",
+    `${unseen.length} registry ${unseen.length === 1 ? "entry" : "entries"} matched no skipped cell this run: ${shown.join(", ")}${more}`,
+  );
+}
+
+// The cross-check against the runner's own `skipped N` is part of the
+// verdict: a count that cannot be confirmed means the extraction may have
+// missed a skipped cell, so the closed side is red. Returns the ::error line,
+// or null when the extracted count equals the runner's summary.
+function crossCheckError(run) {
+  if (run.summarySkipped === null) {
+    return error(
+      "summary",
+      `no 'skipped N' summary line in the runner log(s) -- extracted count cannot be cross-checked (log cut off, or the reporter shape differs) -- ${CROSS_CHECK_WHERE}`,
+    );
+  }
+  if (run.summarySkipped !== run.skips.length) {
+    return error(
+      "mismatch",
+      `extracted ${run.skips.length} skip name(s) but the runner summary says skipped=${run.summarySkipped} -- some skipped cell was not extracted (shape differs? suite-level skip?) -- ${CROSS_CHECK_WHERE}`,
+    );
+  }
+  return null;
+}
+
+function buildLines({ run, entries }) {
+  const { registered, unregistered, unseen } = classifySkips(
+    run.skips,
+    entries,
+  );
+  const crossCheck = crossCheckError(run);
+  const red = unregistered.length > 0 || crossCheck !== null;
   const lines = [
     notice(
       "",
-      `run ${run.runNumber} [${run.files}]: ${run.skips.length} skipped · ${registered.length} registered · ${unregistered.length} NOT registered · ${unseen.length} registry ${unseen.length === 1 ? "entry" : "entries"} unseen · shadow (job result unchanged)`,
+      `run ${run.runNumber} [${run.files}]: ${run.skips.length} skipped · ${registered.length} registered · ${unregistered.length} NOT registered · ${unseen.length} registry ${unseen.length === 1 ? "entry" : "entries"} unseen · step result: ${red ? "FAIL" : "pass"}`,
     ),
   ];
-  for (const skip of unregistered.slice(0, MAX_UNREGISTERED_SHOWN)) {
-    lines.push(notice("unregistered", skipLabel(skip)));
-  }
-  if (unregistered.length > MAX_UNREGISTERED_SHOWN) {
-    lines.push(
-      notice(
-        "more",
-        `${unregistered.length - MAX_UNREGISTERED_SHOWN} more NOT-registered skip(s) not shown (${unregistered.length} total, ${MAX_UNREGISTERED_SHOWN} shown)`,
-      ),
-    );
-  }
-  if (unseen.length > 0) {
-    const shown = unseen.slice(0, MAX_UNSEEN_IDS_SHOWN).map((e) => e.id);
-    const more =
-      unseen.length > shown.length
-        ? ` (+${unseen.length - shown.length} more)`
-        : "";
-    lines.push(
-      notice(
-        "registry-unseen",
-        `${unseen.length} registry ${unseen.length === 1 ? "entry" : "entries"} matched no skipped cell this run: ${shown.join(", ")}${more}`,
-      ),
-    );
-  }
-  if (run.summarySkipped === null) {
-    lines.push(
-      notice(
-        "summary",
-        "no 'skipped N' summary line in the runner log(s) -- extracted count cannot be cross-checked (log cut off, or the reporter shape differs)",
-      ),
-    );
-  } else if (run.summarySkipped !== run.skips.length) {
-    lines.push(
-      notice(
-        "mismatch",
-        `extracted ${run.skips.length} skip name(s) but the runner summary says skipped=${run.summarySkipped} -- some skipped cell was not extracted (shape differs? suite-level skip?)`,
-      ),
-    );
-  }
-  return lines;
+  if (unregistered.length > 0) lines.push(unregisteredError(unregistered));
+  if (registered.length > 0) lines.push(registeredNotice(registered));
+  if (unseen.length > 0) lines.push(unseenWarning(unseen));
+  if (crossCheck !== null) lines.push(crossCheck);
+  return { rc: red ? 1 : 0, lines };
 }
 
-// Pure-ish core. ALWAYS returns { rc: 0, lines }; every input problem is an
-// "OBSERVATION UNAVAILABLE" line, never a thrown error or a silent zero.
+// Pure-ish core. Returns { rc, lines }: rc 1 = the calling step must go red
+// (NOT-registered skip, failed cross-check, or an observer that could not
+// decide); rc 0 = nothing to fail. Every input problem is an "OBSERVATION
+// UNAVAILABLE" error line, never a thrown error or a silent zero.
 export function observeSkips({
   dir = DEFAULT_LOG_DIR,
   registryPath = DEFAULT_REGISTRY_PATH,
@@ -260,17 +392,22 @@ export function observeSkips({
     if (!registry.ok) {
       return unavailable(
         `registry ${registryPath} unreadable or invalid: ${registry.error}`,
+        REGISTRY_WHERE,
       );
     }
     const run = readRunnerLogs(dir, { readdir, readFile });
-    if (run.error) return unavailable(run.error);
-    return { rc: 0, lines: buildLines({ run, entries: registry.entries }) };
+    if (run.error) return unavailable(run.error, LOG_WHERE);
+    return buildLines({ run, entries: registry.entries });
   } catch (err) {
-    return unavailable(`internal error (${err?.name ?? "Error"})`);
+    return unavailable(
+      `internal error (${err?.name ?? "Error"})`,
+      INTERNAL_WHERE,
+    );
   }
 }
 
-// CLI body. ALWAYS returns 0 (shadow).
+// CLI body. Returns the verdict's rc (1 = red, 0 = pass). A closed stdout
+// does not change the verdict.
 export function runObserveCli(
   argv,
   {
@@ -279,7 +416,7 @@ export function runObserveCli(
     write = (s) => process.stdout.write(s),
   } = {},
 ) {
-  const { lines } = observeSkips({
+  const { rc, lines } = observeSkips({
     dir: argv[0] || DEFAULT_LOG_DIR,
     registryPath: argv[1] || DEFAULT_REGISTRY_PATH,
     readdir,
@@ -288,9 +425,9 @@ export function runObserveCli(
   try {
     write(`${lines.join("\n")}\n`);
   } catch {
-    // stdout closed: nothing left to report to, and the exit code stays 0
+    // stdout closed: nothing left to report to; the verdict's rc still counts
   }
-  return 0;
+  return rc;
 }
 
 const invokedDirectly =

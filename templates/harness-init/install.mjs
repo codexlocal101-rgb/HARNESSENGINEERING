@@ -1093,6 +1093,17 @@ export const ENFORCEMENT_CHECK_FILES = [
   "controlroom-fresh.test.mjs",
   "path-normalize.mjs",
   "path-normalize.test.mjs",
+  // HYK-512 slice 1 (shadow): the write hooks (role-guard, pm-guard,
+  // done-line-write-guard, report-style-guard) load path-identity.mjs lazily
+  // with a dynamic import() inside try/catch, so this list's static-import
+  // closure check cannot see that edge -- it is listed here on purpose so an
+  // installed hook can record shadow lines. path-shadow-report.mjs reads that
+  // log (read-only). A hook copy without path-identity.mjs keeps working
+  // (the shadow just does nothing).
+  "path-identity.mjs",
+  "path-identity.test.mjs",
+  "path-shadow-report.mjs",
+  "path-shadow-report.test.mjs",
   // pm-guard.mjs is NOT copied raw here -- installPmGuard below rewrites
   // its CONTROL_ROOM_ROOT constant for this target first (HYK-309).
   "pm-guard.test.mjs",
@@ -1270,6 +1281,15 @@ export const ENFORCEMENT_CHECK_FILES = [
   "ci-skip-observe.mjs",
   "ci-skip-observe.test.mjs",
   "ci-legit-skips.json",
+  // HYK-476-abs-guard-ab1-1 (report-only): enforce.yml's new step calls
+  // `node scripts/check/abs-path-literal-guard.mjs`; without this copy an
+  // installed solo-full target's CI would be red on that step (the workflow
+  // reference closure test in install-copylist-closure.test.mjs). The guard
+  // imports only node builtins and (dynamically) ./quality-check.mjs, already
+  // listed above; its paired test imports only the guard and reads the copied
+  // enforce.yml.
+  "abs-path-literal-guard.mjs",
+  "abs-path-literal-guard.test.mjs",
   // HYK-209-frame-repair-1 ⓐ': the closure check below found these THREE
   // pre-existing gaps -- review-gate.mjs imports envelope-archive.mjs and
   // review-approval-binding.mjs; relay-handshake.test.mjs imports
@@ -1430,6 +1450,21 @@ export const ENFORCEMENT_CHECK_FILES = [
   "retirement-auto-author-core.test.mjs",
   "hyk412-never-consumed-retire-core.mjs",
   "hyk412-never-consumed-retire-core.test.mjs",
+  // HYK-419-autoauthor-shadow-4 (2R-3): retirement-auto-author-shadow-cli.mjs
+  // gained two more static imports in 2R (HYK-419-autoauthor-shadow-2) --
+  // header-task-id-shared.mjs (정본 task_id 해석기, imports reject-streak.mjs,
+  // 이미 설치됨) and retirement-record-writer.mjs (표지 뒤 작성기, 소스는 node
+  // 내장만 import · 짝 시험이 retirement-record-core.mjs 를 import 하며 그것도
+  // 이미 설치됨) -- and neither was
+  // in this list, so the installed CLI died with ERR_MODULE_NOT_FOUND (실측:
+  // install-copylist-closure 닫힘 칸 + install-net-closure 의 설치 실행 칸).
+  // 둘 다 .test.mjs 짝이 있어 이 목록의 규약대로 짝으로 편입했다. CLI 의 또 다른
+  // 새 import 인 pm-guard.mjs 는 이 목록이 아니라 installPmGuard 의 치환 경로로
+  // 깔린다(위 closure 시험의 EXEMPT_FROM_CLOSURE) -- 여기에 넣지 않는다.
+  "header-task-id-shared.mjs",
+  "header-task-id-shared.test.mjs",
+  "retirement-record-writer.mjs",
+  "retirement-record-writer.test.mjs",
 ];
 
 // HYK-209-install-closure-1 §2 ⓑ.2 (coder.md 표): the install-net-closure

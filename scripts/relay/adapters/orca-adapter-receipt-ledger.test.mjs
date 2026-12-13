@@ -28,7 +28,11 @@ import {
 } from "./orca-adapter.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
-const SCRATCH_ROOT = join(tmpdir(), "hyk413-seat-binding-scratch");
+// HYK-510 2R 조각 a(판정 2322 §3-3): 공용 임시 폴더 바로 아래 «고정 이름»이면 같은 시험을
+// 동시에 도는 두 실행이 서로의 루트를 `after` 에서 지운다 -- 실행마다 새 mkdtemp 부모로 바꾼다.
+const SCRATCH_ROOT = mkdtempSync(
+  join(tmpdir(), "hyk413-seat-binding-scratch-"),
+);
 
 function withFixtureDir(prefix, fn) {
   mkdirSync(SCRATCH_ROOT, { recursive: true });

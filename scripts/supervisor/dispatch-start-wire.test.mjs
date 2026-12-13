@@ -37,6 +37,7 @@ import {
   judgeDispatchStartForRepo,
   judgeDispatchStartAcrossWorktrees,
   runOrchStallDetect,
+  parseArgs,
   DISPATCH_START_WIRE_STATUS,
   DISPATCH_START_SCAN_FAILURE,
 } from "./orch-stall-detect.mjs";
@@ -1014,6 +1015,148 @@ test("NC mutation/start-wire #5 (필수, §R2): «결과 파일 존재만으로 
       "mutant must regress to REVIEW's exact P1 repro (result-file-exists alone means 'done') -- RED signal proving the resultFileDone/task_id-match check is load-bearing (coder-task.md §R2)",
     );
   });
+});
+
+// ---------------------------------------------------------------------------
+// HYK-510 2R 조각 a (판정 2322 §3-1) -- 관제실 관측 저장소 경로 주입 인자 1개
+// (`--dispatch-start-store <경로>`)의 «감지기 쪽» 계약. 아래 칸은 전부 합성 저장소 · 가짜
+// orca · «기록만 하는» 저장소 seam 을 쓴다 -- 실제 관제실 파일 읽기·쓰기 0, 실제 orca 0
+// (옛 코드에서 빨갛게 돌 때도 실제 관제실 파일 접촉 0). 기대값(기본 경로 문자열 · 인자 값)은
+// 이 칸 안에 손으로 적은 값이다. (감시 러너 -> 자식 감지기 전달 칸은 schedule-plan-core.test.mjs.)
+// ---------------------------------------------------------------------------
+const HYK510_DEFAULT_STORE_LITERAL =
+  "D:/문서관리/하네스-관제실/watch/dispatch-start-observations.json";
+
+function hyk510RecordingStoreSeams() {
+  const calls = { exists: [], read: [], mkdir: [], write: [] };
+  return {
+    calls,
+    seams: {
+      dispatchStartExistsFn: (p) => {
+        calls.exists.push(p);
+        return false;
+      },
+      dispatchStartReadFn: (p) => {
+        calls.read.push(p);
+        return null;
+      },
+      dispatchStartMkdirFn: (p) => {
+        calls.mkdir.push(p);
+      },
+      dispatchStartWriteFn: (p, text) => {
+        calls.write.push({ path: p, text });
+      },
+    },
+  };
+}
+
+// 활성 배달이 있는 합성 저장소 하나 + 그 워크트리를 «보는» 가짜 orca 로 감지기를 돌린다.
+function hyk510RunDetector(extraArgv, extraOpts) {
+  return withTempDir("hyk510-dsstore-", (dir) => {
+    initPlainGitRepo(dir);
+    writeTaskFile(dir, {
+      taskId: "HYK-510-T",
+      droppedAt: "2026-08-05 05:41",
+    });
+    const now = Date.parse("2026-08-05T05:50:00+09:00");
+    const worktreePath = gitWorktreeSelfPath(dir);
+    const execFn = fakeOrcaExecFn({
+      terminals: [{ handle: "term_hyk510", worktreePath }],
+      showsByHandle: {
+        term_hyk510: {
+          ok: true,
+          result: { terminal: { lastOutputAt: now - 60_000, title: "CODER" } },
+        },
+      },
+    });
+    const { result } = runOrchStallDetect(
+      [
+        "--repo-root",
+        dir,
+        "--now",
+        new Date(now).toISOString(),
+        "--json",
+        ...extraArgv(dir),
+      ],
+      { execFn, ...extraOpts },
+    );
+    return { dir, worktreePath, result };
+  });
+}
+
+test('HYK-510 2R a: parseArgs -- `--dispatch-start-store <값>` 은 dispatchStartStorePath 로 · 값이 빠지면 ""(관제실 경로로 조용히 떨어지지 않게 fail-closed) · 안 주면 null · 옛 필드는 값 무변 (3/3)', () => {
+  assert.equal(
+    parseArgs(["--repo-root", "x", "--dispatch-start-store", "S"])
+      .dispatchStartStorePath,
+    "S",
+  );
+  assert.equal(
+    parseArgs(["--repo-root", "x", "--dispatch-start-store"])
+      .dispatchStartStorePath,
+    "",
+  );
+  assert.deepEqual(parseArgs(["--repo-root", "x", "--json"]), {
+    pledgesPath: null,
+    nowIso: null,
+    thresholdSeconds: undefined,
+    json: true,
+    repoRoot: "x",
+    unconsumedNoticeStatePath: null,
+    dispatchStartStorePath: null,
+  });
+});
+
+test("HYK-510 2R a: runOrchStallDetect -- `--dispatch-start-store` 를 주면 그 경로 하나만 읽고 쓴다(기본 관제실 경로 접촉 0) (1/1)", () => {
+  const { calls, seams } = hyk510RecordingStoreSeams();
+  let injected;
+  const { worktreePath, result } = hyk510RunDetector((dir) => {
+    injected = join(dir, "synthetic-store", "observations.json");
+    return ["--dispatch-start-store", injected];
+  }, seams);
+  assert.equal(result.dispatchStart.status, DISPATCH_START_WIRE_STATUS.JUDGED);
+  assert.deepEqual(calls.exists, [injected]);
+  assert.deepEqual(calls.read, []);
+  assert.deepEqual(calls.mkdir, [dirname(injected)]);
+  assert.deepEqual(
+    calls.write.map((c) => c.path),
+    [injected],
+  );
+  assert.ok(
+    Object.keys(JSON.parse(calls.write[0].text)).includes(worktreePath),
+    "저장소에는 이 합성 워크트리 한 키가 이어붙는다",
+  );
+});
+
+test("HYK-510 2R a: runOrchStallDetect -- 인자가 없으면 지금과 똑같이 관제실 고정 경로 하나를 읽고 쓴다(바이트 무변 고정) (1/1)", () => {
+  const { calls, seams } = hyk510RecordingStoreSeams();
+  const { result } = hyk510RunDetector(() => [], seams);
+  assert.equal(result.dispatchStart.status, DISPATCH_START_WIRE_STATUS.JUDGED);
+  assert.deepEqual(calls.exists, [HYK510_DEFAULT_STORE_LITERAL]);
+  assert.deepEqual(calls.read, []);
+  assert.deepEqual(calls.mkdir, ["D:/문서관리/하네스-관제실/watch"]);
+  assert.deepEqual(
+    calls.write.map((c) => c.path),
+    [HYK510_DEFAULT_STORE_LITERAL],
+  );
+});
+
+test("HYK-510 2R a: runOrchStallDetect -- `--dispatch-start-store` 의 값이 빈 문자열이면 관제실 경로로 떨어지지 않고 STORE_FAILED 로 드러난다(fail-closed) (1/1)", () => {
+  const calls = { exists: [] };
+  const { result } = hyk510RunDetector(() => ["--dispatch-start-store", ""], {
+    dispatchStartExistsFn: (p) => {
+      calls.exists.push(p);
+      return false;
+    },
+    dispatchStartMkdirFn: () => {},
+    dispatchStartWriteFn: (p) => {
+      throw new Error(`write refused for store path ${JSON.stringify(p)}`);
+    },
+  });
+  assert.equal(
+    result.dispatchStart.status,
+    DISPATCH_START_WIRE_STATUS.STORE_FAILED,
+  );
+  assert.deepEqual(calls.exists, [""]);
 });
 
 // ---------------------------------------------------------------------------

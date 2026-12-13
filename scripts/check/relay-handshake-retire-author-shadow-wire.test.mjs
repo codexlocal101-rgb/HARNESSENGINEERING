@@ -588,3 +588,225 @@ test("(I) 자식이 exit 0인데 stdout이 비어 있어도 줄이 0개가 되�
   assert.match(lines[0], /^retire-author-shadow: MALFORMED_OUTPUT /);
   assert.match(lines[0], /\(shadow -- 아무것도 차단하지 않음\)$/);
 });
+
+// ---------------------------------------------------------------------------
+// HYK-419-autoauthor-shadow-2 (판정 1822 §4) -- «막힌 라운드»(BLOCKED /
+// NEEDS_INPUT 정지 종결)가 소비되는 «가장 이른 순간»에 그림자 줄이 정확히
+// 한 줄 찍힌다. 1R 판은 이 길에서 줄이 0개였다(실제 소비 49줄 중 BLOCKED 라운드
+// 0줄). 기대 문자열은 손으로 적은 값이다. 합성 하니스 폴더 · 합성 원장만.
+// ---------------------------------------------------------------------------
+
+const AS2_BLOCKED_LABEL = "HYK-419-AS2-BLOCKED-1";
+const AS2_SHADOW_SUFFIX = "(shadow -- 아무것도 차단하지 않음)";
+
+function writeBlockedFixture(harnessDir, receiptPath, marker, label) {
+  mkdirSync(join(harnessDir, "rounds"), { recursive: true });
+  const taskText = `task_id: ${label}\ndropped_at: 2026-08-01 07:00 KST\n`;
+  writeFileSync(join(harnessDir, "coder-task.md"), taskText, "utf8");
+  // 배달 시점 스냅숏(자기 task 아카이브) -- 실제 운용에서는 게이트가 배달 직전
+  // 항상 남긴다.
+  writeFileSync(
+    join(harnessDir, "rounds", "coder-task-r1.md"),
+    taskText,
+    "utf8",
+  );
+  writeFileSync(
+    join(harnessDir, "coder.md"),
+    `task_id: ${label}\n\n${marker}: 시험용 사유\n`,
+    "utf8",
+  );
+  writeFileSync(
+    receiptPath,
+    `${JSON.stringify({ role: "CODER", harness_task_label: label })}\n`,
+    "utf8",
+  );
+}
+
+function consumeBlockedRound(marker) {
+  const harnessDir = tmpDir("hyk419-as2-blocked-harness-");
+  const ledgerDir = tmpDir("hyk419-as2-blocked-ledger-");
+  const ledger = join(ledgerDir, "l.json");
+  const lock = join(ledgerDir, "l.lock");
+  const receiptPath = join(ledgerDir, "receipts.jsonl");
+  try {
+    initAndAdmit(ledger, lock, AS2_BLOCKED_LABEL);
+    writeBlockedFixture(harnessDir, receiptPath, marker, AS2_BLOCKED_LABEL);
+    let lines;
+    let result;
+    withEnv(
+      {
+        ADMISSION_LEDGER_PATH: ledger,
+        ADMISSION_LOCK_PATH: lock,
+        DISPATCH_RECEIPT_PATH: receiptPath,
+      },
+      () => {
+        lines = captureConsoleLog(() => {
+          result = checkRelayHandshake({
+            role: "coder",
+            harnessDir,
+            now: FIXED_NOW_MS,
+          });
+        });
+      },
+    );
+    const roundsAfter = readdirSync(join(harnessDir, "rounds")).sort();
+    return { lines, result, roundsAfter };
+  } finally {
+    rmSync(harnessDir, { recursive: true, force: true });
+    rmSync(ledgerDir, { recursive: true, force: true });
+  }
+}
+
+test("HYK-419-as2 ⓑ BLOCKED 라운드 소비 -> 그림자 줄이 정확히 1줄(1R 판 0줄) · 문이 닫힌 이유와 «후속 이름표 못 앎»이 줄에 보인다", () => {
+  const { lines, result } = consumeBlockedRound(">>> BLOCKED");
+  const shadowLines = lines.filter((l) =>
+    l.startsWith("retire-author-shadow: "),
+  );
+  assert.equal(shadowLines.length, 1, JSON.stringify(lines));
+  assert.equal(
+    shadowLines[0],
+    `retire-author-shadow: JUDGED reason=GATE_CLOSED label=${AS2_BLOCKED_LABEL} ${AS2_SHADOW_SUFFIX} at=BLOCKED_TERMINATION gate=TOO_RECENT successor=none(unknown-at-consume)`,
+  );
+  // 판정 자체는 이 판 이전과 같다(관측이 반환값을 바꾸지 않는다).
+  assert.equal(result.ok, false);
+  assert.equal(result.state, "BLOCKED");
+  assert.equal(result.reason, "worker reported BLOCKED: 시험용 사유");
+});
+
+test("HYK-419-as2 ⓑ 관측은 «가장 이른 순간» -- 같은 소비에서 결과 봉투 보관은 일어나지만 줄은 보관 «전»(gate=TOO_RECENT)을 본다(보관 뒤였다면 RESULT_ARCHIVE_ALREADY_EXISTS)", () => {
+  const { lines, roundsAfter } = consumeBlockedRound(">>> BLOCKED");
+  assert.ok(
+    roundsAfter.includes("coder-r1.md"),
+    `전제: 같은 소비의 정지 후속효과(결과 봉투 보관)는 그대로 실행됐다: ${JSON.stringify(roundsAfter)}`,
+  );
+  const shadow = lines.find((l) => l.startsWith("retire-author-shadow: "));
+  assert.match(shadow, / gate=TOO_RECENT /);
+  assert.equal(shadow.includes("RESULT_ARCHIVE_ALREADY_EXISTS"), false);
+  assert.equal(shadow.includes("LEDGER_NOT_ACTIVE"), false);
+});
+
+test("HYK-419-as2 ⓑ NEEDS_INPUT 도 같은 길 -- 줄 정확히 1개", () => {
+  const { lines, result } = consumeBlockedRound(">>> NEEDS_INPUT");
+  const shadowLines = lines.filter((l) =>
+    l.startsWith("retire-author-shadow: "),
+  );
+  assert.equal(shadowLines.length, 1);
+  assert.match(shadowLines[0], / at=BLOCKED_TERMINATION gate=TOO_RECENT /);
+  assert.equal(result.state, "NEEDS_INPUT");
+});
+
+test("HYK-419-as2 ⓑ 판정이 불확실한 정지(MALFORMED_BLOCKED: `>>>` 없는 근접 미스)에는 관측도 하지 않는다 -- 줄 0개(기존 정지 후속효과와 같은 가드)", () => {
+  const { lines, result } = consumeBlockedRound("BLOCKED");
+  assert.equal(result.state, "MALFORMED_BLOCKED");
+  assert.equal(
+    lines.filter((l) => l.startsWith("retire-author-shadow: ")).length,
+    0,
+  );
+});
+
+test("HYK-419-as2 ⓑ runRetireAuthorShadowObservation: 지점을 주면 CLI 인자 끝에 --at=<지점> 하나만 더 붙고, 안 주면 인자 목록이 이전과 같다", () => {
+  const seen = [];
+  const base = {
+    role: "coder",
+    harnessDir: "H",
+    taskId: "HYK-419-AS2-ARGS-1",
+    doneAt: "2026-08-01 07:15:00 KST",
+    execFileFn: (cmd, args) => {
+      seen.push({ cmd, args });
+      return "retire-author-shadow: JUDGED reason=GATE_CLOSED label=HYK-419-AS2-ARGS-1 (shadow -- 아무것도 차단하지 않음)\n";
+    },
+    logFn: () => {},
+  };
+  runRetireAuthorShadowObservation(base);
+  runRetireAuthorShadowObservation({
+    ...base,
+    observationPoint: "BLOCKED_TERMINATION",
+  });
+  assert.equal(seen.length, 2);
+  const tail = (entry) => entry.args.slice(1);
+  assert.deepEqual(tail(seen[0]), [
+    "coder",
+    "HYK-419-AS2-ARGS-1",
+    "H",
+    "2026-08-01 07:15:00 KST",
+  ]);
+  assert.deepEqual(tail(seen[1]), [
+    "coder",
+    "HYK-419-AS2-ARGS-1",
+    "H",
+    "2026-08-01 07:15:00 KST",
+    "--at=BLOCKED_TERMINATION",
+  ]);
+});
+
+test("HYK-419-as2 ⓑ 호출 자리 정적 대조: 정지 종결 길의 호출은 봉투 보관 · 자리 반납 호출보다 «앞»에 있고, 새 정적 import 가 없다", () => {
+  const src = readFileSync(join(CHECK_DIR, "relay-handshake.mjs"), "utf8");
+  const blockedFn = src.slice(
+    src.indexOf("function runBlockedTerminationSideEffectsIfApplicable("),
+  );
+  const observe = blockedFn.indexOf("runRetireAuthorShadowObservation({");
+  const archive = blockedFn.indexOf("autoArchiveRoundEnvelope({");
+  const release = blockedFn.indexOf("spawnAdmissionAbortProcess(");
+  assert.ok(observe > 0 && archive > observe && release > observe);
+  // recordedAt 인자(소비 시각을 KST 초 문면으로)와 지점 표지가 같은 호출 안에 있다.
+  const callBlock = blockedFn.slice(observe, archive);
+  assert.match(
+    callBlock,
+    /doneAt: formatKstLike\(new Date\(now\)\.getTime\(\), "00:00:00"\)/,
+  );
+  assert.match(callBlock, /observationPoint: "BLOCKED_TERMINATION"/);
+  // 정적 import 목록에 그림자 결선 파일이 없다(스폰만 한다).
+  const importLines = src
+    .split(/\r\n|\r|\n/)
+    .filter((l) => /^import\b|^\} from /.test(l));
+  assert.equal(
+    importLines.some((l) =>
+      /retirement-auto-author|retirement-record-writer|dispatch-gate-decision/.test(
+        l,
+      ),
+    ),
+    false,
+  );
+});
+
+test("HYK-419-as2 ⓑ 차단 0: 격리 픽스처(그림자 CLI 형제 없음)에서 BLOCKED 라운드를 소비해도 정지 후속효과는 그대로 · 줄은 정확히 1개(OBSERVATION_ERROR)", () => {
+  const isolatedDir = tmpDir("hyk419-as2-blocked-isolated-");
+  const isolatedCheckDir = join(isolatedDir, "scripts", "check");
+  const harnessDir = tmpDir("hyk419-as2-blocked-isolated-harness-");
+  try {
+    mkdirSync(isolatedCheckDir, { recursive: true });
+    for (const name of [
+      "relay-handshake.mjs",
+      ...RELAY_HANDSHAKE_STATIC_SIBLINGS,
+    ]) {
+      writeFileSync(
+        join(isolatedCheckDir, name),
+        readFileSync(join(CHECK_DIR, name), "utf8"),
+        "utf8",
+      );
+    }
+    writeBlockedFixture(
+      harnessDir,
+      join(harnessDir, "receipts.jsonl"),
+      ">>> BLOCKED",
+      AS2_BLOCKED_LABEL,
+    );
+    const res = spawnSync(
+      process.execPath,
+      [join(isolatedCheckDir, "relay-handshake.mjs"), "coder", harnessDir],
+      { encoding: "utf8", env: { ...process.env } },
+    );
+    const shadowLines = res.stdout
+      .split(/\r\n|\r|\n/)
+      .filter((l) => l.startsWith("retire-author-shadow: "));
+    assert.equal(shadowLines.length, 1, JSON.stringify(res.stdout));
+    assert.match(shadowLines[0], /^retire-author-shadow: OBSERVATION_ERROR /);
+    assert.ok(
+      readdirSync(join(harnessDir, "rounds")).includes("coder-r1.md"),
+      "정지 후속효과(결과 봉투 보관)는 관측 실패와 무관하게 그대로 실행됐다",
+    );
+  } finally {
+    rmSync(isolatedDir, { recursive: true, force: true });
+    rmSync(harnessDir, { recursive: true, force: true });
+  }
+});

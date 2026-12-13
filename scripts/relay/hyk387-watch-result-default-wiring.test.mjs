@@ -45,7 +45,9 @@ import { watchResult } from "./watch-result.mjs";
 // 푼다 -- 저장소 밖이라 git status에 절대 안 잡히고(과거 근거 그대로
 // 유지), 라이브 `.harness/`와 물리적으로 분리돼 있어 어떤 실제 라운드
 // 파일과도 경로를 공유하지 않는다.
-const SCRATCH_ROOT = join(tmpdir(), "hyk387-watchresult-scratch");
+// HYK-510 2R 조각 a(판정 2322 §3-3): 공용 임시 폴더 바로 아래 «고정 이름»이면 같은 시험을
+// 동시에 도는 두 실행이 서로의 루트를 지운다 -- 실행마다 새 mkdtemp 부모로 바꾼다.
+const SCRATCH_ROOT = mkdtempSync(join(tmpdir(), "hyk387-watchresult-scratch-"));
 
 async function withFixtureDirAsync(prefix, fn) {
   mkdirSync(SCRATCH_ROOT, { recursive: true });

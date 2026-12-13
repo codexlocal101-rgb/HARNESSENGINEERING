@@ -387,3 +387,79 @@ coder-task.md §3⑷ 원문("인과가 «없음»이면 → 고치지 말고 근
 - 다음에 같은 CI 실패가 다시 나면(재발), 이번 §7-3의 스텁 기법(정확히
   같은 방법)을 그대로 재사용해 표본을 더 쌓는 것이 이 라운드가 남기는
   가장 실용적인 다음 수.
+
+## 8. HYK-419-autoauthor-shadow-2 (2R 조각 a) — 왜 문이 안 열리나 + 결선 수리
+
+책임자 판정 1822 §4 · 1520 §2 · 0520 §4 의 받아 적은 값: 운용 소비 출력 49줄의
+`retire-author-shadow:` 는 `GATE_CLOSED` 48 · `LEDGER_PATH_UNRESOLVABLE` 1 ·
+`would-author` 0 이고, BLOCKED 로 끝난 라운드(HYK-510-cr-write-iso-1)에는 줄 자체가
+0 이었다(ORCH 실측). 아래는 이 라운드가 «합성 복사본»으로 다시 잰 값이다(실물
+쓰기 0 — 실제 BLOCKED 라운드의 실물 파일은 읽기만 해서 임시 폴더로 복사했다).
+
+### 8-1. 그림자 관측이 불리는 소비 길 (기준 = 7ec066f 의 relay-handshake.mjs 줄 번호)
+
+| 소비 길                                                                                                                                 | 그림자 호출? | 근거                                                                                                                                                  |
+| --------------------------------------------------------------------------------------------------------------------------------------- | ------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------- |
+| DONE 이 받아들여져 `runCompletionSideEffects` 끝(소비 영수증 발행 «뒤»)                                                                 | ✅ 1곳       | `:5018` — `runRetireAuthorShadowObservation` 의 유일한 프로덕션 호출                                                                                  |
+| BLOCKED / NEEDS_INPUT 정지 종결 `runBlockedTerminationSideEffectsIfApplicable`(`:5058`)                                                 | ❌ (1R 판)   | 호출 0. 이 라운드가 가드 `:5070` 바로 뒤, 봉투 보관 `:5077` · 자리 반납 `:5087` «앞»에 호출을 더했다                                                  |
+| STALE_DONE_PREDATES_DROP · CONSUMPTION_REFUSED_RUNNER_CONTRACT 거부(`runRetirementSideEffectsIfApplicable` `:4453` · 상태 집합 `:4412`) | ❌           | 호출 0 — **이 라운드도 잇지 않았다**(지시서가 정지 종결 길만 지목). 아래 8-3 ⑶ 에서 이 길이 사유 재확인이 실제로 참이 될 수 있는 유일한 길임을 적는다 |
+| MALFORMED_BLOCKED · AMBIGUOUS_BLOCKED · PENDING · 헤드 커밋 · 러너 계약 · 배달/G1 · base-copy 거부                                      | ❌           | 호출 0 (의도적 — 판정 자체가 불확실하거나 은퇴 축의 대상이 아니다)                                                                                    |
+
+### 8-2. 코어가 문을 «연다»고 판정하는 조건 전부 (파일:줄) 와 참이 되는 순간
+
+`hyk412-never-consumed-retire-core.mjs`(게이트) → `retirement-auto-author-core.mjs`(앵커). 순서가 계약이다.
+
+| 순  | 조건                                                                                | 코드                                            | 운용에서 참이 되는 «순간»                                                                                  |
+| --- | ----------------------------------------------------------------------------------- | ----------------------------------------------- | ---------------------------------------------------------------------------------------------------------- |
+| 1   | role · label 있음                                                                   | hyk412 core `:269`                              | 소비 때 알려진 값                                                                                          |
+| 2   | 원장에 예약이 있고 · 라벨 일치 · `ACTIVE` + `completed_at:null`                     | `checkLedgerFacts` `:169`(`:170` `:176` `:182`) | 배달 때 ACTIVE 가 되어 «소비 효과가 자리를 반납하기 전»까지만 참(DONE `:4992` · BLOCKED `:5087` 이후 거짓) |
+| 3   | 배달 영수증 정확히 1건                                                              | core `:283`                                     | 배달 때부터 참                                                                                             |
+| 4   | 결과 아카이브(`<role>-r<N>.md`) 없음                                                | `checkArchiveShapeFacts` `:196`(`:202`)         | 소비 효과의 봉투 보관(DONE `:4960` · BLOCKED `:5077`) «전»까지만 참                                        |
+| 5   | 자기 task 아카이브(`<role>-task-r<N>.md`) 있음                                      | `:213`                                          | 게이트가 배달 직전 스냅숏을 남길 때부터 참                                                                 |
+| 6   | 다음 순번 task 아카이브(`r<N+1>`) 없음                                              | `:220`                                          | 다음 라운드가 «배달»되기 전까지만 참                                                                       |
+| 7   | `admitted_at` 로부터 24h 이상(`SHADOW_STALE_THRESHOLD_MS`, 임시값)                  | core `:232` · facts `:41` `:303`                | 배달 후 24h 가 지난 뒤부터 참 — 보통 라운드는 그 전에 소비된다                                             |
+| 8   | 후속 이름표 비어 있지 않음                                                          | core `:298`                                     | ORCH 가 «다음 라운드 라벨»을 정하는 순간 — 소비(정지 종결) «뒤». 소비 길 안에는 그 값을 아는 코드가 없다   |
+| 9   | 앵커 4필드 · 경로 탈출 없음 · 실존 · 지문 일치 · recordedAt 형식 · 후속 이름표 문법 | auto-author core `:388`~`:431`                  | 소비 순간에 모두 알 수 있다(`recordedAt` = 소비 시각)                                                      |
+
+### 8-3. 실측 (합성 복사본 · 실제 BLOCKED 라운드 hyk510-cr-write-iso-1 의 실물 파일을 읽어서 복사)
+
+실제 값: admitted 2026-12-11T13:00:47Z · 소비(abort 기록 recordedAt) 15:27:04Z = **2시간 26분**, 영수증 1건, 결과 아카이브 `CODER-r1.md` 는 소비 «뒤»에 생김, 다음 라운드 `coder-task-r2.md` 는 03:41 KST 에 배달됨(소비 «뒤»).
+
+| 시나리오(합성)                                            | 판정             | 닫은 조건                          | 재확인(사유 재측정) |
+| --------------------------------------------------------- | ---------------- | ---------------------------------- | ------------------- |
+| S1 소비 순간(효과 «전») · 후속 이름표 없음                | GATE_CLOSED      | `TOO_RECENT`(2.4h < 24h)           | none/false          |
+| S1b 같은 순간 · 후속 이름표를 «알았다고 치면»             | GATE_CLOSED      | `TOO_RECENT`                       | none/false          |
+| S1c 반사실: 24h+ 지났고 후속도 안다고 치면(효과 «전»)     | AUTHORIZED_DRAFT | (열림)                             | **none/false**      |
+| S2 효과 «뒤»(원장 반납 · 봉투 보관 끝) · 24h+ · 후속 있음 | GATE_CLOSED      | `LEDGER_NOT_ACTIVE`                | none/false          |
+| S2b 원장 ACTIVE 인데 봉투 보관만 끝 · 24h+ · 후속 있음    | GATE_CLOSED      | `RESULT_ARCHIVE_ALREADY_EXISTS`    | none/false          |
+| S3 다음 라운드가 이미 배달된 뒤 · 24h+ · 후속 있음        | GATE_CLOSED      | `SUCCESSOR_ROUND_EXISTS`           | none/false          |
+| S4 영수증 0건                                             | GATE_CLOSED      | `DISPATCH_RECEIPT_NOT_EXACTLY_ONE` | none/false          |
+
+**결론(원인 — 전부):**
+
+1. **불리지 않음**: BLOCKED/NEEDS_INPUT 정지 종결 길과 거부(STALE · 러너 계약) 길은 호출 0 이었다 → BLOCKED 라운드에 줄 0. (이 라운드가 정지 종결 길을 잇는다.)
+2. **조건 불충족 — 호출 «위치»**: DONE 길의 호출(`:5018`)은 자리 반납 · 봉투 보관 «뒤»라 정상 경로에서는 원장이 `COMPLETED`(`LEDGER_NOT_ACTIVE`) · 결과 아카이브가 이미 있다(S2/S2b) — 즉 DONE 길에서는 열리기 어렵다. 합성 DONE 라운드를 실제 `checkRelayHandshake` 로 소비한 직후를 재현했다: 원장 `COMPLETED` · `rounds/` 에 `coder-r1.md` 생김 · 그림자 줄 `JUDGED reason=GATE_CLOSED` · 같은 사실을 코어에 넣으면(후속 이름표를 알았다고 쳐도) `LEDGER_NOT_ACTIVE` (운용 줄 48개 `GATE_CLOSED` 와 방향이 맞다. 단 기존 줄에는 gateState 가 출력되지 않아 «운용 줄 49개에서 직접 확인한 값»이 아니라 합성 재현이다).
+3. **조건 불충족 — 시간**: 소비 «가장 이른 순간»(효과 전)에서도 `TOO_RECENT`(실제 2시간 26분 vs 임시값 24시간)이다(S1). 24h 상수는 `retirement-auto-author-facts.mjs:41` 의 «임시값»이고 이 라운드 범위 밖이다.
+4. **후속 이름표 없음**: 소비 길은 후속 이름표를 «알 수 없다». 다음 라운드 라벨은 ORCH 가 «다음 배달» 때 정하므로 정지 종결 길은 항상 `successor=none(unknown-at-consume)` 이다.
+5. **그 밖(이 라운드가 새로 본 것)**: ⑴ 측정한 BLOCKED 모양(실물 1건 · 합성)에서는 결과 파일에 DONE 표지가 없고 원장이 ACTIVE 라 사유 재확인이 none 이었다(S1c 의 재확인이 none/false) — 정지 종결 길로는 `would-author` 가 참이 되지 못했다(DONE 이 함께 적힌 BLOCKED 파일 같은 다른 모양은 재지 않았다). 사유 재확인이 참이 될 수 있는 사유는 DONE 시각 파싱 불가 · STALE · 러너 계약 거부 같은 «거부 길» 쪽 사실이다. ⑵ 문이 «결과 아카이브 없음» 을 요구하는데, 쓰인 기록을 받는 정본 소비자(`admission-completion-adapter` RETIREMENT_RELEASED)는 «결과 아카이브가 있어야» 기록을 받아 준다 — 시험 칸 KNOWN GAP 이 지금 거동(거부)을 고정한다.
+
+**어디를 바꿔야 문이 열리는가 (이 라운드가 «하지 않은» 것):**
+
+- 후속 이름표: 다음 배달 순간을 아는 쪽 = 배달 게이트(dispatch-gate-decision) — 거기서 그림자/작성을 부르고 «배달하려는 라벨»을 후속 이름표로 넘겨야 한다(배달기 · 게이트 변경 = 이 라운드 금지).
+- 시간: `SHADOW_STALE_THRESHOLD_MS` 의 정본 상수화(facts 변경 = 범위 밖) + «소비 순간이 아닌 다른 순간(재소비 · 다음 배달)»에서 불러야 한다.
+- 아카이브 의미 불일치(⑵): hyk412 코어의 `resultArchiveExists:false` 와 소비자의 결과 아카이브 요구 중 하나를 바꾸는 설계 판단(코어 변경 = 금지).
+
+### 8-4. 이 라운드가 한 결선 수리
+
+- **ⓑ 관측 지점**: 정지 종결 길(BLOCKED · NEEDS_INPUT)에서 봉투 보관 · 자리 반납 «앞»에 `runRetireAuthorShadowObservation` 을 부른다. 그림자 CLI 에는 `--at=BLOCKED_TERMINATION` 한 개를 더 넘기고, CLI 는 줄 «끝»에 ` at=… gate=<문이 닫힌 이유> successor=none(unknown-at-consume)` 을 덧붙인다(지점이 없는 DONE 길 줄은 바이트 무변).
+- **ⓒ dropped_at 출처 = 정본**: 그림자 CLI 가 정본 `findArchivedRoundMeta`(task_id 일치 라운드 아카이브 사본 + 주석 · 따옴표 가림)를 «복사 없이» 부르고 그 값을 재확인에 주입한다(`droppedAtResolver`). 1R 검토의 합성 입력 B(주석 속 dropped_at) · A(live task 파일만 다음 라운드) · C(live 결과 파일이 다른 라벨)가 전부 `confirmed=false`.
+- **ⓓ 표지 뒤 작성**: 표지 파일(`RETIRE_AUTHOR_WRITE_FLAG_PATH` env 또는 기본 `D:/문서관리/하네스-관제실/retire-author-write.flag`)이 «있을 때만» · 문이 열리고 · 방금 live 로 다시 잰 재확인이 참일 때만 작성기를 부른다(결선 한 곳 = `tryWriteRetirementRecord`). 이 저장소는 그 파일을 만들지 않는다 — 기본 꺼짐.
+
+### 8-5. 정직 한계 (이 절)
+
+1. **정지 종결 길에서 `would-author` 가 참이 되는 모양을 못 만들었다**(8-3 ⑸-⑴, 측정한 모양에 한함) — 그림자는 이제 BLOCKED 라운드를 «본다»(줄 1개 · 닫힌 이유 표시)는 것이 전부다.
+2. **실제 작성은 운용에서 불리지 않는다**: 후속 이름표가 소비 길에 없어 문이 열리지 않는다. 표지를 켜도 지금은 기록이 쓰일 수 없다(합성 시험에서만 쓰인다).
+3. **쓰인 기록은 정본 소비자에게 거부된다**(KNOWN GAP 칸 · 합성 실측): 기록이 가리키는 아카이브가 «자기 task 사본»인데 소비자는 «결과 아카이브»를 요구한다.
+4. 라벨 결속(입력 C)은 «결과 파일의 task_id 선언이 0개»일 때 막지 않는다(소비 길은 그 에코를 이미 요구 — 단독 CLI 호출에서만 통과). 엄격하게 바꾸면 1R 의 열린 문 칸 10개가 빨개진다.
+5. `droppedAt` 은 정본의 «1차 조회»(네 번째 인자 resolvedDispatchId 없이)와 같은 호출 모양이다 — 같은 라벨 사본이 둘 이상이고 dispatch_id 로 고르는 경로(HYK-396)는 재현하지 않았다.
+6. 거부 길(STALE · 러너 계약)에는 호출 자리를 더하지 않았다.

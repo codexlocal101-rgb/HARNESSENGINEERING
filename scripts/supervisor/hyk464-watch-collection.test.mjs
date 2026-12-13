@@ -68,6 +68,14 @@ const THIS_DIR = dirname(fileURLToPath(import.meta.url));
 function tmpDir(prefix) {
   return mkdtempSync(join(tmpdir(), prefix));
 }
+// HYK-510 b-1: watchDir 의 부모(dirname)를 이 칸만의 폴더로 -- 감시 폴더의 부모에서
+// 통제 파일(stop-reasons.json 등)을 읽는 생산 코드가 공용 임시 폴더의 남의 파일을
+// 읽지 않게 한다. 정리는 칸 뒤 부모째.
+function privateWatchDir(prefix) {
+  const watchDir = join(tmpDir(prefix), "watch");
+  mkdirSync(watchDir);
+  return watchDir;
+}
 // HYK-460 4R P2-2 (with-temp-dir-thenable-guard.test.mjs 가 전 저장소를
 // 스캔해 강제하는 모양 그대로, dispatch-start-wire.test.mjs 와 동일 재현) --
 // `fn(dir)`가 돌려준 프로미스를 기다리지 않고 `finally`에서 곧바로
@@ -435,7 +443,7 @@ test("3R P1-3 결선: orch-stall-detect의 세 축(seat/idle/start)이 실제로
       1,
     );
 
-    const watchDir = mkdtempSync(join(tmpdir(), "hyk464-p13-watchdir-"));
+    const watchDir = privateWatchDir("hyk464-p13-watchdir-");
     try {
       // ★CLI 자신의 실제 stdout 모양(printResult, orch-stall-detect.mjs
       // "console.log(JSON.stringify(result))")과 동일한 봉투 -- 세 축의
@@ -481,7 +489,7 @@ test("3R P1-3 결선: orch-stall-detect의 세 축(seat/idle/start)이 실제로
         logText.trim(),
       );
     } finally {
-      rmSync(watchDir, { recursive: true, force: true });
+      rmSync(dirname(watchDir), { recursive: true, force: true });
     }
   });
 });
@@ -1521,7 +1529,7 @@ test("ⓒ 결선: 집 관측 불가 사유 코드(sizeObservationReasonCode)가 
       dispatchStart.worktrees[0].sizeObservationReasonCode,
       "DISPATCH_START_SIZE_OBSERVATION_UNAVAILABLE",
     );
-    const watchDir = mkdtempSync(join(tmpdir(), "hyk464-sizeobs-watchdir-"));
+    const watchDir = privateWatchDir("hyk464-sizeobs-watchdir-");
     try {
       const stdout = JSON.stringify({
         verdict: "PROGRESSING",
@@ -1550,7 +1558,7 @@ test("ⓒ 결선: 집 관측 불가 사유 코드(sizeObservationReasonCode)가 
         logText.trim(),
       );
     } finally {
-      rmSync(watchDir, { recursive: true, force: true });
+      rmSync(dirname(watchDir), { recursive: true, force: true });
     }
   });
 });
@@ -1567,7 +1575,7 @@ test("ⓒ 회귀 0: 정상 회차(관측 불가 0건)는 그 코드가 watch.log
         { worktreePath, status: "DISPATCH_START_JUDGED", verdict: "STARTED" },
       ],
     };
-    const watchDir = mkdtempSync(join(tmpdir(), "hyk464-sizeobs-watchdir2-"));
+    const watchDir = privateWatchDir("hyk464-sizeobs-watchdir2-");
     try {
       const stdout = JSON.stringify({
         verdict: "PROGRESSING",
@@ -1585,7 +1593,7 @@ test("ⓒ 회귀 0: 정상 회차(관측 불가 0건)는 그 코드가 watch.log
       const logText = readFileSync(result.logPath, "utf8");
       assert.doesNotMatch(logText, /start_size_observation_unavailable=/);
     } finally {
-      rmSync(watchDir, { recursive: true, force: true });
+      rmSync(dirname(watchDir), { recursive: true, force: true });
     }
   });
 });

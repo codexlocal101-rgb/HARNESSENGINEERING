@@ -12,7 +12,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { execFileSync } from "node:child_process";
 import * as report from "./partial-count-report.mjs";
@@ -43,6 +43,14 @@ const CACHE_NAME = "partial-count-approval-cache.json";
 const GATE4_PREFIX = "- ㄱ-4 후보 병합";
 
 const tmpDir = (prefix) => fs.mkdtempSync(join(tmpdir(), prefix));
+// HYK-510 b-1: 감시 폴더(watch.log 가 있는 폴더)의 부모를 이 칸만의 폴더로 -- 아침 보고 판독이
+// 감시 폴더의 부모에서 통제 파일(orca-direct-ledger.jsonl 등)을 읽어도 공용 임시 폴더의
+// 남의 파일이 아니게 한다. 정리는 칸 뒤 부모째.
+const privateWatchDir = (prefix) => {
+  const watchDir = join(tmpDir(prefix), "watch");
+  fs.mkdirSync(watchDir);
+  return watchDir;
+};
 
 function git(cwd, args, env = {}) {
   return execFileSync("git", ["-c", "commit.gpgsign=false", ...args], {
@@ -1567,7 +1575,7 @@ function reachTickOver(root, reportText, nowMs) {
 
 test("3R ⑶ 아침 보고(reach-report)가 표지 붙은 ㄴ 머리 줄을 깨지지 않고 표지째 옮긴다 -- 머리 줄 원문 그대로 · 후보 N 판독 · 자격 판독 · 통지 변화 켬 = 끔", async () => {
   const p = await runPair(3, withCr, 3);
-  const root = tmpDir("nc-c1-reach-");
+  const root = privateWatchDir("nc-c1-reach-");
   try {
     const on = p.rOn[2];
     const off = p.rOff[2];
@@ -1592,7 +1600,7 @@ test("3R ⑶ 아침 보고(reach-report)가 표지 붙은 ㄴ 머리 줄을 깨�
       core.parseQualificationLine(off.reportText),
     );
     // 끔 보고서로 돈 아침 보고와 통지 · 상태가 같다(표지는 통지 판독 값을 바꾸지 않는다).
-    const rootOff = tmpDir("nc-c1-reach-off-");
+    const rootOff = privateWatchDir("nc-c1-reach-off-");
     try {
       const reachOff = reachTickOver(rootOff, off.reportText, nowMs);
       assert.equal(reach.toNotify.length, reachOff.toNotify.length);
@@ -1602,10 +1610,10 @@ test("3R ⑶ 아침 보고(reach-report)가 표지 붙은 ㄴ 머리 줄을 깨�
         JSON.parse(fs.readFileSync(join(rootOff, "state.json"), "utf8")),
       );
     } finally {
-      fs.rmSync(rootOff, { recursive: true, force: true });
+      fs.rmSync(dirname(rootOff), { recursive: true, force: true });
     }
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(dirname(root), { recursive: true, force: true });
     cleanupPair(p);
   }
 });

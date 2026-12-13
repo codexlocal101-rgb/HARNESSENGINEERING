@@ -1,9 +1,15 @@
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
 import { fileURLToPath } from "node:url";
-import { writeFileSync, rmSync, mkdtempSync, mkdirSync } from "node:fs";
+import {
+  writeFileSync,
+  rmSync,
+  mkdtempSync,
+  mkdirSync,
+  existsSync,
+} from "node:fs";
 import { execSync, execFileSync } from "node:child_process";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import {
   smokeClearSafeCheck,
@@ -135,7 +141,33 @@ test("(8) captureGitStatus: returns a string (or null off a non-repo) without th
 });
 
 test("(9) captureGitStatus: a non-git directory -> null, never throws", () => {
-  const result = captureGitStatus("C:/Users/Administrator/AppData/Local/Temp");
+  // HYK-476 slice C (cell 2): a REAL, EXISTING, synthetic non-git folder. The old
+  // cwd was this machine's real temp path, which does not exist on Linux CI, so
+  // the call returned null there for a different reason (missing cwd).
+  const dir = mkdtempSync(join(tmpdir(), "selfcheck-nongit-"));
+  try {
+    assert.equal(existsSync(dir), true, "synthetic folder must exist");
+    for (let cur = dir; ; cur = dirname(cur)) {
+      assert.equal(
+        existsSync(join(cur, ".git")),
+        false,
+        `no .git may exist in the folder or an ancestor: ${cur}`,
+      );
+      if (dirname(cur) === cur) break;
+    }
+    const result = captureGitStatus(dir);
+    assert.equal(result, null);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("(9b) captureGitStatus: a cwd that does not exist -> null, never throws (the OTHER reason null can happen)", () => {
+  // HYK-476 slice C (cell 2): the old (9) passed this way on Linux CI; it is now
+  // its own named cell so each reason for null is tested on purpose.
+  const dir = join(tmpdir(), "selfcheck-absent-cwd-hyk476-no-such-folder");
+  assert.equal(existsSync(dir), false, "synthetic cwd must not exist");
+  const result = captureGitStatus(dir);
   assert.equal(result, null);
 });
 

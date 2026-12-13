@@ -147,6 +147,52 @@ retire-design.md §3-1이 이미 정직하게 적었다:
 **`blockReasonCode` 하나뿐**이지만, 이 하나가 §4의 통합 시험에서 보듯 전체
 기록을 완성 불가능하게 만드는 병목이다 — 사람 손이 그 자리에 반드시 남는다.
 
+### 3-추기. 2026-12-11 책임자 판정 0922 §3 (원문은 위에 그대로 둔다 — 지우지 않는다)
+
+2026-12-11 책임자 판정 0922 §3: 기계 재확인 사유만 결선 자리에서 live 재확인 뒤
+채움 · 코어 무변 · 사람 판단 사유는 사람 손 · 실제 작성은 표지 뒤 기본 꺼짐.
+
+위 §3 의 «`blockReasonCode` 는 유도 불가, 사람 손이 반드시 남는다» 는 문면에서
+이 판정이 **한 가지만** 이탈을 승인했다 — 근거: 기계 재확인 사유는 «사람 말» 이
+아니라 «파일 사실» 로 다시 재므로, 지어낸 사유를 막는 §1-2 의 뜻이 유지된다.
+완료 조건은 «기계 재확인 가능한 사유의 라운드에 한해 사람 손 0» 으로 좁혀졌다.
+바뀌지 않은 것: 이 코어의 초안은 여전히 `blockReasonCode = null`,
+`HUMAN_REQUIRED_FIELDS` 도 그대로, 재확인 가능 집합
+`MECHANICALLY_CONFIRMABLE_BLOCK_REASONS` 도 그대로(넓히는 일은 책임자에게 올린다).
+사유를 «넣는» 자리는 코어가 아니라 **결선 한 곳**(`retirement-auto-author-shadow-cli.mjs`)
+뿐이며, 넣기 직전에 그 사유를 live 파일에서 다시 재서 참일 때만 넣는다.
+
+**1R(이 추기를 단 라운드)이 한 일 = 사유 표 + 그림자 기록. 작성기는 부르지 않는다.**
+문이 열린 라운드(`AUTHORIZED_DRAFT`)의 그림자 줄 «끝» 에
+`would-author reason=<code|none> confirmed=<true|false> via=<…>` 만 덧붙인다
+(앞부분 · 종료 코드 · 닫힌 문 줄은 바이트 무변). 실제 은퇴 기록 작성은 다음
+라운드의 표지(기본 꺼짐) 뒤이고, 표지를 켜는 일은 책임자의 «예» 뒤에만 한다.
+
+| 사유 (닫힌 집합 7)                    | 재확인 가능? (`MECHANICALLY_CONFIRMABLE`) | 재확인 함수                                 | 읽는 live 파일                                                                                        | 그림자 입력으로 닿음                                                  | 사람 판단이 남는 이유                                                                                                                                                                             |
+| ------------------------------------- | ----------------------------------------- | ------------------------------------------- | ----------------------------------------------------------------------------------------------------- | --------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `DONE_TIMESTAMP_NOT_PARSEABLE`        | ✅                                        | `confirmRetirementBlockReason` 의 DONE 분기 | 결과 파일 `<role>.md` 의 `>>> DONE:` 줄                                                               | ✅                                                                    | —                                                                                                                                                                                                 |
+| `DONE_PREDATES_DROPPED_AT`            | ✅                                        | 같은 함수의 비교 분기                       | 결과 파일의 DONE + `<role>-task.md` 의 `dropped_at:` (그림자는 «유일한 한 줄» 일 때만 채택)           | ✅                                                                    | —                                                                                                                                                                                                 |
+| `DONE_REWRITE_LOCKED`                 | ⛔                                        | 없음(`null`)                                | —                                                                                                     | 해당 없음                                                             | 계약 문면을 읽어야 아는 질문 — 기계가 다시 잴 파일 사실이 없다                                                                                                                                    |
+| `TASK_CONTRACT_PROHIBITS_REPAIR`      | ⛔                                        | 없음(`null`)                                | —                                                                                                     | 해당 없음                                                             | 위와 같음                                                                                                                                                                                         |
+| `RUNNER_GREEN_UNREACHABLE_AT_HEAD`    | ✅                                        | `confirmRunnerGreenUnreachableAtHead`       | 결과 파일의 `head_commit:` + `record.evidenceReceiptPath` 가 가리키는 러너 영수증                     | ⛔ **닿을 수 없음**                                                   | 그 경로는 작성자가 고르는 레코드 필드이고 «어느 영수증이 증거인가» 를 정하는 결정론 규칙이 저장소에 없다 — 그림자가 하나를 골라 주면 새 판단을 기계가 대신한다. 2R 에서 책임자 판단이 필요한 자리 |
+| `AUTHOR_SEAT_LOST_BEFORE_STAMP`       | ✅                                        | `confirmAuthorSeatLostBeforeStamp`          | 결과 파일의 DONE 표지 «0개» + admission 원장의 예약 항목 상태(SUSPECT 또는 SUSPECT_TIMEOUT_RECOVERED) | ✅ (원장 경로) — 단 문이 열린 라운드와는 **논리적으로 겹치지 않는다** | 문이 열리려면 원장이 `ACTIVE` 여야 하고, 이 사유는 `ACTIVE` 가 아님을 요구한다                                                                                                                    |
+| `CONSUMPTION_REFUSED_RUNNER_CONTRACT` | ✅                                        | `confirmConsumptionRefusedRunnerContract`   | `receipts/<role>-runner-contract-refused-<라벨>.json` + 그 기록이 나열한 영수증 파일들                | ✅ (파일명이 결정론)                                                  | —                                                                                                                                                                                                 |
+
+그림자는 닫힌 집합의 각 사유마다 후보 레코드를 «스스로» 만들어 위 재확인
+함수에 묻고, `true` 가 나온 사유만 후보로 센다 — 결과 파일에 사유 «낱말» 이
+적혀 있는지는 보지 않는다(위조 흉내: 낱말만 적고 사실은 거짓 → `confirmed=false`).
+후보가 둘 이상 참이면 고르지 않는다(`reason=none via=ambiguous`). 사람 판단
+사유만 해당하는 라운드는 `reason=none`.
+
+**정직 한계(이 추기 시점):** ① 지금 relay-handshake 가 그림자 CLI 를 스폰할 때
+후속 이름표를 넘기지 않으므로 hyk412 문이 «열린 라운드» 가 실제 운용에서는 아직
+나오지 않는다 — 이 줄은 합성 입력 시험에서만 켜졌고, 실제 운용에서 보이려면
+후속 이름표를 정하는 결선이 따로 필요하다(2R 몫). ② 이 기록은 «작성할 수 있었다»
+는 관측일 뿐 작성이 아니다. ③ `RUNNER_GREEN_UNREACHABLE_AT_HEAD` 는 위 표대로
+닿지 못하고, `AUTHOR_SEAT_LOST_BEFORE_STAMP` 는 문과 겹치지 않아 실제로 이 줄에
+`confirmed=true` 로 찍힐 수 있는 사유는 셋(`DONE_TIMESTAMP_NOT_PARSEABLE` ·
+`DONE_PREDATES_DROPPED_AT` · `CONSUMPTION_REFUSED_RUNNER_CONTRACT`)뿐이다.
+
 ## 4. 자동 작성 코어 (완료 조건 2)
 
 `scripts/check/retirement-auto-author-core.mjs`:

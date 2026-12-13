@@ -1,0 +1,234 @@
+// HYK-513-seat-hook-shadow-1 (coder-task.md §2ⓑ) -- writes the per-seat
+// settings file a launcher hands to a worker seat's CLI (`--settings <file>`)
+// so the seat carries write hooks. Same shape as worker-launch-rules.mjs: the
+// launcher calls ONE repo CLI and the repo decides the content.
+//
+//   node scripts/supervisor/worker-seat-settings.mjs \
+//     --role <CODER|REVIEW|VERIFY|PM> --engine <engine> \
+//     --judge-root <absolute path of the judge clone> \
+//     --mode <shadow|enforce> --out <settings file to write>
+//
+//   shadow  -> one hook: the recorder (scripts/check/worker-hook-shadow.mjs).
+//              Records what the guards would decide, never blocks.
+//   enforce -> two hooks: role-guard.mjs and done-line-write-guard.mjs, each
+//              followed by `|| exit 2`, so a guard that crashes or whose file
+//              vanished is read as a BLOCK (Claude treats exit 1 as a
+//              non-blocking error = fail-open; only exit 2 blocks).
+//
+// Exit codes (the launcher reads 1 as "do not start the seat"):
+//   0  wrote the file, or the engine has no settings hooks (nothing written)
+//   1  anything wrong: bad/missing argument, judge root without the hook
+//      scripts, unwritable output.
+//
+// The hook command points at the JUDGE ROOT's copy of each script (an
+// absolute path passed in by the caller), never at the worker's own
+// worktree: a worktree copy can be edited by the worker it is meant to
+// constrain, and an old worktree may not have the file at all. The path is
+// always an argument -- this file contains no machine path.
+//
+// Honest limits: the file content does not depend on the role (the role
+// reaches the hooks through env HARNESS_ROLE at run time, set by the
+// launcher); the role is validated so a typo cannot silently produce a file.
+// ORCH is rejected -- its seat carries its guards in its own local settings.
+
+import {
+  mkdirSync,
+  renameSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
+import path from "node:path";
+import { getEngineAttr, getKnownEngines } from "../check/engine-profile.mjs";
+
+export const SEAT_ROLES = Object.freeze(["CODER", "REVIEW", "VERIFY", "PM"]);
+export const SEAT_MODES = Object.freeze(["shadow", "enforce"]);
+export const SEAT_MATCHER = "Edit|Write|MultiEdit|NotebookEdit";
+
+const SHADOW_SCRIPT = "scripts/check/worker-hook-shadow.mjs";
+const ENFORCE_SCRIPTS = Object.freeze([
+  "scripts/check/role-guard.mjs",
+  "scripts/check/done-line-write-guard.mjs",
+]);
+
+class UsageError extends Error {}
+
+// Forward-slash, absolute, free of characters that break a double-quoted shell
+// word (both sh and cmd). Existence is checked separately.
+export function normalizeJudgeRoot(value) {
+  if (typeof value !== "string" || value.trim().length === 0) {
+    throw new UsageError("--judge-root is empty");
+  }
+  let root = value.trim();
+  if (/[\0\r\n"`$%]/.test(root)) {
+    throw new UsageError(
+      "--judge-root contains a character that cannot sit inside a double-quoted hook command",
+    );
+  }
+  if (root.includes("\\")) {
+    if (!/^[a-zA-Z]:[\\/]/.test(root)) {
+      throw new UsageError(
+        "--judge-root contains a backslash outside a drive path",
+      );
+    }
+    root = root.replace(/\\/g, "/");
+  }
+  root = root.replace(/\/+$/, "");
+  if (!(/^[a-zA-Z]:\//.test(root) || root.startsWith("/"))) {
+    throw new UsageError("--judge-root must be an absolute path");
+  }
+  return root;
+}
+
+export function hookScriptsFor(mode) {
+  return mode === "shadow" ? [SHADOW_SCRIPT] : [...ENFORCE_SCRIPTS];
+}
+
+// Pure: validated inputs -> the settings object.
+export function buildSeatSettings({ judgeRoot, mode }) {
+  const suffix = mode === "enforce" ? " || exit 2" : "";
+  return {
+    disableAllHooks: false,
+    hooks: {
+      PreToolUse: [
+        {
+          matcher: SEAT_MATCHER,
+          hooks: hookScriptsFor(mode).map((script) => ({
+            type: "command",
+            command: `node "${judgeRoot}/${script}"${suffix}`,
+          })),
+        },
+      ],
+    },
+  };
+}
+
+function takeValue(argv, i, name) {
+  const v = argv[i + 1];
+  if (v === undefined || v.startsWith("--")) {
+    throw new UsageError(`${name} needs a value`);
+  }
+  return v;
+}
+
+export function parseArgs(argv) {
+  const out = {};
+  const names = {
+    "--role": "role",
+    "--engine": "engine",
+    "--judge-root": "judgeRoot",
+    "--mode": "mode",
+    "--out": "out",
+  };
+  for (let i = 0; i < argv.length; i += 2) {
+    const key = names[argv[i]];
+    if (!key) throw new UsageError(`unknown argument '${argv[i]}'`);
+    if (key in out) throw new UsageError(`${argv[i]} given twice`);
+    out[key] = takeValue(argv, i, argv[i]);
+  }
+  for (const [flag, key] of Object.entries(names)) {
+    if (!(key in out)) throw new UsageError(`missing ${flag}`);
+  }
+  return out;
+}
+
+function isFile(p) {
+  try {
+    return statSync(p).isFile();
+  } catch {
+    return false;
+  }
+}
+
+function writeAtomically(target, text) {
+  const tmp = `${target}.tmp-${process.pid}`;
+  try {
+    mkdirSync(path.dirname(path.resolve(target)), { recursive: true });
+    writeFileSync(tmp, text, "utf8");
+    renameSync(tmp, target);
+  } catch (err) {
+    try {
+      rmSync(tmp, { force: true });
+    } catch {
+      // nothing left to clean
+    }
+    throw new UsageError(`cannot write '${target}' (${err?.code ?? "ERR"})`);
+  }
+}
+
+// -> { exitCode, stdout, stderr }. Argument and file problems come back as
+// exitCode 1; only a non-usage fault (e.g. a broken engine registry) throws,
+// and the CLI entry maps that to exit 1 too.
+export function generateSeatSettings(argv) {
+  try {
+    const args = parseArgs(argv);
+    if (!SEAT_ROLES.includes(args.role)) {
+      throw new UsageError(
+        `unknown role '${args.role}' (known: ${SEAT_ROLES.join(", ")})`,
+      );
+    }
+    if (!SEAT_MODES.includes(args.mode)) {
+      throw new UsageError(
+        `unknown mode '${args.mode}' (known: ${SEAT_MODES.join(", ")})`,
+      );
+    }
+    const engines = getKnownEngines();
+    if (!engines.includes(args.engine)) {
+      throw new UsageError(
+        `unknown engine '${args.engine}' (known: ${engines.join(", ")})`,
+      );
+    }
+    // An engine without a settings home reads no settings file: nothing to
+    // write, nothing to fail on (the launcher keeps going).
+    if (getEngineAttr(args.engine, "homeDirName") === null) {
+      return {
+        exitCode: 0,
+        stdout: `worker-seat-settings: engine '${args.engine}' reads no seat settings file -- no file written, seat hooks 0\n`,
+        stderr: "",
+      };
+    }
+    const judgeRoot = normalizeJudgeRoot(args.judgeRoot);
+    for (const script of hookScriptsFor(args.mode)) {
+      if (!isFile(path.join(args.judgeRoot.trim(), script))) {
+        throw new UsageError(
+          `judge root has no '${script}' -- refusing to write a settings file that points at a missing hook`,
+        );
+      }
+    }
+    const settings = buildSeatSettings({ judgeRoot, mode: args.mode });
+    writeAtomically(args.out, `${JSON.stringify(settings, null, 2)}\n`);
+    return {
+      exitCode: 0,
+      stdout: `worker-seat-settings: wrote ${args.out} (role=${args.role} mode=${args.mode} engine=${args.engine})\n`,
+      stderr: "",
+    };
+  } catch (err) {
+    if (!(err instanceof UsageError)) throw err;
+    return {
+      exitCode: 1,
+      stdout: "",
+      stderr: `usage: node scripts/supervisor/worker-seat-settings.mjs --role <${SEAT_ROLES.join("|")}> --engine <engine> --judge-root <absolute path> --mode <${SEAT_MODES.join("|")}> --out <file>\nworker-seat-settings: ${err.message}\n`,
+    };
+  }
+}
+
+const invokedDirectly =
+  process.argv[1] &&
+  process.argv[1]
+    .replace(/\\/g, "/")
+    .endsWith("scripts/supervisor/worker-seat-settings.mjs");
+if (invokedDirectly) {
+  let result;
+  try {
+    result = generateSeatSettings(process.argv.slice(2));
+  } catch (err) {
+    result = {
+      exitCode: 1,
+      stdout: "",
+      stderr: `worker-seat-settings: unexpected failure: ${err?.message ?? err}\n`,
+    };
+  }
+  if (result.stdout) process.stdout.write(result.stdout);
+  if (result.stderr) process.stderr.write(result.stderr);
+  process.exitCode = result.exitCode;
+}

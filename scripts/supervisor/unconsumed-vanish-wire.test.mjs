@@ -19,7 +19,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs, { existsSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { runWatchOnce, computeVanishedUnconsumedPaths } from "./watch-run.mjs";
 
@@ -60,8 +60,15 @@ test("HYK-510: 합성 repoRoot 의 .harness/aborts 만 중단 종결 축에 보�
 });
 const NOW_MS = Date.parse("2026-08-24T00:00:00+09:00");
 
+// HYK-510 b-1: watchDir 의 부모(dirname)를 이 칸만의 폴더로(공용 임시 폴더의 남의
+// 통제 파일을 읽지 않게). 정리는 칸 뒤 부모째.
 function tmpWatchDir() {
-  return fs.mkdtempSync(join(tmpdir(), "nc-unconsumed-vanish-"));
+  const watchDir = join(
+    fs.mkdtempSync(join(tmpdir(), "nc-unconsumed-vanish-")),
+    "watch",
+  );
+  fs.mkdirSync(watchDir);
+  return watchDir;
 }
 
 // existsSync를 그대로 위임하되, missingPaths에 있는 경로만 강제로 false를
@@ -190,7 +197,7 @@ test("HYK-341: 직전 tick에 SUSPECTED_UNCONSUMED였던 워크트리가 다음 
     const record = lastRun(watchDir);
     assert.deepEqual(record.unconsumedVanishedWorktrees, [fakePath]);
   } finally {
-    fs.rmSync(watchDir, { recursive: true, force: true });
+    fs.rmSync(dirname(watchDir), { recursive: true, force: true });
   }
 });
 
@@ -222,7 +229,7 @@ test("HYK-341 오탐0: 애초에 SUSPECTED였던 적 없는(정상 CONSUMED) 워
     const record = lastRun(watchDir);
     assert.deepEqual(record.unconsumedVanishedWorktrees, []);
   } finally {
-    fs.rmSync(watchDir, { recursive: true, force: true });
+    fs.rmSync(dirname(watchDir), { recursive: true, force: true });
   }
 });
 
@@ -260,7 +267,7 @@ test("HYK-341 상시발화 금지: 한 번 VANISHED_UNRESOLVED가 찍힌 다음 
     const line3 = lastLine(watchDir);
     assert.doesNotMatch(line3, /VANISHED_UNRESOLVED/, line3);
   } finally {
-    fs.rmSync(watchDir, { recursive: true, force: true });
+    fs.rmSync(dirname(watchDir), { recursive: true, force: true });
   }
 });
 
@@ -297,7 +304,7 @@ test("HYK-341 §4 요구6: VANISHED_UNRESOLVED가 기존 reach 축을 통해 통
     const report = fs.readFileSync(join(watchDir, "morning-report.md"), "utf8");
     assert.match(report, /워커 결과 미소비/);
   } finally {
-    fs.rmSync(watchDir, { recursive: true, force: true });
+    fs.rmSync(dirname(watchDir), { recursive: true, force: true });
   }
 });
 
@@ -331,7 +338,7 @@ test("HYK-341 2R P1-2: 상태 파일이 파손(JSON 파싱 불가)돼 있으면 
       line,
     );
   } finally {
-    fs.rmSync(watchDir, { recursive: true, force: true });
+    fs.rmSync(dirname(watchDir), { recursive: true, force: true });
   }
 });
 
@@ -355,7 +362,7 @@ test("HYK-341 2R P1-2: 상태 파일이 파싱은 되지만 형식 위반(suspec
     });
     assert.match(line, /unconsumed_status=UNCONSUMED_VANISH_STATE_CORRUPTED/);
   } finally {
-    fs.rmSync(watchDir, { recursive: true, force: true });
+    fs.rmSync(dirname(watchDir), { recursive: true, force: true });
   }
 });
 
@@ -372,7 +379,7 @@ test("HYK-341 2R P1-2 대조군: 상태 파일이 아예 없음(첫 tick, 정상
     });
     assert.doesNotMatch(line, /UNCONSUMED_VANISH_STATE_CORRUPTED/, line);
   } finally {
-    fs.rmSync(watchDir, { recursive: true, force: true });
+    fs.rmSync(dirname(watchDir), { recursive: true, force: true });
   }
 });
 
@@ -396,7 +403,7 @@ test("HYK-341 2R P1-2: 상태 파일 쓰기(write) 자체가 실패해도 -- 조
     });
     assert.match(line, /unconsumed_status=UNCONSUMED_VANISH_STATE_CORRUPTED/);
   } finally {
-    fs.rmSync(watchDir, { recursive: true, force: true });
+    fs.rmSync(dirname(watchDir), { recursive: true, force: true });
   }
 });
 
@@ -425,7 +432,7 @@ test("HYK-341 2R P1-2: 상태 파일 파손이 reach 축(badStatuses)을 통해 
     );
     assert.ok(fs.existsSync(result.reachResult.noticePath));
   } finally {
-    fs.rmSync(watchDir, { recursive: true, force: true });
+    fs.rmSync(dirname(watchDir), { recursive: true, force: true });
   }
 });
 
@@ -453,7 +460,7 @@ test("HYK-341 3R P1-2: 검토자 probe 재현 -- suspectedPaths=[42](비문자 �
     });
     assert.match(line, /unconsumed_status=UNCONSUMED_VANISH_STATE_CORRUPTED/);
   } finally {
-    fs.rmSync(watchDir, { recursive: true, force: true });
+    fs.rmSync(dirname(watchDir), { recursive: true, force: true });
   }
 });
 
@@ -477,7 +484,7 @@ test("HYK-341 3R P1-2: suspectedPaths에 문자열과 비문자가 섞여 있어
     });
     assert.match(line, /unconsumed_status=UNCONSUMED_VANISH_STATE_CORRUPTED/);
   } finally {
-    fs.rmSync(watchDir, { recursive: true, force: true });
+    fs.rmSync(dirname(watchDir), { recursive: true, force: true });
   }
 });
 
@@ -500,7 +507,7 @@ test("HYK-341 3R P1-2 대조군: suspectedPaths=[](빈 배열, 의심 대상이 
     });
     assert.doesNotMatch(line, /UNCONSUMED_VANISH_STATE_CORRUPTED/, line);
   } finally {
-    fs.rmSync(watchDir, { recursive: true, force: true });
+    fs.rmSync(dirname(watchDir), { recursive: true, force: true });
   }
 });
 
@@ -527,7 +534,7 @@ test("HYK-341 3R P1-2 회귀: 전부 유효한 문자열인 suspectedPaths는 �
     });
     assert.match(line, /unconsumed_verdict=VANISHED_UNRESOLVED/, line);
   } finally {
-    fs.rmSync(watchDir, { recursive: true, force: true });
+    fs.rmSync(dirname(watchDir), { recursive: true, force: true });
   }
 });
 

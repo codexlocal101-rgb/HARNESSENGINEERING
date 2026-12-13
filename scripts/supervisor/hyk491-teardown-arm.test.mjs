@@ -121,8 +121,16 @@ function listWorktreePaths(mainRoot) {
     .map((l) => l.slice("worktree ".length).trim());
 }
 
+// HYK-510 b-1: watchDir 의 부모(dirname)를 이 칸만의 폴더로 -- 감시 폴더의 부모에서
+// 통제 파일(stop-reasons.json · admission-ledger.json 등)을 읽는 생산 코드가 공용 임시
+// 폴더의 남의 파일을 읽지 않게 한다. 정리는 칸 뒤 부모째(cleanup 목록에 부모를 준다).
 function tmpWatchDir() {
-  return fs.mkdtempSync(path.join(tmpdir(), "nc-hyk491-watch-"));
+  const watchDir = path.join(
+    fs.mkdtempSync(path.join(tmpdir(), "nc-hyk491-watch-")),
+    "watch",
+  );
+  fs.mkdirSync(watchDir);
+  return watchDir;
 }
 function tmpNotifyDir() {
   return fs.mkdtempSync(path.join(tmpdir(), "nc-hyk491-notify-"));
@@ -306,7 +314,7 @@ test("1. armed off(기본값, 플래그 파일 없음): 양성 워크트리가 �
     assert.equal(notices.length, 0);
     assert.equal(fs.existsSync(wtPath), true, "worktree must remain untouched");
   } finally {
-    cleanup([repo.parent, watchDir, notifyDir, archiveRoot]);
+    cleanup([repo.parent, path.dirname(watchDir), notifyDir, archiveRoot]);
   }
 });
 
@@ -412,7 +420,7 @@ test("2. armed on + 양성 1: 고정 순서(SHA 선기록 -> 아카이브 sha256
     assert.match(noticeText, /제거됨\(SUCCEEDED\)/);
     assert.match(noticeText, new RegExp(wtPath.replace(/[/\\]/g, "[/\\\\]")));
   } finally {
-    cleanup([repo.parent, watchDir, notifyDir, archiveRoot]);
+    cleanup([repo.parent, path.dirname(watchDir), notifyDir, archiveRoot]);
   }
 });
 
@@ -456,7 +464,7 @@ test("3a. 음성 -- keep-reason.md 있음: armed on이어도 제거 0(그림자 
     assert.equal(removeCalls(execFn).length, 0);
     assert.equal(fs.existsSync(wtPath), true);
   } finally {
-    cleanup([repo.parent, watchDir, notifyDir, archiveRoot]);
+    cleanup([repo.parent, path.dirname(watchDir), notifyDir, archiveRoot]);
   }
 });
 
@@ -495,7 +503,7 @@ test("3b. 음성 -- 미소비 라운드 있음: armed on이어도 제거 0", () 
     assert.equal(removeCalls(execFn).length, 0);
     assert.equal(fs.existsSync(wtPath), true);
   } finally {
-    cleanup([repo.parent, watchDir, notifyDir, archiveRoot]);
+    cleanup([repo.parent, path.dirname(watchDir), notifyDir, archiveRoot]);
   }
 });
 
@@ -538,7 +546,7 @@ test("3c. 음성 -- 좌석 1개 있음(그림자 ELIGIBLE이지만 이 라운드
     assert.equal(fs.existsSync(wtPath), true);
     assert.match(readNoticeText(notifyDir), /TEARDOWN_ARM_SEAT_PRESENT/);
   } finally {
-    cleanup([repo.parent, watchDir, notifyDir, archiveRoot]);
+    cleanup([repo.parent, path.dirname(watchDir), notifyDir, archiveRoot]);
   }
 });
 
@@ -594,7 +602,7 @@ test("4a. 중간 실패 -- 아카이브 쓰기 실패: 제거 명령 0, 브랜�
       /TEARDOWN_ARM_ARCHIVE_WRITE_FAILED/,
     );
   } finally {
-    cleanup([repo.parent, watchDir, notifyDir, archiveRoot]);
+    cleanup([repo.parent, path.dirname(watchDir), notifyDir, archiveRoot]);
   }
 });
 
@@ -646,7 +654,7 @@ test("4b. 중간 실패 -- 제거 명령 실패(가짜 exec ok:false): 워크트
       /orca-adapter: ARCHIVE_TEARDOWN_REMOVE_FAILED/,
     );
   } finally {
-    cleanup([repo.parent, watchDir, notifyDir, archiveRoot]);
+    cleanup([repo.parent, path.dirname(watchDir), notifyDir, archiveRoot]);
   }
 });
 
@@ -723,7 +731,7 @@ test("4c. 중간 실패 -- 브랜치 복원 실패: SHA 선기록 파일이 남�
       ),
     );
   } finally {
-    cleanup([repo.parent, watchDir, notifyDir, archiveRoot]);
+    cleanup([repo.parent, path.dirname(watchDir), notifyDir, archiveRoot]);
   }
 });
 
@@ -781,7 +789,7 @@ test("5. 한 회차 양성 2 + 음성 1: 양성만 순서대로 제거되고 음
     assert.equal(fs.existsSync(wtC), false);
     assert.equal(fs.existsSync(wtBlocked), true);
   } finally {
-    cleanup([repo.parent, watchDir, notifyDir, archiveRoot]);
+    cleanup([repo.parent, path.dirname(watchDir), notifyDir, archiveRoot]);
   }
 });
 
@@ -829,7 +837,7 @@ test("6. 아카이브 사본이 손상됐으면(원본·사본 sha256 불일치)
     assert.equal(fs.existsSync(wtPath), true);
     assert.match(readNoticeText(notifyDir), /TEARDOWN_ARM_ARCHIVE_MISMATCH/);
   } finally {
-    cleanup([repo.parent, watchDir, notifyDir, archiveRoot]);
+    cleanup([repo.parent, path.dirname(watchDir), notifyDir, archiveRoot]);
   }
 });
 
@@ -880,7 +888,7 @@ test("7. 음성 -- 커밋 안 된 변경(추적 수정, P1-1): armed on + ELIGIB
     );
     assert.match(readNoticeText(notifyDir), /TEARDOWN_ARM_WORKING_TREE_DIRTY/);
   } finally {
-    cleanup([repo.parent, watchDir, notifyDir, archiveRoot]);
+    cleanup([repo.parent, path.dirname(watchDir), notifyDir, archiveRoot]);
   }
 });
 
@@ -927,7 +935,7 @@ test("8. 음성 -- 커밋 안 된 변경(미추적, P1-1): armed on + ELIGIBLE�
     );
     assert.match(readNoticeText(notifyDir), /TEARDOWN_ARM_WORKING_TREE_DIRTY/);
   } finally {
-    cleanup([repo.parent, watchDir, notifyDir, archiveRoot]);
+    cleanup([repo.parent, path.dirname(watchDir), notifyDir, archiveRoot]);
   }
 });
 
@@ -978,7 +986,7 @@ test("9. 음성 -- 본체(main checkout, P2-6): armed on + 본체가 다른 ELIG
     );
     assert.equal(fs.existsSync(wtPath), false);
   } finally {
-    cleanup([repo.parent, watchDir, notifyDir, archiveRoot]);
+    cleanup([repo.parent, path.dirname(watchDir), notifyDir, archiveRoot]);
   }
 });
 
@@ -1172,7 +1180,7 @@ test("11. 아카이브 경로 재사용(P2-3): 같은 워크트리 경로가 2�
       /TEARDOWN_ARM_ARCHIVE_ALREADY_EXISTS/,
     );
   } finally {
-    cleanup([repo.parent, watchDir, notifyDir, archiveRoot]);
+    cleanup([repo.parent, path.dirname(watchDir), notifyDir, archiveRoot]);
   }
 });
 
@@ -1302,7 +1310,7 @@ for (const c of ARM_FLAG_INVALID_VALUE_CASES) {
       assert.equal(armResult.armed, false);
       assert.equal(armResult.flagReason, c.reason);
     } finally {
-      cleanup([repo.parent, watchDir, notifyDir, archiveRoot]);
+      cleanup([repo.parent, path.dirname(watchDir), notifyDir, archiveRoot]);
     }
   });
 }
@@ -1348,7 +1356,7 @@ test("13. P2-① on 일 때 confirmed_by/at 도 로그 꼬리에 기록만 된�
     assert.match(result.line, /teardown_arm_confirmed_by=hanyoung/);
     assert.match(result.line, /teardown_arm_at=2026-11-07T10:00:00\+09:00/);
   } finally {
-    cleanup([repo.parent, watchDir, notifyDir, archiveRoot]);
+    cleanup([repo.parent, path.dirname(watchDir), notifyDir, archiveRoot]);
   }
 });
 
@@ -1403,7 +1411,7 @@ test("14. P2-④ 무장 파일 읽기 실패(EACCES)는 TEARDOWN_ARM_FLAG_NOT_JS
     assert.equal(armResult.armed, false);
     assert.equal(armResult.flagReason, "TEARDOWN_ARM_FLAG_READ_FAILED");
   } finally {
-    cleanup([repo.parent, watchDir, notifyDir, archiveRoot]);
+    cleanup([repo.parent, path.dirname(watchDir), notifyDir, archiveRoot]);
   }
 });
 
@@ -1468,7 +1476,7 @@ test("15. P2-② 음성 -- 커밋 안 된 변경이 있는 워크트리는 «그
     assert.match(noticeText, /- 결과: 건너뜀\(WORKING_TREE_CHECK\)/);
     assert.doesNotMatch(noticeText, /- 결과: 중단\(WORKING_TREE_CHECK\)/);
   } finally {
-    cleanup([repo.parent, watchDir, notifyDir, archiveRoot]);
+    cleanup([repo.parent, path.dirname(watchDir), notifyDir, archiveRoot]);
   }
 });
 
@@ -1557,7 +1565,7 @@ test("16. P2-② 자기 아카이브 같은 날 재시도(IDENTICAL): 지금 .ha
     // 기존 아카이브 바이트 무변(재사용 -- 다시 쓰지 않았다).
     assert.equal(sha256(fs.readFileSync(copyPath)), sha256(firstCopyBuffer));
   } finally {
-    cleanup([repo.parent, watchDir, notifyDir, archiveRoot]);
+    cleanup([repo.parent, path.dirname(watchDir), notifyDir, archiveRoot]);
   }
 });
 
@@ -1720,7 +1728,7 @@ test("17. P2-② 아카이브 재사용 불일치도 그 워크트리만 건너�
     assert.match(latestNotice, /- 결과: 건너뜀\(ARCHIVE_EXISTS_CHECK\)/);
     assert.doesNotMatch(latestNotice, /- 결과: 중단\(ARCHIVE_EXISTS_CHECK\)/);
   } finally {
-    cleanup([repo.parent, watchDir, notifyDir, archiveRoot]);
+    cleanup([repo.parent, path.dirname(watchDir), notifyDir, archiveRoot]);
   }
 });
 
@@ -1926,7 +1934,7 @@ test("19. P2-B 같은 파일 집합 · 내용만 다른 자기 아카이브는 �
       /TEARDOWN_ARM_ARCHIVE_ALREADY_EXISTS/,
     );
   } finally {
-    cleanup([repo.parent, watchDir, notifyDir, archiveRoot]);
+    cleanup([repo.parent, path.dirname(watchDir), notifyDir, archiveRoot]);
   }
 });
 
@@ -2085,7 +2093,7 @@ for (const c of SHA_RECORD_MISMATCH_CASES) {
         /TEARDOWN_ARM_ARCHIVE_ALREADY_EXISTS/,
       );
     } finally {
-      cleanup([repo.parent, watchDir, notifyDir, archiveRoot]);
+      cleanup([repo.parent, path.dirname(watchDir), notifyDir, archiveRoot]);
     }
   });
 }
@@ -2158,6 +2166,6 @@ test("21. P2-D confirmed_by/at 의 공백·개행·가짜 토큰이 로그 줄�
       /teardown_arm_at=2026-11-07T10:00:00\+09:00_extra_token(\s|$)/,
     );
   } finally {
-    cleanup([repo.parent, watchDir, notifyDir, archiveRoot]);
+    cleanup([repo.parent, path.dirname(watchDir), notifyDir, archiveRoot]);
   }
 });

@@ -12,12 +12,35 @@ import { runWatchOnce } from "./watch-run.mjs";
 import { AXES } from "./reach-report-core.mjs";
 import { DISPATCH_POSTCHECK_VERDICT } from "../relay/adapters/dispatch-postcheck-core.mjs";
 
+// HYK-510 b-1: repoRoot 는 실제 워크트리(process.cwd())로 두되(커밋된 concurrency-cap.json 을
+// 읽는 입력은 그대로) 중단 종결 축이 읽는 .harness 만 합성 빈 .harness 로 돌린다 -- 실제
+// 워크트리의 .harness/aborts 가 그날 상태에 따라 결과를 가르지 않게(watch-run-cap 의 같은 칸과 같은 모양).
+const SYNTHETIC_HARNESS_ROOT = fs.mkdtempSync(
+  path.join(tmpdir(), "hyk510-postcheck-harness-"),
+);
+fs.mkdirSync(path.join(SYNTHETIC_HARNESS_ROOT, ".harness"));
+process.on("exit", () => {
+  fs.rmSync(SYNTHETIC_HARNESS_ROOT, { recursive: true, force: true });
+});
+const SYNTHETIC_HARNESS_DIR = path.join(SYNTHETIC_HARNESS_ROOT, ".harness");
+
+// HYK-510 b-1: watchDir 의 부모(dirname)를 이 칸만의 폴더로(공용 임시 폴더의 남의 통제
+// 파일을 읽지 않게). 정리는 칸 뒤 부모째.
+function privateWatchDir(prefix) {
+  const watchDir = path.join(
+    fs.mkdtempSync(path.join(tmpdir(), prefix)),
+    "watch",
+  );
+  fs.mkdirSync(watchDir);
+  return watchDir;
+}
+
 test("static: 'postcheck' is registered in reach-report-core.mjs AXES (closed array)", () => {
   assert.ok(AXES.some((a) => a.key === "postcheck"));
 });
 
 test("§4 요건3 end-to-end: runWatchOnce with a RECORD_MISSING postcheck axis actually writes a reach-notify-*.md file into notifyDir, and the file names the harness task", () => {
-  const watchDir = fs.mkdtempSync(path.join(tmpdir(), "hyk212-watch-"));
+  const watchDir = privateWatchDir("hyk212-watch-");
   const notifyDir = fs.mkdtempSync(path.join(tmpdir(), "hyk212-notify-"));
   try {
     const execFn = () =>
@@ -36,6 +59,7 @@ test("§4 요건3 end-to-end: runWatchOnce with a RECORD_MISSING postcheck axis 
       });
     const result = runWatchOnce({
       repoRoot: process.cwd(),
+      blockedTerminationScan: { harnessDir: SYNTHETIC_HARNESS_DIR },
       watchDir,
       execFn,
       now: Date.parse("2026-08-09T12:00:00.000Z"),
@@ -69,7 +93,7 @@ test("§4 요건3 end-to-end: runWatchOnce with a RECORD_MISSING postcheck axis 
       .filter((f) => f.startsWith("reach-notify-"));
     assert.equal(noticeFiles.length, 1);
   } finally {
-    fs.rmSync(watchDir, { recursive: true, force: true });
+    fs.rmSync(path.dirname(watchDir), { recursive: true, force: true });
     fs.rmSync(notifyDir, { recursive: true, force: true });
   }
 });
@@ -111,6 +135,7 @@ test("§3-2 zero false positives: runWatchOnce with a CONFIRMED postcheck axis (
       });
     const result = runWatchOnce({
       repoRoot: process.cwd(),
+      blockedTerminationScan: { harnessDir: SYNTHETIC_HARNESS_DIR },
       watchDir,
       execFn,
       now: Date.parse("2026-08-09T12:00:00.000Z"),
@@ -128,7 +153,7 @@ test("§3-2 zero false positives: runWatchOnce with a CONFIRMED postcheck axis (
 });
 
 test("§3-3 query failure is not silently treated as normal: DISPATCH_POSTCHECK_QUERY_FAILED status alone (no RECORD_MISSING verdict) still opens an anomaly (badStatuses)", () => {
-  const watchDir = fs.mkdtempSync(path.join(tmpdir(), "hyk212-watch-qf-"));
+  const watchDir = privateWatchDir("hyk212-watch-qf-");
   const notifyDir = fs.mkdtempSync(path.join(tmpdir(), "hyk212-notify-qf-"));
   try {
     const execFn = () =>
@@ -144,6 +169,7 @@ test("§3-3 query failure is not silently treated as normal: DISPATCH_POSTCHECK_
       });
     const result = runWatchOnce({
       repoRoot: process.cwd(),
+      blockedTerminationScan: { harnessDir: SYNTHETIC_HARNESS_DIR },
       watchDir,
       execFn,
       now: Date.parse("2026-08-09T12:00:00.000Z"),
@@ -161,7 +187,7 @@ test("§3-3 query failure is not silently treated as normal: DISPATCH_POSTCHECK_
       "a query failure must never be worded/matched as the RECORD_MISSING alarm",
     );
   } finally {
-    fs.rmSync(watchDir, { recursive: true, force: true });
+    fs.rmSync(path.dirname(watchDir), { recursive: true, force: true });
     fs.rmSync(notifyDir, { recursive: true, force: true });
   }
 });

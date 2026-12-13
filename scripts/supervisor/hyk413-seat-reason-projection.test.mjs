@@ -16,9 +16,17 @@
 // 디렉터리에만 쓴다(HYK-394-test-leak-3 §2 Q1 실사고 재현 방지).
 import { test, after } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
-import { join } from "node:path";
+import {
+  mkdtempSync,
+  mkdirSync,
+  writeFileSync,
+  rmSync,
+  statSync,
+} from "node:fs";
+import { basename, dirname, join } from "node:path";
 import { tmpdir } from "node:os";
+import { spawn } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import {
   judgeSeatLivenessForRepo,
   SEAT_LIVENESS_WIRE_STATUS,
@@ -28,7 +36,11 @@ import {
   DELIVERED_SEAT_REASON,
 } from "../relay/adapters/orca-adapter.mjs";
 
-const SCRATCH_ROOT = join(tmpdir(), "hyk413-seat-projection-scratch");
+// HYK-510 2R 조각 a(판정 2322 §3-3): 공용 임시 폴더 바로 아래 «고정 이름»이면 같은 시험을
+// 동시에 도는 두 실행이 서로의 루트를 `after` 에서 지운다 -- 실행마다 새 mkdtemp 부모로 바꾼다.
+const SCRATCH_ROOT = mkdtempSync(
+  join(tmpdir(), "hyk413-seat-projection-scratch-"),
+);
 
 function withFixtureDir(prefix, fn) {
   mkdirSync(SCRATCH_ROOT, { recursive: true });
@@ -247,4 +259,55 @@ test("★ audit distinguishability at the SUPERVISOR PROJECTION point: ⓐ/ⓑ/�
     3,
     "ⓐ/ⓑ/ⓒ observationReason must be pairwise distinct",
   );
+});
+
+// ---- HYK-510 2R 조각 a(판정 2322 §3-3) -- 고정 scratch 루트 동시 실행 충돌 칸(1/1) ----
+// 이 파일(과 같은 모양의 scratch 루트 4파일)은 예전에 공용 임시 폴더 바로 아래 «고정 이름»
+// 루트를 두고 각 실행의 `after` 가 그 루트째 지웠다 -- 같은 시험을 동시에 도는 두 실행이
+// 서로의 루트를 지울 수 있었다. 실행마다 새 mkdtemp 부모로 바꾼 뒤 «같은 시험 파일»을 두
+// 자식 프로세스로 «동시에» 돌려 둘 다 초록이어야 한다(3라운드 · 자식 6개). 자식 안에서는
+// 이 칸 자신이 재귀하지 않는다(env 표지 -- 조용한 skip 이 아니라 즉시 통과).
+test("HYK-510 2R a: 같은 시험 파일을 두 자식 프로세스로 동시에 돌려도 둘 다 초록이다(scratch 루트가 실행마다 따로) (3라운드 × 2자식)", async () => {
+  if (process.env.HYK510_CONCURRENT_CHILD === "1") return;
+  const self = fileURLToPath(import.meta.url);
+  // 자식은 «새 node --test 실행» 이다 -- 부모 러너가 심은 NODE_TEST_CONTEXT 를 물려주면
+  // "run() is being called recursively" 로 파일을 건너뛴다(자식 러너가 새로 심는다).
+  const childEnv = { ...process.env, HYK510_CONCURRENT_CHILD: "1" };
+  delete childEnv.NODE_TEST_CONTEXT;
+  const runChild = () =>
+    new Promise((resolve) => {
+      const child = spawn(
+        process.execPath,
+        ["--test", "--test-reporter=tap", self],
+        { env: childEnv, stdio: ["ignore", "pipe", "pipe"] },
+      );
+      let out = "";
+      child.stdout.on("data", (d) => (out += d));
+      child.stderr.on("data", (d) => (out += d));
+      child.on("close", (code) => resolve({ code, out }));
+    });
+  for (let round = 0; round < 3; round++) {
+    const results = await Promise.all([runChild(), runChild()]);
+    for (const r of results) {
+      assert.equal(r.code, 0, r.out);
+      assert.match(r.out, /^# fail 0$/m, r.out);
+    }
+  }
+});
+
+// HYK-510 2R 2R(판정 0312 §6-2 · 검토 1R 변이 M3) -- 위 동시 실행 칸은 «같은 결과 고정» 칸이지
+// 회귀 탐지 칸이 아니다(옛 고정 이름에서도 충돌이 재현되지 않아 둘 다 초록 -- 검토 1R · 작성자
+// 36회 실측). 고정 이름으로 되돌리는 변이(M3)를 «결정적으로» 가르는 것은 이 칸이다: 동시 실행
+// 충돌 재현에 기대지 않고 루트 이름의 «모양» 을 본다. 정상 판(mkdtemp)은 늘 `접두 + 무작위 꼬리
+// 6자(영문 · 숫자)` 라 항상 초록이고, 고정 이름(`hyk413-seat-projection-scratch`)으로 되돌리면
+// 꼬리가 없어 빨강이다. 한계: 고정 이름 뒤에 6자 문자열을 일부러 붙인 위장은 모양만으로는 가르지
+// 못한다(되돌림 «실수»를 잡는 칸이지 악의적 위장을 잡는 칸이 아니다).
+test("HYK-510 2R 2R: scratch 루트는 실행마다 새로 만든 이름이다 -- 고정 접두 + 무작위 꼬리 6자 · 공용 임시 폴더 바로 아래 · 실제 폴더 (1/1)", () => {
+  mkdirSync(SCRATCH_ROOT, { recursive: true });
+  assert.match(
+    basename(SCRATCH_ROOT),
+    /^hyk413-seat-projection-scratch-[A-Za-z0-9]{6}$/,
+  );
+  assert.equal(dirname(SCRATCH_ROOT), dirname(join(tmpdir(), "x")));
+  assert.equal(statSync(SCRATCH_ROOT).isDirectory(), true);
 });

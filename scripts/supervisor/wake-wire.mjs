@@ -37,8 +37,12 @@ import {
   createOrcaExecFn,
   isOrphanSeat,
   MAIN_REPO_PATH,
+  CONTROL_ROOM_PATH,
 } from "../relay/adapters/orca-adapter.mjs";
 import { normalizeAbsolute } from "../check/path-normalize.mjs";
+// HYK-320-wake-target-registered-1: 새 규칙 «그림자» 가 «이 pane key 의 마지막
+// 등록 role» 을 읽을 때 쓴다 -- 기존 함수 그대로 재사용(새 export 0 · 기존 함수 무변).
+import { lookupRegisteredRole } from "../relay/seat-role-bind-core.mjs";
 
 // §3-C: 각성 문안 = 코드 안 고정 상수. 호출자가 임의 문자열을 실어 보낼 수
 // 없다 -- runWakeOnce/CLI 어디에도 문안을 인자로 받는 경로가 없다(문안을
@@ -222,13 +226,169 @@ function receiptStatusWord(status) {
 // 후보 pane key 앞 8자. pane key 는 `terminal list` 항목의 paneKey 원시
 // 필드, 없으면 `${tabId}:${leafId}`(admission-sweep-trigger-core 와 같은
 // 합성). 둘 다 없으면 null -- 후보 «수» 는 그대로 센다(추측 0).
-function candidatePaneKeyPrefix(entry) {
+function candidatePaneKey(entry) {
   const nonEmpty = (v) => typeof v === "string" && v.length > 0;
-  if (nonEmpty(entry?.paneKey)) return entry.paneKey.slice(0, 8);
+  if (nonEmpty(entry?.paneKey)) return entry.paneKey;
   if (nonEmpty(entry?.tabId) && nonEmpty(entry?.leafId)) {
-    return `${entry.tabId}:${entry.leafId}`.slice(0, 8);
+    return `${entry.tabId}:${entry.leafId}`;
   }
   return null;
+}
+
+function candidatePaneKeyPrefix(entry) {
+  const key = candidatePaneKey(entry);
+  return key === null ? null : key.slice(0, 8);
+}
+
+// HYK-320-wake-target-registered-1 (판정 0520 §1 P2-3): 영수증 · 사람 읽기 줄의
+// 후보 pane key 목록 상한 = 8개 + «외 n». 후보 «수»(candidateCount)는 늘 전체다.
+export const WAKE_CANDIDATE_LIST_CAP = 8;
+
+function capCandidatePrefixes(prefixes) {
+  return {
+    list: prefixes.slice(0, WAKE_CANDIDATE_LIST_CAP),
+    more: Math.max(0, prefixes.length - WAKE_CANDIDATE_LIST_CAP),
+  };
+}
+
+// HYK-320-wake-target-registered-1 (조각 2 · 1R 그림자): 새 규칙 = «경로 후보 ∩
+// 등록부에 role ORCH 로 등록된 pane key». ⛔기록 전용 -- 이 아래 함수들은 보낼지 ·
+// 어디로를 바꾸지 않는다(전송 뒤 영수증을 조립할 때만 불린다 · 등록부는 읽기만).
+export const NEW_RULE_REASON = Object.freeze({
+  WOULD_SEND_SAME_SEAT: "WOULD_SEND_SAME_SEAT",
+  HOLD_OTHER_SEAT: "HOLD_OTHER_SEAT",
+  HOLD_ORCH_AMBIGUOUS: "HOLD_ORCH_AMBIGUOUS",
+  HOLD_UNREGISTERED: "HOLD_UNREGISTERED",
+  HOLD_NO_PATH_CANDIDATE: "HOLD_NO_PATH_CANDIDATE",
+  REGISTRY_UNREADABLE: "REGISTRY_UNREADABLE",
+  NOT_EVALUATED: "NOT_EVALUATED",
+});
+
+export const DEFAULT_SEAT_REGISTRY_PATH = `${CONTROL_ROOM_PATH}/seat-launch-registry.jsonl`;
+
+// 등록부(append-only JSONL) 읽기 -- 기존 읽기 관례(seat-origin-registry.mjs
+// readRegistryDiagnostics)처럼 손상 줄은 건너뛴다. 단 «읽을 수 있는 줄이 하나도
+// 없는데 손상 줄만 있다» 와 «파일을 못 읽는다(없음 포함)» 는 읽기 실패로 센다.
+function readSeatRegistry(readFn, registryPath) {
+  let raw;
+  try {
+    raw = String(readFn(registryPath, "utf8"));
+  } catch (err) {
+    return { ok: false, detail: errText(err) };
+  }
+  const records = [];
+  let corrupted = 0;
+  for (const line of raw.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    try {
+      records.push(JSON.parse(trimmed));
+    } catch {
+      corrupted += 1;
+    }
+  }
+  if (records.length === 0 && corrupted > 0) {
+    return {
+      ok: false,
+      detail: `registry has ${corrupted} corrupt line(s), 0 readable`,
+    };
+  }
+  return { ok: true, records };
+}
+
+// «마지막 등록 role 이 ORCH» 인 pane key 집합(같은 pane key 가 여러 번 등록돼도
+// lookupRegisteredRole 이 마지막 행을 본다).
+function registeredOrchPaneKeys(records) {
+  // `r?.paneKey` -- 객체가 아닌 줄(null · 숫자 · 문자열)은 undefined 가 되고,
+  // lookupRegisteredRole 은 «비어 있지 않은 문자열 pane key» 만 찾으므로 그런 값은
+  // 자연히 빠진다. 또 lookupRegisteredRole 은 status=FOUND 일 때만 role 을 돌려준다.
+  const paneKeys = new Set(records.map((r) => r?.paneKey));
+  return new Set(
+    [...paneKeys].filter(
+      (k) => lookupRegisteredRole(records, k).role === "ORCH",
+    ),
+  );
+}
+
+function newRuleOutcome(reason, extra = {}) {
+  return {
+    reason,
+    decision: reason === NEW_RULE_REASON.WOULD_SEND_SAME_SEAT ? "SEND" : "HOLD",
+    registeredOrchCount: null,
+    targetPrefix: null,
+    ...extra,
+  };
+}
+
+function decideNewRule(candidates, registry) {
+  if (!registry.ok) return newRuleOutcome(NEW_RULE_REASON.REGISTRY_UNREADABLE);
+  const orchKeys = registeredOrchPaneKeys(registry.records);
+  const hit = candidates.filter((c) => orchKeys.has(candidatePaneKey(c)));
+  const extra = { registeredOrchCount: orchKeys.size };
+  if (hit.length === 1) {
+    return newRuleOutcome(NEW_RULE_REASON.WOULD_SEND_SAME_SEAT, {
+      ...extra,
+      targetPrefix: candidatePaneKeyPrefix(hit[0]),
+    });
+  }
+  if (hit.length >= 2) {
+    return newRuleOutcome(NEW_RULE_REASON.HOLD_ORCH_AMBIGUOUS, extra);
+  }
+  if (candidates.length === 0) {
+    return newRuleOutcome(NEW_RULE_REASON.HOLD_NO_PATH_CANDIDATE, extra);
+  }
+  return newRuleOutcome(
+    orchKeys.size === 0
+      ? NEW_RULE_REASON.HOLD_UNREGISTERED
+      : NEW_RULE_REASON.HOLD_OTHER_SEAT,
+    extra,
+  );
+}
+
+// 그림자는 «--live 로 후보를 조회한 실행» 에서만 켜진다. 등록부 경로 = 호출자가 준
+// 값 > (가짜 exec 시험 seam 이면 꺼짐 -- 시험이 우연히 관제실 실제 등록부를 읽지
+// 않게) > 관제실 기본 경로(읽기만).
+function resolveSeatRegistryPath({ seatRegistryPath, live, execMode }) {
+  if (!live) return null;
+  if (typeof seatRegistryPath === "string" && seatRegistryPath.length > 0) {
+    return seatRegistryPath;
+  }
+  return execMode === "fake" ? null : DEFAULT_SEAT_REGISTRY_PATH;
+}
+
+// 영수증에 덧붙일 «두 판정 나란히» 칸(WAKE 판정 + 그림자 켜짐일 때만).
+function shadowReceiptFields({
+  judged,
+  sendOutcome,
+  seatRegistryPath,
+  readFn,
+}) {
+  if (judged.verdict !== WAKE_VERDICT.WAKE || seatRegistryPath === null) {
+    return {};
+  }
+  const todayTarget = sendOutcome.targetDecision;
+  if (!Array.isArray(sendOutcome.candidates)) {
+    return {
+      todayTarget,
+      newRuleTarget: null,
+      newRuleReason: NEW_RULE_REASON.NOT_EVALUATED,
+      newRuleDiffers: null,
+      newRuleTargetPaneKeyPrefix: null,
+      registeredOrchCount: null,
+    };
+  }
+  const rule = decideNewRule(
+    sendOutcome.candidates,
+    readSeatRegistry(readFn, seatRegistryPath),
+  );
+  return {
+    todayTarget,
+    newRuleTarget: rule.decision,
+    newRuleReason: rule.reason,
+    newRuleDiffers: todayTarget !== rule.decision,
+    newRuleTargetPaneKeyPrefix: rule.targetPrefix,
+    registeredOrchCount: rule.registeredOrchCount,
+  };
 }
 
 // §1-D: 텍스트를 놓기만 하고 끝내지 않는다 -- buildSeatLaunchTextCommand
@@ -288,6 +448,7 @@ function handleResolutionFailureOutcome(resolved) {
     detail: resolved.detail,
     receiptStatus: receiptStatusWord(resolved.status),
     candidates: resolved.candidates ?? null,
+    targetDecision: "HOLD",
   };
 }
 
@@ -317,6 +478,8 @@ function sendOutcomeFromResult(sendOutcome, candidates = null) {
     detail: sendOutcome.detail,
     receiptStatus: sendOutcome.ok ? "SENT" : receiptStatusWord(status),
     candidates,
+    // 지금 규칙의 «대상 결정» -- 이 함수는 handle 이 정해진 뒤에만 불린다.
+    targetDecision: "SEND",
   };
 }
 
@@ -359,12 +522,16 @@ function wakeStatusReceiptFields(judged, sendOutcome) {
   const candidates = Array.isArray(sendOutcome.candidates)
     ? sendOutcome.candidates
     : null;
+  const capped = candidates
+    ? capCandidatePrefixes(candidates.map(candidatePaneKeyPrefix))
+    : null;
   return {
     status: sendOutcome.receiptStatus,
     candidateCount: candidates ? candidates.length : null,
-    candidatePaneKeyPrefixes: candidates
-      ? candidates.map(candidatePaneKeyPrefix)
-      : null,
+    candidatePaneKeyPrefixes: capped ? capped.list : null,
+    // «외 n» -- 상한을 넘겨 잘라 낸 개수. 잘린 게 없으면 이 칸 자체가 없다
+    // (후보 8개 이하 영수증은 예전과 키 목록까지 같다).
+    ...(capped && capped.more > 0 ? { candidateMoreCount: capped.more } : {}),
   };
 }
 
@@ -456,6 +623,11 @@ function withValueDefaults(opts) {
     injectedSeams: Array.isArray(opts.injectedSeams) ? opts.injectedSeams : [],
     nowMs: opts.nowMs ?? Date.now(),
     config: opts.config ?? DEFAULT_WAKE_CONFIG,
+    seatRegistryPath: resolveSeatRegistryPath({
+      seatRegistryPath: opts.seatRegistryPath,
+      live: opts.live ?? false,
+      execMode: opts.execMode ?? null,
+    }),
   };
 }
 
@@ -488,6 +660,7 @@ export function runWakeOnce(opts) {
     injectedSeams,
     nowMs,
     config,
+    seatRegistryPath,
     readFn,
     writeFn,
     appendFn,
@@ -547,6 +720,9 @@ export function runWakeOnce(opts) {
     injectedSeams,
     deliveryStage: sendOutcome.deliveryStage ?? null,
     ...wakeStatusReceiptFields(judged, sendOutcome),
+    // HYK-320-wake-target-registered-1: 전송은 이미 끝난 뒤다 -- 아래 칸은 «새
+    // 규칙이었다면» 을 옆에 적을 뿐 보낸 결과를 바꾸지 않는다.
+    ...shadowReceiptFields({ judged, sendOutcome, seatRegistryPath, readFn }),
   };
 
   return finalizeResult({
@@ -599,6 +775,63 @@ export function buildFakeExecFn(
   };
 }
 
+// HYK-320-wake-target-registered-1 (사람 읽기 줄): `--resolve-only` -- 각성 대상을
+// «지금 규칙(경로 후보)» 으로 조회해 한 줄로 보여 준다. 전송 0 · `terminal list`
+// 조회 1건과 등록부 읽기뿐. status = OK(경로 후보 1) | AMBIGUOUS(2 이상) | NONE(0)
+// | QUERY_FAILED(조회 실패). registered = 그 단일 후보가 등록부에 ORCH 로 등록돼
+// 있는가(OK 가 아니면 no).
+export function resolveWakeTarget({
+  execFn,
+  readFn = readFileSync,
+  seatRegistryPath = DEFAULT_SEAT_REGISTRY_PATH,
+}) {
+  const queried = queryOrchHandleCandidates(execFn);
+  if (!queried.ok) {
+    return {
+      status: "QUERY_FAILED",
+      candidateCount: null,
+      handlePrefix: null,
+      paneKeyPrefix: null,
+      registered: false,
+      keys: [],
+      more: 0,
+      newRuleReason: NEW_RULE_REASON.NOT_EVALUATED,
+    };
+  }
+  const { candidates } = queried;
+  const rule = decideNewRule(
+    candidates,
+    readSeatRegistry(readFn, seatRegistryPath),
+  );
+  const single = candidates.length === 1 ? candidates[0] : null;
+  const capped = capCandidatePrefixes(candidates.map(candidatePaneKeyPrefix));
+  let status = "AMBIGUOUS";
+  if (candidates.length === 0) status = "NONE";
+  else if (single) status = "OK";
+  return {
+    status,
+    candidateCount: candidates.length,
+    handlePrefix: single ? single.handle.slice(0, 8) : null,
+    paneKeyPrefix: single ? candidatePaneKeyPrefix(single) : null,
+    registered: single !== null && rule.decision === "SEND",
+    keys: capped.list,
+    more: capped.more,
+    newRuleReason: rule.reason,
+  };
+}
+
+export function formatWakeTargetLine(r) {
+  const orDash = (v) => (v === null ? "-" : v);
+  const keys =
+    r.keys.length === 0 ? "-" : r.keys.map((k) => k ?? "?").join(",");
+  return (
+    `WAKE_TARGET status=${r.status} candidates=${orDash(r.candidateCount)}` +
+    ` handle=${orDash(r.handlePrefix)} paneKey=${orDash(r.paneKeyPrefix)}` +
+    ` registered=${r.registered ? "yes" : "no"} keys=${keys} more=${r.more}` +
+    ` newRule=${r.newRuleReason}`
+  );
+}
+
 const invokedDirectly =
   process.argv[1] &&
   process.argv[1]
@@ -617,6 +850,8 @@ if (invokedDirectly) {
   let fakeExecFail = false;
   let fakeExecFailSubmit = false;
   let fakeTerminalListJson = null;
+  let resolveOnly = false;
+  let seatRegistry = null;
   for (let i = 0; i < argv.length; i++) {
     if (argv[i] === "--watch-log") watchLogPath = argv[++i];
     else if (argv[i] === "--state") statePath = argv[++i];
@@ -630,11 +865,32 @@ if (invokedDirectly) {
     else if (argv[i] === "--fake-exec-fail-submit") fakeExecFailSubmit = true;
     else if (argv[i] === "--fake-terminal-list-json") {
       fakeTerminalListJson = argv[++i];
-    }
+    } else if (argv[i] === "--resolve-only") resolveOnly = true;
+    else if (argv[i] === "--seat-registry") seatRegistry = argv[++i];
+  }
+  // HYK-320-wake-target-registered-1: 사람 읽기 줄 -- 전송 0, watch-log 불필요.
+  // `--json` 은 받되 출력은 늘 이 한 줄이다.
+  if (resolveOnly) {
+    const resolveExecFn = fakeExecLog
+      ? buildFakeExecFn(fakeExecLog, {
+          terminalListResponse: fakeTerminalListJson
+            ? {
+                ok: true,
+                result: { terminals: JSON.parse(fakeTerminalListJson) },
+              }
+            : null,
+        })
+      : createOrcaExecFn();
+    const target = resolveWakeTarget({
+      execFn: resolveExecFn,
+      ...(seatRegistry ? { seatRegistryPath: seatRegistry } : {}),
+    });
+    console.log(formatWakeTargetLine(target));
+    process.exit(target.status === "QUERY_FAILED" ? 2 : 0);
   }
   if (!watchLogPath) {
     console.error(
-      "usage: wake-wire.mjs --watch-log <path> [--state <path>] [--wake-log <path>] [--active-rounds <n>] [--live [--orch-handle <handle>]] [--json]",
+      "usage: wake-wire.mjs --watch-log <path> [--state <path>] [--wake-log <path>] [--active-rounds <n>] [--live [--orch-handle <handle>]] [--seat-registry <path>] [--json]\n       wake-wire.mjs --resolve-only [--seat-registry <path>] [--json]",
     );
     process.exit(2);
   }
@@ -677,6 +933,7 @@ if (invokedDirectly) {
     execMode,
     injectedSeams,
     execFn,
+    ...(seatRegistry ? { seatRegistryPath: seatRegistry } : {}),
   });
   if (json) {
     console.log(JSON.stringify(result));

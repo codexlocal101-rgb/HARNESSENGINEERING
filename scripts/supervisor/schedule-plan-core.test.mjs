@@ -11,7 +11,12 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import child_process from "node:child_process";
-import { join, posix as posixPath, win32 as win32Path } from "node:path";
+import {
+  dirname,
+  join,
+  posix as posixPath,
+  win32 as win32Path,
+} from "node:path";
 import { tmpdir } from "node:os";
 import {
   buildSchedulePlan,
@@ -19,6 +24,7 @@ import {
   SCHEDULE_PLAN_REASON,
   TASK_NAME,
 } from "./schedule-plan-core.mjs";
+import { runWatchOnce } from "./watch-run.mjs";
 
 function repoRoot() {
   return execFileSync("git", ["rev-parse", "--show-toplevel"], {
@@ -338,7 +344,15 @@ test(
       "Windows 전용(schtasks/conhost) -- 다른 플랫폼에서는 실행 자체가 성립하지 않는다",
   },
   () => {
-    const watchDir = fs.mkdtempSync(join(tmpdir(), "hyk369-exec-repro-"));
+    // HYK-510 b-1: watchDir 의 부모(dirname)를 이 칸만의 폴더로 -- 자식 감지기가 감시 폴더의
+    // 부모에서 통제 파일(stop-reasons.json · admission-ledger.json 등)을 읽는데, 그 부모가
+    // 공용 임시 폴더면 남의 파일을 읽는다. (자식이 `--repo-root` 로 이 저장소(ROOT)를 도는 것은
+    // plan.commandLine 을 그대로 돌리는 이 칸의 목적이라 그대로 둔다.) 정리는 칸 뒤 부모째.
+    const watchDir = join(
+      fs.mkdtempSync(join(tmpdir(), "hyk369-exec-repro-")),
+      "watch",
+    );
+    fs.mkdirSync(watchDir);
     // ★손으로 인자 배열을 다시 조립하지 않는다 -- 조립 자체가 틀리면
     // 손조립 배열은 여전히 "옳은 모양"으로 남아 이 시험이 그 회귀를 못
     // 잡는다(1차 초안의 결함, 변이로 직접 확인: `--repo-root`/
@@ -378,9 +392,23 @@ test(
     // 위해 별도로 덧붙이는 실 watch-run.mjs 플래그다 -- 위의 conhost
     // 감쌈/repo-root/watch-dir 재구성과는 무관해 "손으로 다시 조립"
     // 원칙을 깨지 않는다.
+    // HYK-510 2R 조각 a(판정 2322 §3-1): 이 칸의 자식(watch-run -> 감지기)은 이 저장소
+    // (ROOT)의 «실제 워크트리들»을 열거해 관제실 `watch/dispatch-start-observations.json`
+    // 에 관측을 이어붙였다(2026-12-11 단독 실행 전후 sha 실측: 두 실제 워크트리 키 갱신).
+    // 합성 관측 파일 경로를 주입해 그 쓰기를 이 칸이 만든 합성 폴더로 돌린다 -- 단언은 무변.
+    // HYK-476 조각 C (칸 3): 이 자식(watch-run CLI)은 부분 집계 단계에서 기본값
+    // `DEFAULT_EXTRA_REPO_ROOTS`(실제 에디터 저장소 경로)를 읽었다(개발 PC = 실물을
+    // 스캔 · 경로가 없는 CI = «경로 없음» 분기 -- 단언은 둘을 못 가른다). watch-run
+    // CLI 에는 extra-root 주입 인자가 없어(프로덕션 무변), 위 두 인자와 같은 꼴로
+    // 이 시험이 단계 자체를 끄는 인자를 덧붙인다. 단언(watch.log · last-run.json
+    // 생성)은 부분 집계 결과에 기대지 않는다 -- 그 단계의 거동은 watch-run-partial-
+    // count.test.mjs · partial-count-wire.test.mjs 가 합성 입력으로 따로 덮는다.
     const restArgs = [
       ...restTokens.map((t) => t.replace(/^"|"$/g, "")),
       "--no-reach",
+      "--no-partial-count",
+      "--dispatch-start-store",
+      join(watchDir, "dispatch-start-observations.json"),
     ];
 
     const psArgList = restArgs
@@ -431,9 +459,87 @@ test(
       fs.existsSync(lastRunPath) && fs.statSync(lastRunPath).size > 0,
       "last-run.json must exist and be non-empty for the same reason",
     );
-    fs.rmSync(watchDir, { recursive: true, force: true });
+    // HYK-510-inject-cells-1(b-1 검토 P2-1): 위 `--dispatch-start-store` 주입을 가르는 단언(덧붙임).
+    // 자식 감지기는 start 축이 JUDGED 일 때(열거한 워크트리에 활성 배달 있음) 그 경로에 관측 파일을
+    // 쓴다 -- 그때 주입한 합성 경로에 파일이 있고 키가 1개 이상이어야 한다(주입을 빼거나 값을 바꾸면
+    // 빨개진다). 활성 배달이 없으면(start 축 NOT_APPLICABLE) 이 단언은 비어 있다.
+    const lastRunRecord = JSON.parse(fs.readFileSync(lastRunPath, "utf8"));
+    if (lastRunRecord.startStatus === "DISPATCH_START_JUDGED") {
+      const syntheticStore = join(watchDir, "dispatch-start-observations.json");
+      assert.ok(
+        fs.existsSync(syntheticStore),
+        `합성 관측 파일이 생기지 않았다: ${syntheticStore}`,
+      );
+      assert.ok(
+        Object.keys(JSON.parse(fs.readFileSync(syntheticStore, "utf8")))
+          .length >= 1,
+        "합성 관측 파일에 키가 없다",
+      );
+    }
+    fs.rmSync(dirname(watchDir), { recursive: true, force: true });
   },
 );
+
+// ---------------------------------------------------------------------------
+// HYK-510 2R 조각 a (판정 2322 §3-1) -- 관제실 관측 저장소 경로 주입 인자 1개
+// (`--dispatch-start-store <경로>`)가 감시 러너(watch-run) -> 자식 감지기 사이로
+// «그대로» 전달되는지. 합성 폴더 · 가짜 execFn 만 쓴다 -- 실제 관제실 파일 읽기·쓰기 0,
+// 실제 orca 0. (감지기 쪽 해석 칸은 dispatch-start-wire.test.mjs -- orch-stall-detect.mjs
+// import 허용 목록(등록 목록)에 이미 있는 시험 파일이다.)
+// ---------------------------------------------------------------------------
+test("HYK-510 2R a: runWatchOnce -- 자식 감지기 argv 는 dispatchStartStorePath 를 주면 맨 끝에 `--dispatch-start-store <경로>` 가 붙고, 안 주면 옛 argv 와 정확히 같다 (2/2)", () => {
+  const parent = fs.mkdtempSync(join(tmpdir(), "hyk510-argv-"));
+  try {
+    const repoRootDir = join(parent, "repo");
+    fs.mkdirSync(join(repoRootDir, ".harness"), { recursive: true });
+    const watchDir = join(parent, "watch");
+    const detectorPath = join(parent, "fake-detector.mjs");
+    const record = (extra) => {
+      const calls = [];
+      runWatchOnce({
+        repoRoot: repoRootDir,
+        watchDir,
+        detectorPath,
+        nodePath: "node-fake",
+        now: NOW_MS,
+        execFn: (cmd, args) => {
+          calls.push([cmd, args]);
+          return JSON.stringify({ verdict: "PROGRESSING", reasonCode: "OK" });
+        },
+        ...extra,
+      });
+      return calls[0];
+    };
+    const noticeState = join(watchDir, "unconsumed-notice-state.json");
+    assert.deepEqual(record({}), [
+      "node-fake",
+      [
+        detectorPath,
+        "--repo-root",
+        repoRootDir,
+        "--json",
+        "--unconsumed-notice-state",
+        noticeState,
+      ],
+    ]);
+    const injected = join(parent, "synthetic-store.json");
+    assert.deepEqual(record({ dispatchStartStorePath: injected }), [
+      "node-fake",
+      [
+        detectorPath,
+        "--repo-root",
+        repoRootDir,
+        "--json",
+        "--unconsumed-notice-state",
+        noticeState,
+        "--dispatch-start-store",
+        injected,
+      ],
+    ]);
+  } finally {
+    fs.rmSync(parent, { recursive: true, force: true });
+  }
+});
 
 // ---------------------------------------------------------------------------
 // fail-closed 검증 -- ★mutation #2/#3 표적 가드가 실제로 거부하는지.

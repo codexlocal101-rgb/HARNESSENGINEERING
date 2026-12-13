@@ -14,7 +14,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { execFileSync } from "node:child_process";
 import {
@@ -46,6 +46,14 @@ const REPO = "hykim82/HARNESSENGINEERING";
 
 function tmpDir(prefix) {
   return fs.mkdtempSync(join(tmpdir(), prefix));
+}
+// HYK-510 b-1: 감시 폴더(watch.log 가 있는 폴더)의 부모를 이 칸만의 폴더로 -- 아침 보고 판독이
+// 감시 폴더의 부모에서 통제 파일(orca-direct-ledger.jsonl 등)을 읽어도 공용 임시 폴더의
+// 남의 파일이 아니게 한다. 정리는 칸 뒤 부모째.
+function privateWatchDir(prefix) {
+  const watchDir = join(tmpDir(prefix), "watch");
+  fs.mkdirSync(watchDir);
+  return watchDir;
 }
 
 function watchLogLine({
@@ -431,7 +439,7 @@ test("HYK-255-watch-wire-1 수리 고정: 승인 수집기 헤더가 «온디맨
 });
 
 test("아침 보고 도달(1-B): runReachOnce가 부분 계수 보고 파일을 morning-report에 편입하고, 없으면 UNKNOWN을 명시한다", () => {
-  const root = tmpDir("nc-pcw-reach-");
+  const root = privateWatchDir("nc-pcw-reach-");
   try {
     const watchLogPath = join(root, "watch.log");
     fs.writeFileSync(
@@ -476,7 +484,7 @@ test("아침 보고 도달(1-B): runReachOnce가 부분 계수 보고 파일을 
       !present.reportText.includes("UNKNOWN — 부분 계수 보고 파일 없음"),
     );
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(dirname(root), { recursive: true, force: true });
   }
 });
 

@@ -146,7 +146,7 @@ Both profiles (profile-agnostic core):
 - A `.gitignore` append — from `gitignore.append.template`, which one
   block a profile receives.
 - `hooks/commit-msg`, `hooks/pre-commit`, and
-  `scripts/check/{review-gate,relay-handshake,role-guard,done-line-write-guard,context-inject,status-fresh,clear-safe-check,controlroom-fresh,path-normalize,pm-guard,packet-gate,worker-status-onstart}.{mjs,test.mjs}`
+  `scripts/check/{review-gate,relay-handshake,role-guard,done-line-write-guard,context-inject,status-fresh,clear-safe-check,controlroom-fresh,path-normalize,path-identity,path-shadow-report,pm-guard,packet-gate,worker-status-onstart}.{mjs,test.mjs}`
   plus `scripts/relay/finalize-done.mjs` (`done-line-write-guard.mjs`'s
   redirect target) and `scripts/check/time-authority.mjs`
   (`relay-handshake.mjs`'s registry dependency)
@@ -343,6 +343,20 @@ outside-the-repo location `install.mjs` has no path to and does not touch —
 same "installer never writes outside the target repo" boundary the control
 room always sat behind). Wiring it is a human, one-time step per
 `docs/enforcement-v1.md`'s control-room installation snippet.
+
+**HYK-512 slice 1 (shadow) — also copied:**
+`scripts/check/{path-identity,path-shadow-report}.{mjs,test.mjs}`.
+`path-identity.mjs` is the shared "location + file identity" path judgement the
+four write hooks (`role-guard`, `pm-guard`, `done-line-write-guard`,
+`report-style-guard`) load **lazily** (a dynamic `import()` inside `try/catch`)
+at their entry point: the hook's own verdict is final and returned unchanged,
+the new judgement is only computed, and — only when the environment variable
+`HARNESS_PATH_SHADOW_LOG` names a file — one jsonl line is appended for a
+divergence, a time-budget skip or a shadow-side exception. With that variable
+unset nothing is computed and nothing is written, so installing these files
+changes no hook behavior. `path-shadow-report.mjs` summarizes that log
+(read-only). Setting the variable in a settings file is a separate, human step
+this installer never performs.
 
 **Deliberately not automated — three PM-lane templates, package contents
 only:** `pm-boot.template.md`, `pm-packet.template.md`, `pm-task.template.md`

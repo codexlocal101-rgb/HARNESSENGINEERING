@@ -7,12 +7,17 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { runReachOnce } from "./reach-report.mjs";
 
+// HYK-510 b-1: 이 시험의 root 는 전부 «감시 폴더(watch.log 가 있는 폴더)» 다 -- 그 부모를 이
+// 칸만의 폴더로 둔다(아침 보고 판독이 감시 폴더의 부모에서 orca-direct-ledger.jsonl 등을
+// 읽어도 공용 임시 폴더의 남의 파일이 아니게). 정리는 칸 뒤 부모째(dirname(root)).
 function tmpDir(prefix) {
-  return fs.mkdtempSync(join(tmpdir(), prefix));
+  const watchDir = join(fs.mkdtempSync(join(tmpdir(), prefix)), "watch");
+  fs.mkdirSync(watchDir);
+  return watchDir;
 }
 
 function watchLogLine({
@@ -66,7 +71,7 @@ test("(a)(b) real repro paths: writes a non-blank report file + prints text with
     assert.equal(written, result.reportText);
     assert.ok(written.trim().length > 0);
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(dirname(root), { recursive: true, force: true });
   }
 });
 
@@ -134,7 +139,7 @@ test("(c) transition writes a notice file into notifyDir on first open, second i
       "still exactly one notice file after the second tick",
     );
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(dirname(root), { recursive: true, force: true });
   }
 });
 
@@ -167,7 +172,7 @@ test("(b) no anomalies at all -> report explicitly says 없음, and no notice fi
       "notifyDir is not even created when there is nothing to notify",
     );
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(dirname(root), { recursive: true, force: true });
   }
 });
 
@@ -183,7 +188,7 @@ test("missing watch.log (not yet written) does not throw -- report still renders
     });
     assert.match(result.reportText, /없음/);
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(dirname(root), { recursive: true, force: true });
   }
 });
 
@@ -273,7 +278,7 @@ test("외부 독립 증거 후보 N: 처음 0 은 기준선(통지 0장) · 0->1
     assert.equal(noticeFiles(fx).length, 2);
     assert.match(fs.readFileSync(up.noticePath, "utf8"), /1 -> 2/);
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(dirname(root), { recursive: true, force: true });
   }
 });
 
@@ -286,7 +291,7 @@ test("외부 독립 증거 후보 N: 첫 관측부터 N>0 이면 «이전 없음
     assert.equal(noticeFiles(fx).length, 1);
     assert.equal(tick(fx, EXT(3), 1000).noticePath, null);
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(dirname(root), { recursive: true, force: true });
   }
 });
 
@@ -308,7 +313,7 @@ test("외부 독립 증거 후보: 수집 실패 줄 · 줄 없음 은 N 변화�
     );
     assert.equal(noticeFiles(fx).length, 1);
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(dirname(root), { recursive: true, force: true });
   }
 });
 
@@ -339,7 +344,7 @@ test("외부 독립 증거 후보 N 변화 + 새 이상 전이가 같은 tick �
     assert.equal(tick(fx, EXT(1), 1000).noticePath, null);
     assert.equal(noticeFiles(fx).length, 1);
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(dirname(root), { recursive: true, force: true });
   }
 });
 
@@ -370,7 +375,7 @@ test("P2-4: N 변화만 있는 tick 의 통지 머리는 «이상 전이 통지�
     assert.ok(head.includes("부분 계수 변화 통지"), head);
     assert.ok(!body.includes("새로 열린 이상"), "이상 절은 없다");
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(dirname(root), { recursive: true, force: true });
   }
 });
 
@@ -421,10 +426,10 @@ test("P2-4: N 변화 절은 마무리 줄 «이 파일이 정본입니다 …» 
         "이상 절 -> N 변화 절 -> 마무리 줄 순서",
       );
     } finally {
-      fs.rmSync(root2, { recursive: true, force: true });
+      fs.rmSync(dirname(root2), { recursive: true, force: true });
     }
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(dirname(root), { recursive: true, force: true });
   }
 });
 
@@ -450,6 +455,6 @@ test("P2-4: 통지 조건 · 장 수는 무변 -- 이상 전이만 있는 tick �
     assert.equal(noticeFiles(fx).length, 1);
     assert.equal(tick(fx, null, 1000).noticePath, null);
   } finally {
-    fs.rmSync(root, { recursive: true, force: true });
+    fs.rmSync(dirname(root), { recursive: true, force: true });
   }
 });

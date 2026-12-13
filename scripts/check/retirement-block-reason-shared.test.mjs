@@ -28,6 +28,11 @@ import {
   MECHANICALLY_CONFIRMABLE_BLOCK_REASONS,
 } from "./retirement-record-core.mjs";
 import { confirmRetirementBlockReason } from "./retirement-block-reason-shared.mjs";
+import {
+  recheckBlockReasonForAutoAuthorShadow,
+  SHADOW_RECHECK_VIA,
+} from "./retirement-block-reason-shared.mjs";
+import { readFileSync, readdirSync } from "node:fs";
 
 function tmpDir(prefix) {
   return mkdtempSync(join(tmpdir(), prefix));
@@ -441,4 +446,261 @@ test("confirmRetirementBlockReason returns null (not a fake boolean) for a contr
     ),
     null,
   );
+});
+
+// ---------------------------------------------------------------------------
+// HYK-419-autoauthor-shadow-1 (판정 0922 §3 ⓐ·ⓒ) -- recheckBlockReasonFor
+// AutoAuthorShadow: 사유 표(7 × 재확인 가능?) + 그림자 전용 재확인의 직접 시험.
+// 기대값은 전부 이 시험 안에 손으로 적은 값이다.
+// ---------------------------------------------------------------------------
+const AAS_LABEL = "HYK-419-AAS-SH-1";
+const AAS_DONE_OK = ">>> DONE: CODER @ 2026-09-03 20:00:00 KST\n";
+
+function aasDir(prefix) {
+  const dir = tmpDir(prefix);
+  mkdirSync(join(dir, "rounds"), { recursive: true });
+  return dir;
+}
+
+function aasLedger(dir, status, completionReason) {
+  const path = join(dir, `ledger-${status}.json`);
+  writeFileSync(
+    path,
+    JSON.stringify({
+      reservations: {
+        [AAS_LABEL]: {
+          status,
+          completion_reason: completionReason,
+          admitted_at: "2026-01-01T00:00:00.000Z",
+        },
+      },
+    }),
+    "utf8",
+  );
+  return path;
+}
+
+function aasRecheck(harnessDir, ledgerPath) {
+  return recheckBlockReasonForAutoAuthorShadow({
+    role: "coder",
+    harnessTaskLabel: AAS_LABEL,
+    harnessDir,
+    ledgerPath,
+  });
+}
+
+test("HYK-419-aas ⓐ 재확인 집합은 지금 그대로 다섯이다(무변 고정 -- 손으로 적은 목록)", () => {
+  assert.deepEqual([...MECHANICALLY_CONFIRMABLE_BLOCK_REASONS].sort(), [
+    "AUTHOR_SEAT_LOST_BEFORE_STAMP",
+    "CONSUMPTION_REFUSED_RUNNER_CONTRACT",
+    "DONE_PREDATES_DROPPED_AT",
+    "DONE_TIMESTAMP_NOT_PARSEABLE",
+    "RUNNER_GREEN_UNREACHABLE_AT_HEAD",
+  ]);
+  assert.deepEqual(Object.values(RETIREMENT_BLOCK_REASON).sort(), [
+    "AUTHOR_SEAT_LOST_BEFORE_STAMP",
+    "CONSUMPTION_REFUSED_RUNNER_CONTRACT",
+    "DONE_PREDATES_DROPPED_AT",
+    "DONE_REWRITE_LOCKED",
+    "DONE_TIMESTAMP_NOT_PARSEABLE",
+    "RUNNER_GREEN_UNREACHABLE_AT_HEAD",
+    "TASK_CONTRACT_PROHIBITS_REPAIR",
+  ]);
+});
+
+test("HYK-419-aas ⓓ AUTHOR_SEAT_LOST_BEFORE_STAMP: 표지 0개 + 원장 SUSPECT 이면 true, 원장이 ACTIVE 이거나 표지가 있으면 false", () => {
+  const dir = aasDir("aas-seat-");
+  writeFileSync(join(dir, "coder.md"), "no done marker here\n", "utf8");
+  const suspect = aasLedger(dir, "SUSPECT");
+  const hit = aasRecheck(dir, suspect);
+  assert.deepEqual(
+    [hit.reason, hit.confirmed, hit.via],
+    ["AUTHOR_SEAT_LOST_BEFORE_STAMP", true, SHADOW_RECHECK_VIA.CONFIRMED],
+  );
+  const active = aasLedger(dir, "ACTIVE");
+  assert.equal(aasRecheck(dir, active).reason, "none");
+  assert.equal(aasRecheck(dir, active).confirmed, false);
+  writeFileSync(join(dir, "coder.md"), AAS_DONE_OK, "utf8");
+  assert.equal(aasRecheck(dir, suspect).confirmed, false);
+  assert.equal(aasRecheck(dir, undefined).confirmed, false);
+});
+
+test("HYK-419-aas ⓐ RUNNER_GREEN_UNREACHABLE_AT_HEAD 는 unreachableCodes 에만 오른다 -- evidenceReceiptPath 를 줘야만 참이 된다", () => {
+  const dir = aasDir("aas-rg-");
+  const head = "d".repeat(40);
+  writeFileSync(
+    join(dir, "coder.md"),
+    `head_commit: ${head}\n${AAS_DONE_OK}`,
+    "utf8",
+  );
+  writeFileSync(
+    join(dir, "runner-receipt-run1.json"),
+    JSON.stringify({ head_commit: head, runner_exit: 2 }),
+    "utf8",
+  );
+  const result = aasRecheck(dir, undefined);
+  assert.equal(result.reason, "none");
+  assert.equal(result.confirmed, false);
+  assert.deepEqual(result.unreachableCodes, [
+    "RUNNER_GREEN_UNREACHABLE_AT_HEAD",
+  ]);
+  // 재확인 함수 자체는 경로가 주어지면 참을 낸다 -- 그림자가 못 닿는 것은
+  // «함수»가 아니라 «그 경로를 정하는 입력»이다.
+  assert.equal(
+    confirmRetirementBlockReason(
+      {
+        blockReasonCode: "RUNNER_GREEN_UNREACHABLE_AT_HEAD",
+        evidenceReceiptPath: "runner-receipt-run1.json",
+      },
+      readFileSync(join(dir, "coder.md"), "utf8"),
+      null,
+      dir,
+    ),
+    true,
+  );
+});
+
+test("HYK-419-aas ⓑ 인자 누락·결과 파일 부재는 예외 없이 none/false", () => {
+  assert.deepEqual(
+    [
+      recheckBlockReasonForAutoAuthorShadow({}).reason,
+      recheckBlockReasonForAutoAuthorShadow({}).confirmed,
+      recheckBlockReasonForAutoAuthorShadow({}).via,
+    ],
+    ["none", false, "none"],
+  );
+  const dir = aasDir("aas-nofile-");
+  const result = aasRecheck(dir, undefined);
+  assert.equal(result.reason, "none");
+  assert.equal(result.confirmed, false);
+  assert.equal(result.via, "none");
+});
+
+test("HYK-419-aas ⓑ 작성기가 만드는 파일 쓰기 흔적 0: 재확인은 harnessDir 에 아무것도 쓰지 않는다", () => {
+  const dir = aasDir("aas-nowrite-");
+  writeFileSync(
+    join(dir, "coder.md"),
+    ">>> DONE: CODER @ not-a-time\n",
+    "utf8",
+  );
+  const before = readdirSync(dir).sort();
+  const result = aasRecheck(dir, undefined);
+  assert.equal(result.reason, "DONE_TIMESTAMP_NOT_PARSEABLE");
+  assert.deepEqual(readdirSync(dir).sort(), before);
+});
+
+// ---------------------------------------------------------------------------
+// HYK-419-autoauthor-shadow-2 (판정 1520 §2 · P2-1) -- droppedAtResolver 주입.
+// 기대값은 손으로 적은 값. live 결과(DONE 20:00)와 live task 파일(dropped_at
+// 21:00 = 1R 판이면 DONE_PREDATES 가 true)을 고정해 두고 «출처»만 바꿔 본다.
+// ---------------------------------------------------------------------------
+function as2PredatesDir(prefix) {
+  const dir = aasDir(prefix);
+  writeFileSync(join(dir, "coder.md"), AAS_DONE_OK, "utf8");
+  writeFileSync(
+    join(dir, "coder-task.md"),
+    "task_id: x\ndropped_at: 2026-09-03 21:00 KST\n",
+    "utf8",
+  );
+  return dir;
+}
+
+function as2Recheck(dir, droppedAtResolver) {
+  return recheckBlockReasonForAutoAuthorShadow({
+    role: "coder",
+    harnessTaskLabel: AAS_LABEL,
+    harnessDir: dir,
+    ledgerPath: undefined,
+    droppedAtResolver,
+  });
+}
+
+test("HYK-419-as2 ⓒ 주입 출처가 있으면 live task 파일의 dropped_at 은 쓰이지 않는다(1R 판 출처 차이 = P2-1)", () => {
+  const dir = as2PredatesDir("as2-resolver-");
+  // 주입 없음 = 1R 의 옛 읽기: live 21:00 > DONE 20:00 -> true(호환용으로 남긴 경로).
+  assert.equal(as2Recheck(dir, undefined).reason, "DONE_PREDATES_DROPPED_AT");
+  // 정본이 «사본에서 19:00» 을 돌려주면 live 21:00 은 무시되고 false.
+  const fromArchive = as2Recheck(dir, () => "2026-09-03 19:00 KST");
+  assert.deepEqual(
+    [fromArchive.reason, fromArchive.confirmed, fromArchive.via],
+    ["none", false, "none"],
+  );
+  // 정본이 «21:00» 을 돌려주면 true.
+  const sameAsCanonical = as2Recheck(dir, () => "2026-09-03 21:00 KST");
+  assert.deepEqual(
+    [sameAsCanonical.reason, sameAsCanonical.confirmed],
+    ["DONE_PREDATES_DROPPED_AT", true],
+  );
+});
+
+test("HYK-419-as2 ⓒ 주입 출처가 값을 못 주면(undefined · 빈 문자열 · 던짐) dropped_at 없음으로 접혀 false -- live 파일로 되돌아가지 않는다", () => {
+  const dir = as2PredatesDir("as2-resolver-none-");
+  for (const resolver of [
+    () => undefined,
+    () => "",
+    () => "   ",
+    () => null,
+    () => {
+      throw new Error("boom");
+    },
+  ]) {
+    const result = as2Recheck(dir, resolver);
+    assert.deepEqual(
+      [result.reason, result.confirmed, result.via],
+      ["none", false, "none"],
+    );
+  }
+});
+
+test("HYK-419-as2 ⓒ 주입 출처가 던져도 그 실패는 dropped_at 한 칸에만 머문다 -- 다른 사유(DONE 시각 파싱 불가)의 재확인은 그대로 참", () => {
+  const dir = aasDir("as2-resolver-throw-isolated-");
+  writeFileSync(
+    join(dir, "coder.md"),
+    ">>> DONE: CODER @ not-a-time\n",
+    "utf8",
+  );
+  const result = as2Recheck(dir, () => {
+    throw new Error("boom");
+  });
+  assert.deepEqual(
+    [result.reason, result.confirmed, result.via],
+    ["DONE_TIMESTAMP_NOT_PARSEABLE", true, "confirmRetirementBlockReason"],
+  );
+});
+
+test("HYK-419-as2 ⓓ 거부 기록으로 확인된 라운드는 기록에 실을 evidenceReceiptPath 를 돌려준다(사유 판정은 그대로)", () => {
+  const dir = aasDir("as2-evidence-path-");
+  const resultText = AAS_DONE_OK;
+  writeFileSync(join(dir, "coder.md"), resultText, "utf8");
+  buildRunnerContractRefusalFixture({ harnessDir: dir, resultText });
+  // 위 픽스처가 쓰는 거부 기록 파일명 = coder-runner-contract-refused-test.json
+  // (라벨 «test» -- 파일명 규칙 receipts/<role>-runner-contract-refused-<라벨>.json).
+  const result = recheckBlockReasonForAutoAuthorShadow({
+    role: "coder",
+    harnessTaskLabel: "test",
+    harnessDir: dir,
+    droppedAtResolver: () => undefined,
+  });
+  assert.deepEqual(
+    [result.reason, result.confirmed, result.via],
+    [
+      "CONSUMPTION_REFUSED_RUNNER_CONTRACT",
+      true,
+      "confirmRetirementBlockReason",
+    ],
+  );
+  assert.equal(
+    result.evidenceReceiptPath.replace(/\\/g, "/"),
+    "receipts/coder-runner-contract-refused-test.json",
+  );
+  // 다른 사유로 확인된 라운드는 증거 경로가 없다.
+  const plain = aasDir("as2-evidence-path-plain-");
+  writeFileSync(
+    join(plain, "coder.md"),
+    ">>> DONE: CODER @ not-a-time\n",
+    "utf8",
+  );
+  const timestamp = as2Recheck(plain, () => undefined);
+  assert.equal(timestamp.reason, "DONE_TIMESTAMP_NOT_PARSEABLE");
+  assert.equal(timestamp.evidenceReceiptPath, undefined);
 });

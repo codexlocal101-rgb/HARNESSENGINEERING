@@ -15,7 +15,7 @@ import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import {
   runAdmissionSweepTrigger,
   queryTerminalList,
@@ -78,6 +78,15 @@ test("HYK-510: 합성 repoRoot 의 .harness/aborts 만 중단 종결 축에 보�
     rmSync(parent, { recursive: true, force: true });
   }
 });
+
+// HYK-510 b-1: watchDir 의 부모(dirname)를 이 칸만의 폴더로 -- 감시 폴더의 부모에서
+// 통제 파일(stop-reasons.json 등)을 읽는 생산 코드가 공용 임시 폴더의 남의 파일을
+// 읽지 않게 한다. 정리는 칸 뒤 부모째.
+function tmpWatchDir(prefix) {
+  const watchDir = join(mkdtempSync(join(tmpdir(), prefix)), "watch");
+  fs.mkdirSync(watchDir);
+  return watchDir;
+}
 
 function tmpPaths(prefix = "admission-sweep-wire-test-") {
   const dir = mkdtempSync(join(tmpdir(), prefix));
@@ -291,7 +300,7 @@ test("(c) FAIL-CLOSED: seat-query failure -> 0 recovered AND loud failure, disti
 // 아예 안 돎"으로 모사).
 // ---------------------------------------------------------------------------
 test("(d) SURVIVAL-GUARANTEE RED: a watch-run cycle that carries the sweep step records freshness, and a missed cycle (simulated scheduler expiry) goes STALE", () => {
-  const watchDir = mkdtempSync(join(tmpdir(), "admission-sweep-wire-watch-"));
+  const watchDir = tmpWatchDir("admission-sweep-wire-watch-");
   const { dir: ledgerDir, ledger, lock } = tmpPaths();
   try {
     seedLedger(ledger, {});
@@ -341,7 +350,7 @@ test("(d) SURVIVAL-GUARANTEE RED: a watch-run cycle that carries the sweep step 
       WATCH_FRESHNESS_REASON.PAST_STALE_WINDOW,
     );
   } finally {
-    rmSync(watchDir, { recursive: true, force: true });
+    rmSync(dirname(watchDir), { recursive: true, force: true });
     rmSync(ledgerDir, { recursive: true, force: true });
   }
 });
@@ -365,7 +374,7 @@ test("(d) SURVIVAL-GUARANTEE RED: a watch-run cycle that carries the sweep step 
 // HYK-228 4R(coder-task.md §1 항2) -- max-lines-per-function 수리를 위해
 // (e) 시험 본문에서 추출(동일 단언문 그대로, 호출 순서만 옮김).
 function assertBrokenSweepCycleTurnsRed(T0) {
-  const watchDir = mkdtempSync(join(tmpdir(), "admission-sweep-wire-watch2-"));
+  const watchDir = tmpWatchDir("admission-sweep-wire-watch2-");
   const ledgerDir = mkdtempSync(
     join(tmpdir(), "admission-sweep-wire-missing-ledger-"),
   );
@@ -430,7 +439,7 @@ function assertBrokenSweepCycleTurnsRed(T0) {
     );
     assert.notEqual(composedVerdict.verdict, WATCH_FRESHNESS_VERDICT.ALIVE);
   } finally {
-    rmSync(watchDir, { recursive: true, force: true });
+    rmSync(dirname(watchDir), { recursive: true, force: true });
     rmSync(ledgerDir, { recursive: true, force: true });
   }
 }
@@ -445,9 +454,7 @@ function assertHealthySweepCycleStaysAlive(T0) {
     lock: healthyLock,
   } = tmpPaths("admission-sweep-wire-healthy-ledger-");
   seedLedger(healthyLedger, {});
-  const healthyWatchDir = mkdtempSync(
-    join(tmpdir(), "admission-sweep-wire-watch2-healthy-"),
-  );
+  const healthyWatchDir = tmpWatchDir("admission-sweep-wire-watch2-healthy-");
   try {
     const healthyCycle = runWatchOnce({
       repoRoot: SYNTHETIC_ROOT,
@@ -479,7 +486,7 @@ function assertHealthySweepCycleStaysAlive(T0) {
     );
   } finally {
     rmSync(healthyDir, { recursive: true, force: true });
-    rmSync(healthyWatchDir, { recursive: true, force: true });
+    rmSync(dirname(healthyWatchDir), { recursive: true, force: true });
   }
 }
 
@@ -499,7 +506,7 @@ test("(e) SURVIVAL-GUARANTEE RED #2: a watch-run cycle that completes fine but w
 // ---------------------------------------------------------------------------
 test("§mutual-recovery: calling runAdmissionSweepTrigger directly (event path) yields the same recovery as calling it from inside runWatchOnce (periodic path), same ledger (1/1 fixture)", () => {
   const { dir, ledger, lock } = tmpPaths();
-  const watchDir = mkdtempSync(join(tmpdir(), "admission-sweep-wire-mutual-"));
+  const watchDir = tmpWatchDir("admission-sweep-wire-mutual-");
   try {
     seedLedger(ledger, {
       r1: activeReservation({
@@ -542,7 +549,7 @@ test("§mutual-recovery: calling runAdmissionSweepTrigger directly (event path) 
     assert.equal(finalLedger.reservations.r1.status, "COMPLETED");
   } finally {
     rmSync(dir, { recursive: true, force: true });
-    rmSync(watchDir, { recursive: true, force: true });
+    rmSync(dirname(watchDir), { recursive: true, force: true });
   }
 });
 
