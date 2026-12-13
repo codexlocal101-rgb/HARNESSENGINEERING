@@ -459,6 +459,23 @@ test(
       fs.existsSync(lastRunPath) && fs.statSync(lastRunPath).size > 0,
       "last-run.json must exist and be non-empty for the same reason",
     );
+    // HYK-510-inject-cells-1(b-1 검토 P2-1): 위 `--dispatch-start-store` 주입을 가르는 단언(덧붙임).
+    // 자식 감지기는 start 축이 JUDGED 일 때(열거한 워크트리에 활성 배달 있음) 그 경로에 관측 파일을
+    // 쓴다 -- 그때 주입한 합성 경로에 파일이 있고 키가 1개 이상이어야 한다(주입을 빼거나 값을 바꾸면
+    // 빨개진다). 활성 배달이 없으면(start 축 NOT_APPLICABLE) 이 단언은 비어 있다.
+    const lastRunRecord = JSON.parse(fs.readFileSync(lastRunPath, "utf8"));
+    if (lastRunRecord.startStatus === "DISPATCH_START_JUDGED") {
+      const syntheticStore = join(watchDir, "dispatch-start-observations.json");
+      assert.ok(
+        fs.existsSync(syntheticStore),
+        `합성 관측 파일이 생기지 않았다: ${syntheticStore}`,
+      );
+      assert.ok(
+        Object.keys(JSON.parse(fs.readFileSync(syntheticStore, "utf8")))
+          .length >= 1,
+        "합성 관측 파일에 키가 없다",
+      );
+    }
     fs.rmSync(dirname(watchDir), { recursive: true, force: true });
   },
 );

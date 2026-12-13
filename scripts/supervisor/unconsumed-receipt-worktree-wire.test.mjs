@@ -499,6 +499,16 @@ test("★CLI 배선 실측: node watch-run.mjs --repo-root <이 저장소> 를 �
     const record = readLastRun(watchDir);
     assert.ok("unconsumedWorktreePath" in record);
     assert.ok("unconsumedWorstWorktrees" in record);
+    // HYK-510-inject-cells-1(b-1 검토 P2-1): 위 `--dispatch-start-store` 주입을 가르는 단언(덧붙임).
+    // 자식 감지기가 관측 파일을 «쓰는» 것은 열거한 워크트리에 활성 배달이 있어 start 축이 JUDGED 로
+    // 판정될 때뿐이다 -- 그때는 주입한 합성 경로에 파일이 있고 키가 1개 이상이어야 한다(주입을 빼면
+    // 관제실 경로로 새고, 값을 바꾸면 다른 경로에 쓰여 여기가 빨개진다). 워크트리가 하나뿐인 단일
+    // 체크아웃(CI · 활성 배달 0 -> start 축 NOT_APPLICABLE · 관측 파일 없음)에서는 이 단언이 비어 있다.
+    if (record.startStatus === "DISPATCH_START_JUDGED") {
+      assertSyntheticStoreWritten(
+        join(watchDir, "dispatch-start-observations.json"),
+      );
+    }
   } finally {
     rmSync(dirname(watchDir), { recursive: true, force: true });
   }
