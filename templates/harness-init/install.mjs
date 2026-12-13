@@ -1281,13 +1281,19 @@ export const ENFORCEMENT_CHECK_FILES = [
   "ci-skip-observe.mjs",
   "ci-skip-observe.test.mjs",
   "ci-legit-skips.json",
-  // HYK-476-abs-guard-ab1-1 (report-only): enforce.yml's new step calls
-  // `node scripts/check/abs-path-literal-guard.mjs`; without this copy an
+  // HYK-476-abs-guard-ab1-1 / B-2: enforce.yml's abs-path-literal-guard step
+  // calls `node scripts/check/abs-path-literal-guard.mjs`; without this copy an
   // installed solo-full target's CI would be red on that step (the workflow
   // reference closure test in install-copylist-closure.test.mjs). The guard
-  // imports only node builtins and (dynamically) ./quality-check.mjs, already
-  // listed above; its paired test imports only the guard and reads the copied
-  // enforce.yml.
+  // imports only node builtins (node:fs, node:path, node:child_process); its
+  // paired test imports only the guard and reads the copied enforce.yml.
+  // B-2 spread (intended, ruling 2026-12-13 1720 §1-1): the changed-files line
+  // of that step is RED (no --report-only), so a target installed or
+  // re-installed from this tree gets a CI that goes red on the files ITS OWN
+  // pull request changed. A target installed earlier is unchanged until the
+  // installer runs again: the files are written only by copyRawFile at install
+  // time (an existing destination is skipped, or replaced only under
+  // --update-mismatched). See docs/enforcement-known-gaps.md gap#118.
   "abs-path-literal-guard.mjs",
   "abs-path-literal-guard.test.mjs",
   // HYK-209-frame-repair-1 ⓐ': the closure check below found these THREE

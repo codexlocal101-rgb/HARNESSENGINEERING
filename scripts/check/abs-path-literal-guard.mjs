@@ -27,15 +27,33 @@
 //   with no literal on its line / the next line is reported as a stale-marker
 //   WARNING.
 //
-// Modes: `--mode staged` / `--mode ci --base-sha <sha>` (changed files only,
-// same input as live-harness-scratch-guard) and `--mode full` (every tracked
-// *.mjs/*.cjs/*.js, prints a count table). `--report-only` prints one
-// `::warning file=..,line=..::` per finding plus one `::notice::` summary and
-// exits 0 by itself -- also on an internal error (that case prints a
-// `::warning` and still exits 0). Without `--report-only` any violation exits 1
-// (the slot HYK-476 B-2 will use; this change does not wire it anywhere).
+// Modes: `--mode staged` / `--mode ci --base-sha <sha>` (changed files only)
+// and `--mode full` (every tracked *.mjs/*.cjs/*.js, prints a count table).
+// The changed-file list is built HERE with `git diff -z` (HYK-476 B-2): the
+// shared quality-check.resolveChangedFiles reads the quoted, non -z output, so
+// a non-ASCII file name arrives as `"\355\225..."` and would silently miss the
+// `.mjs` filter -- with a red guard that would be a bypass.
+//
+// `--report-only` prints one `::warning file=..,line=..::` per finding plus one
+// `::notice::` summary and exits 0 by itself -- also on an internal error (that
+// case prints a `::warning` and still exits 0). Without `--report-only` any
+// violation, any unreadable file and any internal error (changed-file list not
+// obtainable, parse failure) exits 1 and prints one `::error file=..,line=..::`
+// per violation (what flowed where + the two ways to fix it) plus one summary
+// `::error` (HYK-476 B-2, ruling 1420 section 1). CI wires the changed-files
+// scan WITHOUT `--report-only` (red) and the full scan WITH it (notice only).
 //
 // HONEST LIMITS (deliberately a text-level, single-file analysis):
+//   - What this guard CANNOT see (docs/enforcement-known-gaps.md gap#118): a
+//     `let` constant that is re-assigned, an imported / re-named binding of
+//     another module's constant, a namespace import under another name
+//     (`import * as x from "node:fs"; x.readFileSync(..)` is not matched), a
+//     dynamic `import()` / `createRequire`, a glob helper that opens files
+//     (`globSync`), a path split over several literals, and any flow that
+//     reaches the filesystem inside ANOTHER function (the remaining
+//     partial-count-report default is of that kind).
+//   - A marker's REASON is checked only for kind and length; whether the reason
+//     is TRUE is not visible to the guard (a human review has to read it).
 //   - Flow is tracked only inside ONE file, by identifier NAME (no scoping):
 //     a constant handed to another module, imported from another file, built
 //     from an environment variable / os.homedir(), or used by a helper that
@@ -778,9 +796,89 @@ function defaultListTracked(cwd) {
   return out.split("\0").filter((f) => f.length > 0);
 }
 
+// A push event's `before` SHA is all zeros on the first push of a branch: not a
+// usable base, so it is treated like a missing one (fail-closed).
+const NULL_SHA_RE = /^0+$/;
+
+// Parses `git diff -z --name-status` output: NUL-separated tokens, one status
+// token then one path (two for a rename / copy -- the NEW path is scanned). A
+// deleted row (the diff filter already drops it) is skipped: there is nothing
+// left to read. A malformed run throws, and the caller turns that into a
+// fail-closed result instead of scanning a guess.
+export function parseNameStatusZ(out) {
+  const tokens = String(out).split("\0");
+  const files = [];
+  let i = 0;
+  while (i < tokens.length) {
+    const status = tokens[i++];
+    if (status === "") continue;
+    const arity = /^[RC]/.test(status) ? 2 : 1;
+    const paths = tokens.slice(i, i + arity);
+    i += arity;
+    if (paths.length < arity || paths.some((p) => p === "")) {
+      throw new Error(
+        `malformed git diff -z output near status ${JSON.stringify(status)}`,
+      );
+    }
+    if (status[0] !== "D") files.push(paths[paths.length - 1]);
+  }
+  return files;
+}
+
+// The changed-file list for `ci` (base...HEAD) and `staged` (index vs HEAD),
+// built with `-z` so a file name is never quoted or octal-escaped. Same filter
+// as the shared resolver (`--diff-filter=ACMR`: no deletions).
+export function resolveChangedFilesZ({ cwd, mode, baseSha, gitDiff } = {}) {
+  const diff =
+    gitDiff ??
+    ((args) =>
+      execFileSync("git", args, {
+        cwd,
+        encoding: "utf8",
+        maxBuffer: 64 * 1024 * 1024,
+      }));
+  let args;
+  let label;
+  if (mode === "ci") {
+    if (!baseSha || NULL_SHA_RE.test(baseSha)) {
+      return {
+        ok: false,
+        reason:
+          `CI base SHA missing or null (got ${JSON.stringify(baseSha)}) -- ` +
+          `fail-closed. A misconfigured workflow must not pass by treating ` +
+          `"no base" as "no changes."`,
+      };
+    }
+    args = [
+      "diff",
+      "-z",
+      "--name-status",
+      "--diff-filter=ACMR",
+      `${baseSha}...HEAD`,
+    ];
+    label = `git diff against base SHA ${baseSha}`;
+  } else if (mode === "staged") {
+    args = ["diff", "--cached", "-z", "--name-status", "--diff-filter=ACMR"];
+    label = "git diff --cached";
+  } else {
+    return {
+      ok: false,
+      reason: `unknown mode ${JSON.stringify(mode)} (expected "staged" or "ci")`,
+    };
+  }
+  try {
+    return { ok: true, files: parseNameStatusZ(diff(args)) };
+  } catch (err) {
+    return {
+      ok: false,
+      reason: `${label} failed -- fail-closed (${err.message})`,
+    };
+  }
+}
+
 // Chooses the files to scan and how to read each one. Returns
 // { ok:true, targets, readText } or { ok:false, error }.
-async function selectTargets(options) {
+function selectTargets(options) {
   const { cwd, mode, baseSha, files, gitDiff } = options;
   const readFileText = options.readFileText ?? defaultReadFileText;
   const readBlobText = options.readBlobText ?? defaultReadBlobText;
@@ -800,16 +898,7 @@ async function selectTargets(options) {
     }
   }
   if (mode === "staged" || mode === "ci") {
-    let qc;
-    try {
-      qc = await import("./quality-check.mjs");
-    } catch (err) {
-      return {
-        ok: false,
-        error: `failed to load quality-check.mjs (${err.message})`,
-      };
-    }
-    const changed = qc.resolveChangedFiles({ cwd, mode, baseSha, gitDiff });
+    const changed = resolveChangedFilesZ({ cwd, mode, baseSha, gitDiff });
     if (!changed.ok) return { ok: false, error: changed.reason };
     return {
       ok: true,
@@ -854,7 +943,7 @@ function scanTargets(scanned, readText) {
 // Runs the guard over the selected file set. Resolves to
 // { ok:false, error } when the file set cannot be chosen.
 export async function runAbsPathLiteralGuard(options = {}) {
-  const selected = await selectTargets(options);
+  const selected = selectTargets(options);
   if (!selected.ok) return selected;
   const scanned = selected.targets.filter(
     (f) => TARGET_EXT_RE.test(f) && !SELF_EXCLUDED_FILES.has(f),
@@ -932,7 +1021,73 @@ function reportOnlyLines(reportable, summary, mode) {
   return lines;
 }
 
-// Turns a run result into output lines and an exit code.
+// ---- the red (non --report-only) wording -----------------------------------
+// One human-readable `::error` per violation: file + line as annotation
+// properties, the message says WHAT flowed WHERE, WHY that is a problem and the
+// TWO ways to fix it. A summary `::error` says why the step is red at all.
+const GAP_DOC = "docs/enforcement-known-gaps.md gap#118";
+
+function fixTwoWays() {
+  return (
+    "Fix it one of two ways: " +
+    "(1) replace the literal with a SYNTHETIC root (a temp folder, or a path the test builds itself) so no real path is reached; " +
+    "or (2) if it really never reaches a real path (or this production default must be this value), put " +
+    "`// abs-path-ok(<kind>): <reason, 10+ characters>` on this line or the line directly above -- " +
+    `kind = ${MARKER_KINDS.join(" | ")}; the reason says WHY it never reaches a real path / why the default must be this value.`
+  );
+}
+
+function violationMessage(f) {
+  const why =
+    "Why red: a path that exists only on one machine passes there and fails (ENOENT) on CI.";
+  if (f.kind === "marker-invalid") {
+    return (
+      `${f.detail}. A bare or malformed marker does not silence the guard. ` +
+      `Fix the marker: kind must be one of ${MARKER_KINDS.join(" | ")} and the reason needs ${MARKER_MIN_REASON_LENGTH}+ characters saying WHY the literal never reaches a real path.`
+    );
+  }
+  if (f.kind === "read-error") {
+    return (
+      `${f.detail}. The guard could not read or scan this changed file, so it cannot vouch for it. ` +
+      "Fix the file (or the checkout) and re-run."
+    );
+  }
+  return `${f.detail}. ${why} ${fixTwoWays()}`;
+}
+
+function failureLines(reportable, summary, mode) {
+  const cap = WARNING_CAPS[mode] ?? 50;
+  const violations = reportable.filter((r) => r.isViolation);
+  const shown = violations.slice(0, cap);
+  const lines = shown.map(
+    (r) =>
+      `::error file=${escapeProperty(r.file)},line=${r.f.line},title=abs-path-literal-guard ${r.f.kind}::${escapeData(violationMessage(r.f))}`,
+  );
+  for (const r of reportable.filter((x) => !x.isViolation)) {
+    lines.push(
+      `::warning file=${escapeProperty(r.file)},line=${r.f.line},title=abs-path-literal-guard ${r.f.kind}::${escapeData(r.f.detail)}`,
+    );
+  }
+  const more = violations.length - shown.length;
+  const tail = more > 0 ? ` (+${more} more not shown)` : "";
+  lines.push(
+    `::error title=abs-path-literal-guard::${violations.length} violation(s) in the files this change touched${tail} -- an absolute path outside this repository flows into a file read / write or a child process, or an abs-path-ok marker is invalid. ` +
+      "This step is RED on purpose (HYK-476 B-2): fix each ::error line above (synthetic root, or a marker with a real reason). " +
+      `The full-repository scan stays notice-only. What the guard cannot see, and why: ${GAP_DOC}. ${escapeData(summary)}`,
+  );
+  return lines;
+}
+
+function internalErrorFailLine(message) {
+  return (
+    `::error title=abs-path-literal-guard::internal error -- ${escapeData(message)} -- fail-closed: ` +
+    "the guard could not finish, so this changed-files step is RED instead of silently passing. " +
+    `Usual causes: the base commit is not in the checkout (check the base SHA the workflow passes and the checkout depth) or the guard itself broke. See ${GAP_DOC}.`
+  );
+}
+
+// Turns a run result into output lines and an exit code. Every line goes to
+// stdout (workflow commands are read from there).
 export function formatReport(result, { reportOnly = false, mode = "ci" } = {}) {
   if (!result.ok) {
     if (reportOnly) {
@@ -943,9 +1098,9 @@ export function formatReport(result, { reportOnly = false, mode = "ci" } = {}) {
       };
     }
     return {
-      lines: [`abs-path-literal-guard: ${result.error} -- fail-closed`],
+      lines: [internalErrorFailLine(result.error)],
       exitCode: 1,
-      stream: "stderr",
+      stream: "stdout",
     };
   }
   const reportable = reportableOf(result);
@@ -957,16 +1112,19 @@ export function formatReport(result, { reportOnly = false, mode = "ci" } = {}) {
       stream: "stdout",
     };
   }
+  if (reportable.some((r) => r.isViolation)) {
+    return {
+      lines: failureLines(reportable, summary, mode),
+      exitCode: 1,
+      stream: "stdout",
+    };
+  }
   const lines = reportable.map(
-    (r) => `${r.file}:${r.f.line}: ${r.f.kind}: ${r.f.detail}`,
+    (r) =>
+      `::warning file=${escapeProperty(r.file)},line=${r.f.line},title=abs-path-literal-guard ${r.f.kind}::${escapeData(r.f.detail)}`,
   );
   lines.push(`abs-path-literal-guard: ${summary}`);
-  const failed = reportable.some((r) => r.isViolation);
-  return {
-    lines,
-    exitCode: failed ? 1 : 0,
-    stream: failed ? "stderr" : "stdout",
-  };
+  return { lines, exitCode: 0, stream: "stdout" };
 }
 
 export function parseArgs(argv) {
@@ -1019,7 +1177,7 @@ export async function runCli(
       out(internalErrorLine(message));
       return 0;
     }
-    err(`abs-path-literal-guard: internal error -- ${message} -- fail-closed`);
+    out(internalErrorFailLine(message));
     return 1;
   }
 }
