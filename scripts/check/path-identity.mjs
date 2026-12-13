@@ -482,6 +482,66 @@ export function resolveWriteTarget(raw, opts = {}) {
   return { candidates: results, ms: ctx.elapsed() };
 }
 
+// HYK-512 slice 2a (ENFORCE) -- the ONE entry the role guard calls, only when its
+// own (letter based) verdict was "outside the repo, not regulated". The real
+// location is resolved ONCE (same candidates, same fs steps, same budget as the
+// shadow) and the answer is shaped for the two 2a rules:
+//   inside   = [{ relative, why }]  every candidate that is `local` AND inside the
+//              real root (why = "inside") or the same file (dev+ino) as a protected
+//              file (why = "member:<file>", relative = that file) -- rule A input;
+//   anyLocal = at least one candidate has a local identity;
+//   unlocal  = the first candidate that has none, as "<kind>[:<reason>]"
+//              (remote | unresolvable:<r> | noncanonical:<r>) -- rule B input;
+//   timedOut = the budget ran out (rule B input, cause "timeout").
+// Pure (no writes), never stats a remote host (a remote UNC candidate is parsed,
+// not opened), never throws except for a programming error in an injected seam.
+export function resolveForEnforce(raw, opts = {}) {
+  const ctx = makeCtx({
+    ...opts,
+    protectedFiles: pick(opts.protectedFiles, PROTECTED_FILES.role),
+  });
+  const acc = { inside: [], anyLocal: false, unlocal: null };
+  const done = (timedOut) => ({
+    ...acc,
+    timedOut,
+    ms: round3(ctx.elapsed()),
+  });
+  try {
+    const queue = candidateTexts(raw, ctx);
+    for (let i = 0; i < queue.length; i += 1) {
+      ctx.tick();
+      const c = resolveCandidate(queue[i], ctx);
+      if (c.stripped && !queue.includes(c.stripped)) queue.push(c.stripped);
+      collectEnforceCandidate(c, acc);
+    }
+    ctx.tick();
+    return done(false);
+  } catch (e) {
+    if (!(e instanceof ShadowTimeout)) throw e;
+    return done(true);
+  }
+}
+
+// One resolved candidate into the answer of resolveForEnforce (`acc`): a
+// candidate without a local identity sets `unlocal` (the first one is kept); a
+// local one that is inside the real root or is a protected file is listed once
+// per relative path.
+function collectEnforceCandidate(c, acc) {
+  if (c.kind !== "local") {
+    acc.unlocal ??= c.reason ? `${c.kind}:${c.reason}` : c.kind;
+    return;
+  }
+  acc.anyLocal = true;
+  const relative = c.member ?? (c.inside ? c.relative : null);
+  if (relative === null || acc.inside.some((e) => e.relative === relative)) {
+    return;
+  }
+  acc.inside.push({
+    relative,
+    why: c.member ? `member:${c.member}` : "inside",
+  });
+}
+
 // ------------------------------------------------------------------ verdict
 function mayBeCapByName(text) {
   const cells = splitCells(text);

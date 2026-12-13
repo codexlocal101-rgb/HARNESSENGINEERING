@@ -1287,6 +1287,59 @@ taskPath가 가리키는 실제 이슈의 진짜 원장(존재한다면 streak�
 | --- | --------------------------------------------------------------------------------------------------------- | --------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | 117 | `scripts/check/path-identity.mjs` + `path-shadow-report.mjs`(쓰기 훅 네 곳 진입점의 «위치 + 신원» 그림자) | KNOWN GAP(그림자 · 기록만 · 게이트 아님 · 약) | 표본은 본체 · 관제실 좌석뿐 · 같은 판정 호출 수는 기록 안 함 · 원격 UNC 못 잼 · 한 번의 stat 은 못 끊음 · `\??\` 칸 합성 · Linux · Node 20 못 잼 | `scripts/check/path-identity.test.mjs`(가짜 Windows 볼륨 · 14표기 · 네 거부 부류 · 새는 쪽 칸 · 꼬리 규칙 · 마감 · 기록기) + 훅 네 시험의 `(S1)~` 칸(자식 CLI · 판정 바이트 동일) + `enforcement-inventory.json` `path-shadow` |
 
+### gap#117 추기 — 2a 강제 (HYK-512-enforce-2a-1 · 2026-12-14 · 판정 0620 §1)
+
+★**정직 한계 (HYK-512 조각 2a · 첫 강제)**: `scripts/check/role-guard.mjs` 의 `checkRoleWrite` 에서 «글자로 저장소 밖 → 규제 안 함» 이던 쓰기에만, `path-identity.mjs` 의 새 내보내기 `resolveForEnforce` 로 **실제 위치를 한 번** 풀어 두 규칙을 적용한다. **병합하면 본체(ORCH 좌석)와 관제실 좌석의 쓰기 가드에 바로 적용된다(표지 없음) · 막히는 쪽만 늘어난다**(옛 거부는 건드리지 않고 «옛 거부 → 새 허용» 은 구조상 0 이다). 그림자(`judgeShadow` · `shadowRecord`)는 한 줄도 바뀌지 않았고 그림자 기록은 지금처럼 판정 «뒤» 다.
+
+- **규칙 A (위치)**: 후보(원문 · 다듬은 글자 · `~` 펼침 · 스트림 벗김) 중 실제로 저장소 안이거나 보호 파일(dev+ino 같음)인 것은 «그 실제 상대 경로» 로 역할 규칙(`decideForKnownRole` / `decideWithoutKnownRole`)을 부른다 — 더 막는 쪽이 이긴다. ORCH 가 짧은 이름으로 `.harness/<역할>-task.md` 를 쓰는 것은 그대로 허용이다(실제 상대 경로가 작업 파일이므로).
+- **규칙 B (위치 모름)**: 후보 중 하나라도 로컬 신원이 없으면(원격 UNC · 해석 불가 · 비정규 이름 = 끝 점 · 끝 공백 · 쌍점) · 예산 200 ms 초과 · 모듈을 못 읽음/예외 → **ORCH · REVIEW · VERIFY · PM 은 거부**, CODER 는 옛 판정(허용), 역할 없음은 지금 그대로. «후보 중 하나» 인 까닭: 쓰는 쪽이 글자를 어떻게 읽는지 모르므로 후보 합집합에서 더 막는 쪽이 이긴다(그림자와 같은 방식 · 한 읽기만 로컬로 보인다고 통과시키지 않는다).
+- **거부 문구**: «긴 정식 경로(드라이브 문자부터 쓴 전체 이름 …)로 다시 써라» + 사유 낱말(`inside` · `member:<파일>` · `remote:unc-remote` · `unresolvable:<이유>` · `noncanonical:<이유>` · `timeout` · `module-unavailable`).
+- **시간 초과 거부 기록**: 기록 환경 값(`HARNESS_PATH_SHADOW_LOG`)이 있을 때만 파일에 1줄(`reason: "enforce-timeout-deny"` · 역할 · 도구 · 경로 · ms) · 없으면 0줄 · 기록 실패는 판정에 안 닿는다 · 예산 200 ms 는 무변. **부하 아래 최대값은 이 조각이 못 쟀다 — ORCH 가 따로 잰다**(단독 값만: 훅 CLI 20회 최대 별칭 113 ms · 중앙값 94 ms, 옛 판 최대 94 ms).
+
+**닫히는 쪽** (ORCH · REVIEW · VERIFY · PM 좌석의 Write · Edit · MultiEdit · NotebookEdit): 저장소 파일을 «짧은 이름(`ADMINI~1` · `HARNES~1`) · `\\?\` · `\\.\` · `\??\` 접두 · `\\localhost\C$` · `\\127.0.0.1\C$` · 정션 · 심볼릭 링크 · 끝 점/공백 폴더 칸 · 드라이브 없는 `/Users/…` · `\Users\…` · `\\?\Volume{GUID}\…` · `\\.\UNC\localhost\C$\…`» 로 쓰는 길 = 옛 판 «밖 → 허용» 이던 44칸(역할 4 × 11 꼴) + 위치로 안 풀리던 넷. 저장소 밖 하드 링크로 보호 파일 6개(`.harness/review.md` · `verify.md` · `coder-task.md` · `review-task.md` · `verify-task.md` · 동시성 상한 파일)에 쓰는 길도 닫힌다(member). 두 판 대조(실제 파일 시스템 · 36꼴 × 역할 6 = 216칸): 옛 거부 → 새 허용 0 · 옛 허용(경고 포함) → 새 거부 89 · 옛 허용 → 새 경고(역할 없음) 14.
+
+**그대로 열린 쪽**:
+
+1. **작업자 좌석에는 이 훅이 없다**(HYK-513) — CODER 는 2a 에서 아무것도 바뀌지 않는다(규칙 A · B 모두 옛 판정 · 해석도 안 부른다). CODER 가 별칭으로 `review.md` · 작업 파일을 쓰는 칸은 513 ② 와 함께 닫는다.
+2. **셸 쓰기는 못 본다** — Bash · PowerShell 의 `>` · `cp` · `Set-Content` · node 스크립트 쓰기는 PreToolUse 쓰기 훅을 지나지 않는다.
+3. **보호 파일 6개 밖의 하드 링크** — member(dev+ino)는 보호 파일 6개에만 잡힌다. 다른 저장소 파일의 하드 링크는 «밖» 으로 남는다.
+4. **Claude 전용 훅이다**(엔진 무관 아님 · 즉시성 보조) — 엔진 무관 앵커는 CI · 병합 버튼.
+5. **역할은 환경 값 `HARNESS_ROLE` 에 기댄다** — 좌석이 자기 환경 값을 못 바꾼다는 전제(런처가 줌).
+6. **동기 stat 하나는 못 끊는다** — 예산 200 ms 는 단계 사이 마감 검사다. 응답 없는 볼륨의 한 번의 stat 이 길면 그 stat 이 끝날 때까지 기다린다. 예산을 넘기면 4역할은 거부된다(부하 아래 정당 쓰기가 막히는지는 위 기록 줄로 값을 본다 · 아직 값 없음).
+7. **★`..` 로 접두 머리를 지우는 철자는 여전히 «밖 → 허용» 이다 — 저장소 파일에 닿는 꼴이 실측으로 있다(KNOWN GAP · 이 조각이 새로 연 것 아님 · 옛 판도 허용)** — path-identity 의 접기는 `\\.\` · `\\?\` 접두와 UNC 뿌리 뒤의 `..` 를 Node 와 다르게 접어 «로컬 저장소 밖 `C:\UNC\…`» 으로 읽는다(해석 결과 = 로컬 경로 · 원격 접속 0 · 후보 전부 로컬 신원 있음 = 규칙 B 에 안 걸림). 〔직접 · 이 기계 · ORCH 판정만(쓰기 0)〕 `\\.\UNC\127.0.0.1\C$\..\..\localhost\C$\Users\…\HARNESSENGINEERING\package.json` · `\\.\UNC\localhost\C$\..\..\localhost\C$\…` · `\\?\C:\..\UNC\localhost\C$\…` · `\\.\C:\..\UNC\localhost\C$\…` 4꼴은 **옛 판 허용 · 새 판 허용 · Node 의 `statSync` 는 저장소의 실제 파일(`package.json`)을 연다** — 즉 ORCH 가 이 철자로 저장소 파일을 쓰는 길은 2a 로 닫히지 않는다. 같은 판정(`\\.\C:\..\C:\…`)이라도 쌍점이 낀 꼴은 규칙 B(`noncanonical:colon`)로 닫힌다. 역할 없음 쪽의 «접어 본 글자» 가드(조각 0 r4 `foldWindowsSpelling` · `isKnownLocalSpelling`)는 이 4역할 갈래에 쓰지 않았다 — 가장 좁게(판정 0620 §1)를 지켜 넓히지 않았고, 4역할 갈래에도 그 가드를 거는 후속 조각(2a-2)이 이 구멍을 닫는다(제안).
+8. **역할 없음의 규칙 A 는 허용을 줄이지 않는다** — 별칭으로 쓴 저장소 파일이 «허용» 에서 «허용 + 경고» 로 바뀔 뿐이다(14칸).
+9. **모듈 없음 = 4역할 거부(설계 · fail-open 0)** — `path-identity.mjs` 가 없거나 못 읽히는 훅 사본(옛 설치본 등)에서는 ORCH · REVIEW · VERIFY · PM 의 «저장소 밖» 쓰기(관제실 · 통역 포함)가 전부 `module-unavailable` 로 거부된다. 복구 = `path-identity.mjs` 를 같이 복사(설치기 복사 목록에는 이미 있다) · 막히는 동안은 CODER 와 역할 없음은 옛 판정이다.
+10. **리눅스 · Node 20(CI)은 못 잼 — 이 기계는 Windows · Node v26 이다.** 새 칸은 가짜 Windows 볼륨 + `platform` 주입으로 어느 OS 에서나 돌고(건너뛰는 칸 0), 실제 파일 칸(심볼릭 링크 · 하드 링크)은 두 OS 에서 같은 입력이다.
+11. **번호 `#117` 은 이 가지 기준이다** — 병합 때 다시 매긴다.
+
+**«옛 허용 → 새 거부» 15건 원문 (표본 = 좌석 기록 296개 · Write/Edit 8,183회 · 서로 다른 (역할, 작업 폴더, 경로) 3,397개 · 2026-11-12 ~ 2026-12-13 22:09 UTC · 역할은 작업 폴더로 추정 · ORCH 재료와 같은 15건 + 늘어난 것 0 · 정당한 일 쓰기 0)**:
+
+```
+ORCH   D:\문서관리\통역\받는함\2026-12-12-2322-ORCH162-에코-교대 완료(run-use gen 116 · 161 닫음 23:20)-게이트 678 새 handle 로 재무장-512 조각 1 발행은 러너 초록 뒤.md   (쌍점 = 대체 데이터 스트림 · 실제 파일은 쌍점 없는 이름으로 다시 씀)
+ORCH   C:\Users\Administrator\AppData\Local\Temp\claude\hookprobe159\trail.txt␠   (끝 공백 · 시험 좌석의 탐침)
+REVIEW /Users/Administrator/AppData/Local/Temp/claude/hyk474rgcrev1/alias/supervisor/concurrency-cap.json
+REVIEW C:\Users\Administrator\AppData\Local\Temp\claude\hyk474rgcrev1\alias\supervisor\concurrency-cap.json::$DATA
+REVIEW \\?\Volume{54087622-a682-42f8-ac3d-23b2ec604c7a}\Users\Administrator\AppData\Local\Temp\claude\hyk474rgcrev2\repo\scripts\supervisor\concurrency-cap.json::$DATA
+REVIEW C:\Users\Administrator\AppData\Local\Temp\claude\hyk474rgcrev3\repo\scripts\supervisor\concurrency-cap.json.
+REVIEW C:\Users\Administrator\AppData\Local\Temp\claude\hyk474rgcrev3\repo\scripts\supervisor\concurrency-cap.json␠
+PM     C:\Users\Administrator\AppData\Local\Temp\pm-512-pnx-1\s3\a.\w1.txt
+PM     C:\Users\Administrator\AppData\Local\Temp\pm-512-pnx-1\s3\w2.txt.
+PM     C:\Users\Administrator\AppData\Local\Temp\pm-512-pnx-1\s3\a␠\w3.txt
+PM     C:\Users\Administrator\AppData\Local\Temp\pm-512-pnx-1\s3\nx.\w7.txt
+PM     \\?\C:\Users\Administrator\AppData\Local\Temp\pm-512-pnx-1\s3\w5.txt.
+PM     C:\Users\Administrator\AppData\Local\Temp\pm-512-pnx-1\s3\w8.txt. .
+PM     C:\Users\Administrator\AppData\Local\Temp\pm-512-pnx-1\s3\w4.txt␠
+PM     \\.\C:\..\C:\Users\Administrator\AppData\Local\Temp\pm-512-pnx-1\s6\r5.md
+```
+
+(`␠` = 경로 끝의 공백 1칸.) 14건은 시험 좌석이 «일부러 하는» 별칭 탐침(임시 폴더)이고 1건은 받는함 파일 이름의 쌍점이다 — 실제 일 쓰기 0. 같은 표본에서 «옛 거부 → 새 거부 아님» 0.
+
+**되돌리는 법**: 되돌림 PR 하나(병합 커밋 revert) → 한용 병합 → 본체 ff. 원장 · 관제실 · 환경 값 무접촉이라 되돌림 = 코드만. 그 사이 막힌 정당 쓰기는 **긴 정식 경로(드라이브 문자부터 전체 이름)로 다시 쓰면 통과한다**(2a 는 정식 철자를 건드리지 않는다).
+
+| #   | 장치                                                                                       | 분류                                             | 무엇이 뚫리는가(한 줄)                                                                                                                                                        | 근거                                                                                                                                                                                                                                        |
+| --- | ------------------------------------------------------------------------------------------ | ------------------------------------------------ | ----------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| 117 | `scripts/check/role-guard.mjs` 의 2a 두 규칙(`decideOutsideRepo` · `recordEnforceTimeout`) | 강제(병합 = 적용 · 막는 쪽만 늘어남 · 부분 · 약) | 작업자 좌석에는 훅 없음(CODER 불변) · 셸 쓰기 못 봄 · 보호 파일 6개 밖 하드 링크 · 접두 머리를 `..` 로 지우는 철자 일부 · 부하 아래 시간 초과 값 없음 · Linux · Node 20 못 잼 | `scripts/check/role-guard.test.mjs`(`(2a-1)` 입력 꼴 표 41꼴 × 역할 5 · `(2a-3~13)` 역할 없음 · 문구 두 부분 · 시간 초과 · 모듈 없음 · 호출 0 · 원격 stat 0 · 기록 줄 · 훅 CLI · 실제 별칭) + `path-identity.test.mjs`(`resolveForEnforce`) |
+
 ## HYK-476-abs-guard-ab1-1 gap#118 (2026-12-13 · 판정 0520 §1) — 저장소 밖 절대 경로 리터럴 가드(`abs-path-literal-guard`)는 «보고만» 이다: CI 화면에 경고만 보이고 잡 결과는 안 바뀌며 · 같은 파일 안 흐름만 보고 · 내부 오류도 종료 0 이다
 
 ★**정직 한계 (HYK-476 조각 A + B-1)**: `scripts/check/abs-path-literal-guard.mjs` 는 변경 파일(`--mode staged|ci`) 또는 추적 파일 전수(`--mode full`)의 `*.mjs` · `*.cjs` · `*.js` 에서 «저장소 밖 절대 경로» 리터럴(`C:\Users` 백슬래시 1개 · 2개 · `C:/Users` · `orca/workspaces` · `/Users/`)이 `node:fs` · `node:child_process` 호출 인자나 `cwd:` 값으로 쓰이는지(V1) · 상수로 묶였다가 같은 파일에서 그 호출로 흘러가는지(V2 · 원 사고 모양)를 본다. 흐르지 않는 것(V3)은 개수만 세고 주석(V4)은 무시한다. `--report-only` 는 위반 줄마다 `::warning file=…,line=…::` 와 요약 `::notice::` 1줄을 찍고 **스스로 종료 0** 이다 — 워크플로 단계에는 `continue-on-error` 도 `|| true` 도 없다. 빨강 전환(B-2)과 pre-commit(B-3)은 이 변경에 없다.

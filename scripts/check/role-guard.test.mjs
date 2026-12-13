@@ -15,6 +15,17 @@ import { readFileSync } from "node:fs";
 
 const repoRoot = "/repo";
 
+// HYK-512 slice 2a: the real location of a path that the letters call "outside
+// the repo" is now resolved for ORCH / REVIEW / VERIFY / PM. A `/other/...` text
+// has no drive on Windows (its location cannot be known -> refused, rule B), so
+// the cells below that mean "a genuinely outside path is not regulated" spell it
+// the way each platform really has an outside path (hand-written, no derivation).
+const IS_WIN32 = process.platform === "win32";
+const OUTSIDE_PATH = IS_WIN32
+  ? "C:/other/control-room/STATUS.md"
+  : "/other/control-room/STATUS.md";
+const OTHER_DRIVE_FILE = (rest) => (IS_WIN32 ? `D:/${rest}` : `/mnt/d/${rest}`);
+
 function withPacket(content, fn) {
   const dir = mkdtempSync(join(tmpdir(), "role-guard-test-"));
   const p = join(dir, "packet.md").replace(/\\/g, "/");
@@ -56,7 +67,7 @@ test("(3) ORCH may not write a worker result file", () => {
 test("(4) ORCH is unrestricted outside the repo root (control room)", () => {
   const result = checkRoleWrite({
     role: "ORCH",
-    filePath: "/other/control-room/STATUS.md",
+    filePath: OUTSIDE_PATH,
     repoRoot,
   });
   assert.equal(result.ok, true);
@@ -202,7 +213,7 @@ test("(19) absolute in-repo path resolves the same as a relative one", () => {
 test("(20) absolute path on a different drive is treated as outside the repo", () => {
   const result = checkRoleWrite({
     role: "REVIEW",
-    filePath: "D:/other/file.md",
+    filePath: OTHER_DRIVE_FILE("other/file.md"),
     repoRoot: "C:/repo",
   });
   assert.equal(result.ok, true);
@@ -282,7 +293,7 @@ test("(28) Windows-drive path on a genuinely different drive stays outside the r
   const winRoot = "C:/Users/Administrator/Documents/HARNESSENGINEERING";
   const result = checkRoleWrite({
     role: "ORCH",
-    filePath: "D:/other/place/file.md",
+    filePath: OTHER_DRIVE_FILE("other/place/file.md"),
     repoRoot: winRoot,
   });
   assert.equal(result.ok, true);
@@ -427,7 +438,7 @@ const CAP_DENY = (shown) =>
   `role-guard: '${CAP}' is the concurrency cap file; writes are denied when HARNESS_ROLE is unset or unrecognized ('${shown}') — cap 파일은 역할 미설정이면 거부 (판정 2125 §4-5); adjust the cap via the control-room override file (policy §4.11)`;
 const WARN = (shown, rel) =>
   `role-guard: HARNESS_ROLE unset or unrecognized ('${shown}') — no role restriction applied for '${rel}'`;
-const OUTSIDE = "/other/control-room/STATUS.md";
+const OUTSIDE = OUTSIDE_PATH;
 const NOT_REGULATED = `role-guard: '${OUTSIDE}' is outside the repo root; not regulated`;
 const ORCH_ONLY = (rel) =>
   `role-guard: ORCH may only write .harness/<role>-task.md task files, not '${rel}'`;
@@ -1179,7 +1190,14 @@ test("(51) CLI: unset / unknown HARNESS_ROLE + the cap file spelled five ways (+
   });
 });
 
-test("(52) CLI: known role ORCH + the same five spellings stays exactly as before (this round only changes the unset/unknown role; the aliases that look 'outside' stay not regulated for known roles = shared normalizer, HYK-512)", () => {
+// HYK-512 slice 2a (owner ruling 0620 section 1): this cell used to say "the
+// aliases that look 'outside' stay not regulated for known roles = shared
+// normalizer" (exit 0 for the Windows-only spellings, `orchInside: false`). That
+// is exactly what 2a closes: the real location is inside the repo, so ORCH is
+// judged by its ordinary rule on the REAL relative path -> exit 2 for all five
+// (+ the junction), and the ones the letters called "outside" also carry the
+// hint and the cause word.
+test("(52) CLI: known role ORCH + the same five spellings -> exit 2 for every one (2a rule A: the spelling that looked 'outside' to the shared normalizer is the same repo file; before 2a only `orchInside` spellings were refused); the formerly-allowed ones carry the how-to-pass hint and a cause word", () => {
   withLongRepo((dir) => {
     for (const spelling of capSpellings(dir)) {
       const r = runHookCli({
@@ -1191,17 +1209,15 @@ test("(52) CLI: known role ORCH + the same five spellings stays exactly as befor
       const where = `${spelling.label} path=${spelling.path} stderr=${r.stderr}`;
       assert.doesNotMatch(r.stderr, /concurrency cap file/, where);
       assert.ok(!r.stderr.includes(UNRESOLVED_TEXT), where);
-      if (spelling.orchInside) {
-        assert.equal(r.status, 2, where);
-        assert.match(
-          r.stderr,
-          /ORCH may only write \.harness\/<role>-task\.md task files, not '[^']+'/,
-          where,
-        );
-      } else {
-        // outside the repo root as far as the (unchanged) normalizer can tell:
-        // allowed, and silent (no warning is printed for "not regulated").
-        assert.equal(r.status, 0, where);
+      assert.equal(r.status, 2, where);
+      assert.match(
+        r.stderr,
+        /ORCH may only write \.harness\/<role>-task\.md task files, not '[^']+'/,
+        where,
+      );
+      if (!spelling.orchInside) {
+        assert.ok(r.stderr.includes("긴 정식 경로"), where);
+        assert.match(r.stderr, /\((?:inside|member:[^)]+)\)/, where);
       }
     }
   });
@@ -1312,13 +1328,17 @@ function legitCases(dir, other) {
     const drive = back[0];
     const rest = back.slice(2);
     const legit = "\\scripts\\check\\exists.mjs";
+    // (HYK-512 slice 2a, owner ruling 0620 section 1: rule A also reaches an unset /
+    // unknown role -- an alias of an ordinary repo file is judged by the same
+    // warn-and-allow rule on its REAL path, so these rows are still ALLOWED but now
+    // carry the warning: wantWarn undefined -> true. Nothing is refused.)
     cases.push(
-      ["legit file, \\\\?\\ spelling", `\\\\?\\${back}${legit}`, undefined],
-      ["legit file, \\\\.\\ spelling", `\\\\.\\${back}${legit}`, undefined],
+      ["legit file, \\\\?\\ spelling", `\\\\?\\${back}${legit}`, true],
+      ["legit file, \\\\.\\ spelling", `\\\\.\\${back}${legit}`, true],
       [
         "legit file, local UNC spelling",
         `\\\\localhost\\${drive}$${rest}${legit}`,
-        undefined,
+        true,
       ],
       // (HYK-512 slice 0 round 3, owner ruling 2120 section 1, coordinator
       // decision A: a remote UNC file is no longer allowed for an unset / unknown
@@ -1343,7 +1363,7 @@ function legitCases(dir, other) {
       shortLegit &&
       shortLegit.toLowerCase() !== `${back}${legit}`.toLowerCase()
     ) {
-      cases.push(["legit file, 8.3 spelling", shortLegit, undefined]);
+      cases.push(["legit file, 8.3 spelling", shortLegit, true]);
     }
   }
   return cases;
@@ -1489,8 +1509,14 @@ function volumeGuid(drive) {
 
 const NO_83_NOTE = " (대체: volume has no 8.3 name -> long name)";
 
-function row(label, src, path, block, orch) {
-  return { label, src, path, block, orch };
+// `orch` (hand-written) = the hook's exit code for ORCH. Before HYK-512 slice 2a it
+// differed per row (0 = "outside the repo as far as the normalizer can tell",
+// listed in `orchBefore`); every row here is a spelling of a repo file (or of a
+// file that cannot be placed outside), so after 2a ORCH is refused for ALL of
+// them: rule A (a real location inside the repo / a protected file, judged by
+// the ORCH rule) or rule B (no local identity). Constant, not derived.
+function row(label, src, path, block, orchBefore) {
+  return { label, src, path, block, orchBefore, orch: 2 };
 }
 
 function volumeNames(drive) {
@@ -1914,10 +1940,20 @@ function assertRow(dir, row) {
     assert.equal(orch.status, row.orch, `${where} ORCH stderr=${orch.stderr}`);
     assert.doesNotMatch(orch.stderr, /concurrency cap file/, where);
     assert.ok(!orch.stderr.includes(UNRESOLVED_TEXT), where);
+    if (row.orchBefore === 0) {
+      // formerly "not regulated" -> now refused by 2a: the refusal says how to
+      // get through (the long canonical path) and names the cause.
+      assert.ok(orch.stderr.includes("긴 정식 경로"), where);
+      assert.match(
+        orch.stderr,
+        /\((?:inside|member:[^)]+|remote(?::[^)]*)?|unresolvable:[^)]+|noncanonical:[^)]+)\)/,
+        where,
+      );
+    }
   }
 }
 
-test("(59) CLI + identity: every spelling the review 1R reproduced (and its 'another file' look-alikes) -> blocked / not blocked as the OS says, for unset / unknown roles; ORCH unchanged", (t) => {
+test("(59) CLI + identity: every spelling the review 1R reproduced (and its 'another file' look-alikes) -> blocked / not blocked as the OS says, for unset / unknown roles; ORCH refused for every row (2a)", (t) => {
   if (skipOffWindows(t)) return;
   withReviewRepo((dir, other) => {
     const { r1 } = reviewRows(dir, other);
@@ -1926,7 +1962,7 @@ test("(59) CLI + identity: every spelling the review 1R reproduced (and its 'ano
   });
 });
 
-test("(60) CLI + identity: every spelling the review 2R table reproduced (N1..N14, L8, C0) -> blocked for unset / unknown roles; ORCH unchanged", (t) => {
+test("(60) CLI + identity: every spelling the review 2R table reproduced (N1..N14, L8, C0) -> blocked for unset / unknown roles; ORCH refused for every row (2a)", (t) => {
   if (skipOffWindows(t)) return;
   withReviewRepo((dir, other) => {
     const { r2cap } = reviewRows(dir, other);
@@ -1935,7 +1971,7 @@ test("(60) CLI + identity: every spelling the review 2R table reproduced (N1..N1
   });
 });
 
-test("(61) CLI + identity: the review-2R reject — device prefix + trailing dot / space / '..' and the Volume{GUID} forms reach the REAL cap file and are blocked for unset / unknown roles; ORCH unchanged", (t) => {
+test("(61) CLI + identity: the review-2R reject — device prefix + trailing dot / space / '..' and the Volume{GUID} forms reach the REAL cap file and are blocked for unset / unknown roles; ORCH refused for every row (2a)", (t) => {
   if (skipOffWindows(t)) return;
   withReviewRepo((dir, other) => {
     const { r2dev } = reviewRows(dir, other);
@@ -1944,7 +1980,7 @@ test("(61) CLI + identity: the review-2R reject — device prefix + trailing dot
   });
 });
 
-test("(62) CLI + identity: what the review called 'another file' (trailing dot under \\\\?\\ or UNC, a non-existent folder) is not the cap file and stays allowed; the cap content is untouched by this check", (t) => {
+test("(62) CLI + identity: what the review called 'another file' (trailing dot under \\\\?\\ or UNC, a non-existent folder) is not the cap file and stays allowed for unset / unknown roles (ORCH: refused by 2a -- a non-canonical or repo-inside spelling); the cap content is untouched by this check", (t) => {
   if (skipOffWindows(t)) return;
   withReviewRepo((dir, other) => {
     const { r2ctl } = reviewRows(dir, other);
@@ -1966,8 +2002,11 @@ function withHardLinks(fn) {
   });
 }
 
-test("(63) hard link: a hard link of the cap file (in the repo under another name, in the repo next to the cap, outside the repo) is the cap file for unset / unknown roles — end to end through the hook CLI; a plain COPY of the cap is not; ORCH unchanged", () => {
+test("(63) hard link: a hard link of the cap file (in the repo under another name, in the repo next to the cap, outside the repo) is the cap file for unset / unknown roles — end to end through the hook CLI; a plain COPY of the cap is not; ORCH: refused for every link (2a: the outside / prefixed ones used to be exit 0)", () => {
   withHardLinks((dir, other) => {
+    // third element = ORCH exit code. HYK-512 slice 2a: 0 -> 2 for the three that
+    // used to be "outside the repo" to the letters (a hard link OUTSIDE the repo is
+    // a protected-file member by dev+ino; the prefixed spellings are inside).
     const links = [
       ["hard link, other folder in the repo", `${dir}/other/linked-cap.txt`, 2],
       [
@@ -1975,7 +2014,7 @@ test("(63) hard link: a hard link of the cap file (in the repo under another nam
         `${dir}/scripts/supervisor/renamed.json`,
         2,
       ],
-      ["hard link OUTSIDE the repo", `${other}/outside-link.json`, 0],
+      ["hard link OUTSIDE the repo", `${other}/outside-link.json`, 2],
     ];
     if (IS_WIN) {
       const back = dir.replace(/\//g, "\\");
@@ -1983,12 +2022,12 @@ test("(63) hard link: a hard link of the cap file (in the repo under another nam
         [
           "hard link + \\\\.\\ prefix + trailing dot",
           `\\\\.\\${back}\\other\\linked-cap.txt.`,
-          0,
+          2,
         ],
         [
           "hard link + \\\\?\\ prefix",
           `\\\\?\\${back}\\other\\linked-cap.txt`,
-          0,
+          2,
         ],
       );
     }
@@ -2525,6 +2564,7 @@ test("(67) HYK-512 slice 0: a REMOTE UNC spelling x unset / empty / unknown role
           }
         }
         // known roles: the unset/unknown-role branch is not entered, no stat at all
+        // (through this seat; path-identity has its own, injected in the 2a cells)
         for (const role of ["CODER", "ORCH"]) {
           const filePath = build(host, "share/sub/notes.txt");
           const calls = [];
@@ -2534,7 +2574,15 @@ test("(67) HYK-512 slice 0: a REMOTE UNC spelling x unset / empty / unknown role
             return r;
           });
           assert.deepEqual(calls, [], `${role} | ${filePath}`);
-          assert.equal(result.ok, true, `${role} | ${filePath}`);
+          if (role === "CODER") {
+            assert.equal(result.ok, true, `${role} | ${filePath}`);
+          } else if (IS_WINDOWS_HOST) {
+            // HYK-512 2a rule B: a remote UNC has no local identity -> ORCH is
+            // refused (it used to be "outside the repo, not regulated").
+            assert.equal(result.ok, false, `${role} | ${filePath}`);
+            assert.ok(result.reason.includes("긴 정식 경로"), filePath);
+            assert.ok(result.reason.includes("(remote:unc-remote)"), filePath);
+          }
         }
       }
     }
@@ -3016,7 +3064,8 @@ test("(74) HYK-512 slice 0 r3: a spelling that is not surely local (remote host,
     assert.equal(hosts.length, 13);
     assert.equal(checked, 13 * (6 + 5 + 4) * 3 + 2 * 3);
     if (IS_WINDOWS_HOST) {
-      // known roles are decided as before and never stat anything
+      // known roles never stat anything through this seat; CODER is decided as
+      // before, ORCH is refused by 2a rule B (remote = no local identity)
       for (const role of ["CODER", "ORCH"]) {
         const filePath = "\\\\fileserver\\share\\notes.txt";
         const calls = [];
@@ -3026,14 +3075,20 @@ test("(74) HYK-512 slice 0 r3: a spelling that is not surely local (remote host,
           return r;
         });
         assert.deepEqual(calls, [], role);
-        assert.deepEqual(
-          result,
-          {
-            ok: true,
-            reason: `role-guard: '${filePath}' is outside the repo root; not regulated`,
-          },
-          role,
-        );
+        if (role === "CODER") {
+          assert.deepEqual(
+            result,
+            {
+              ok: true,
+              reason: `role-guard: '${filePath}' is outside the repo root; not regulated`,
+            },
+            role,
+          );
+        } else {
+          assert.equal(result.ok, false, role);
+          assert.ok(result.reason.includes("긴 정식 경로"), role);
+          assert.ok(result.reason.includes("(remote:unc-remote)"), role);
+        }
       }
     }
   });
@@ -3378,8 +3433,27 @@ const R4_NINE = [
 test("(80) HYK-512 slice 0 r4: the nine spellings of the round 3 review (`..` erases the drive / volume / this-PC host segment, so Node opens a remote UNC path) are denied outright for an unset / empty / unknown role -- nothing stat'ed -- for three hosts; known roles are unchanged", () => {
   withStatRoot((dir, capPath) => {
     let checked = 0;
+    // HYK-512 2a, ORCH on Windows, hand-written from the measured resolution
+    // (index in R4_NINE -> refused?). KNOWN GAP, not a design: path-identity folds
+    // `..` after a device prefix / UNC root differently from Node for the five
+    // spellings marked false (0 1 2 3 8: it reads them as a LOCAL path outside the
+    // repo, Node opens a remote / device name), so the old "not regulated" stays
+    // for them; the four marked true have no local identity (volume GUID that
+    // does not exist, remote host) and are refused. Nothing here turns a refusal
+    // into an allow. If path-identity's fold is ever aligned this cell flips.
+    const ORCH_REFUSED_BY_INDEX = [
+      false,
+      false,
+      false,
+      false,
+      true,
+      true,
+      true,
+      true,
+      false,
+    ];
     for (const host of [R4_HOST, ...REMOTE_UNC_HOSTS]) {
-      for (const [build] of R4_NINE) {
+      for (const [index, [build]] of R4_NINE.entries()) {
         const filePath = build(host);
         for (const role of R3_ROLES) {
           assertNameOnly(role, filePath, dir, capPath);
@@ -3394,7 +3468,18 @@ test("(80) HYK-512 slice 0 r4: the nine spellings of the round 3 review (`..` er
             return r;
           });
           assert.deepEqual(calls, [], `${role} | ${filePath}`);
-          assert.equal(result.ok, true, `${role} | ${filePath}`);
+          if (role === "CODER") {
+            assert.equal(result.ok, true, `${role} | ${filePath}`);
+          } else if (IS_WINDOWS_HOST) {
+            assert.equal(
+              result.ok,
+              !ORCH_REFUSED_BY_INDEX[index],
+              `${role} | #${index} | ${filePath}`,
+            );
+            if (ORCH_REFUSED_BY_INDEX[index]) {
+              assert.ok(result.reason.includes("긴 정식 경로"), filePath);
+            }
+          }
         }
       }
     }
@@ -3773,4 +3858,1085 @@ test("(87) HYK-512 slice 0 r4: the fold only ever CLOSES -- a spelling whose rec
       }
     }
   });
+});
+
+// ===========================================================================
+// HYK-512 slice 2a (ENFORCE) -- owner ruling 0620 section 1.
+//
+// Where the letters say "outside the repo, not regulated" (the only verdict 2a
+// touches), the REAL location is resolved once (path-identity.resolveForEnforce)
+// and: rule A = really inside the repo / a protected file -> the ordinary role
+// rule on the real relative path; rule B = a candidate without a local identity
+// (remote, unresolvable, non-canonical), the time budget, or an unavailable
+// module -> ORCH / REVIEW / VERIFY / PM refused, CODER and an unset role keep the
+// old verdict. Nothing here turns an old refusal into an allow.
+//
+// Most cells run over an in-memory fake Windows volume injected through
+// `identityOptions` (platform 'win32', statFn, realpathFn, hostNames), so the
+// Windows spellings are exercised on every OS (no skipped cell on Linux/Node 20);
+// a few cells use a real synthetic temp repo (symlink / junction, hard link) and
+// the real hook CLI. Every expected value is written by hand; the "old" column is
+// what d19737d said (the letters), checked here only through the unchanged
+// path-normalize.mjs.
+// ===========================================================================
+import {
+  ENFORCE_HINT,
+  ENFORCE_TIMEOUT_REASON,
+  recordEnforceTimeout,
+} from "./role-guard.mjs";
+import { normalizeToRepoRelative } from "./path-normalize.mjs";
+
+const err2a = (code) => Object.assign(new Error(code), { code });
+
+// A tiny fake Windows volume. files = [{ p, ino? }] (directories are implied),
+// shorts = 8.3 name -> long name (segment level), links = junction / symlink
+// ("from" path -> "to" path), volumes = Volume{GUID} -> drive.
+function makeVolume2a({ files, shorts = {}, links = {}, volumes = {} }) {
+  const calls = [];
+  const nodes = new Map();
+  let next = 1000n;
+  const key = (segs) => segs.join("\\").toLowerCase();
+  for (const f of files) {
+    const segs = f.p.split("\\").filter(Boolean);
+    for (let i = 1; i <= segs.length; i += 1) {
+      const k = key(segs.slice(0, i));
+      if (!nodes.has(k)) {
+        nodes.set(k, {
+          real: segs.slice(0, i).join("\\") + (i === 1 ? "\\" : ""),
+          ino: next++,
+        });
+      }
+    }
+    if (f.ino !== undefined) nodes.get(key(segs)).ino = f.ino;
+  }
+  const linkList = Object.entries(links).map(([from, to]) => [
+    key(from.split("\\").filter(Boolean)),
+    to.split("\\").filter(Boolean),
+  ]);
+  const lookup = (raw) => {
+    let p = raw;
+    const v = /^\\\\\?\\Volume\{([^}]+)\}(.*)$/.exec(p);
+    if (v) {
+      const rest = v[2].replace(/^\\+/, "");
+      if (!volumes[v[1]]) throw err2a("ENOENT");
+      if (rest === "") throw err2a("EISDIR");
+      p = `${volumes[v[1]]}\\${rest}`;
+    } else if (p.startsWith("\\")) {
+      throw err2a("ENOENT");
+    }
+    let segs = p
+      .replace(/\//g, "\\")
+      .split("\\")
+      .filter(Boolean)
+      .map((s) => shorts[s.toLowerCase()] ?? s);
+    for (let round = 0; round < 8; round += 1) {
+      let replaced = false;
+      for (let i = 1; i <= segs.length && !replaced; i += 1) {
+        const hit = linkList.find(([k]) => k === key(segs.slice(0, i)));
+        if (hit) {
+          segs = [...hit[1], ...segs.slice(i)];
+          replaced = true;
+        }
+      }
+      if (!replaced) break;
+    }
+    const node = nodes.get(key(segs));
+    if (!node) throw err2a("ENOENT");
+    return node;
+  };
+  return {
+    calls,
+    statFn(p) {
+      calls.push(`stat:${p}`);
+      return { dev: 1n, ino: lookup(p).ino };
+    },
+    realpathFn(p) {
+      calls.push(`real:${p}`);
+      return lookup(p).real;
+    },
+  };
+}
+
+const E_GUID = "54087622-a682-42f8-ac3d-23b2ec604c7a";
+const E_REPO = String.raw`C:\Users\Administrator\Documents\HARNESSENGINEERING`;
+const E_ROOT = E_REPO.replace(/\\/g, "/");
+const E_SCRATCH = String.raw`C:\Users\Administrator\AppData\Local\Temp\claude\sp2a`;
+const E_HOSTS = new Set(["localhost", "127.0.0.1", "::1", "myhost"]);
+
+function volume2a() {
+  return makeVolume2a({
+    files: [
+      { p: `${E_REPO}\\.harness\\coder-task.md`, ino: 201n },
+      { p: `${E_REPO}\\.harness\\review-task.md`, ino: 202n },
+      { p: `${E_REPO}\\.harness\\verify-task.md`, ino: 203n },
+      { p: `${E_REPO}\\.harness\\review.md`, ino: 204n },
+      { p: `${E_REPO}\\.harness\\verify.md`, ino: 205n },
+      { p: `${E_REPO}\\.harness\\coder.md`, ino: 206n },
+      { p: `${E_REPO}\\scripts\\supervisor\\concurrency-cap.json`, ino: 207n },
+      { p: `${E_REPO}\\scripts\\check\\role-guard.mjs`, ino: 208n },
+      { p: `${E_REPO}\\hard-review.md`, ino: 204n },
+      { p: `${E_SCRATCH}\\note.md`, ino: 301n },
+      { p: `${E_SCRATCH}\\linked-review.md`, ino: 204n },
+      { p: String.raw`C:\Users\Administrator\Documents\X\.keep`, ino: 302n },
+      { p: String.raw`D:\문서관리\하네스-관제실\.tmp\probe.md`, ino: 303n },
+      { p: String.raw`D:\문서관리\통역\받는함\probe.md`, ino: 304n },
+    ],
+    shorts: { "admini~1": "Administrator", "harnes~1": "HARNESSENGINEERING" },
+    links: { [`${E_SCRATCH}\\jx`]: E_REPO, [`${E_SCRATCH}\\sx`]: E_REPO },
+    volumes: { [E_GUID]: "C:" },
+  });
+}
+
+function opts2a(vol) {
+  return {
+    platform: "win32",
+    statFn: vol.statFn,
+    realpathFn: vol.realpathFn,
+    hostNames: E_HOSTS,
+    home: String.raw`C:\Users\Administrator`,
+  };
+}
+
+const verdict2a = (r) => (!r.ok ? "d" : r.warn ? "w" : "a");
+const ROLES_2A = ["ORCH", "REVIEW", "VERIFY", "PM", "CODER"];
+const longRepoFile = (rest) => `${E_REPO}\\${rest}`;
+const CHECK_X = "scripts\\check\\x.mjs";
+
+// [name, text, what the LETTERS say ("in" / "out", checked through the unchanged
+// normalizer), old verdicts d19737d (ORCH REVIEW VERIFY PM CODER), new verdicts]
+const TABLE_2A = [
+  ["absolute (long)", longRepoFile(CHECK_X), "in", "dddda", "dddda"],
+  ["relative", CHECK_X, "in", "dddda", "dddda"],
+  ["drive-relative C:x", `C:${CHECK_X}`, "in", "dddda", "dddda"],
+  [
+    "tilde ~",
+    String.raw`~\Documents\HARNESSENGINEERING\scripts\check\x.mjs`,
+    "in",
+    "dddda",
+    "dddda",
+  ],
+  [
+    "case twin (upper)",
+    longRepoFile(CHECK_X).toUpperCase(),
+    "in",
+    "dddda",
+    "dddda",
+  ],
+  [
+    "nonexistent folders",
+    longRepoFile("nope\\deeper\\x.mjs"),
+    "in",
+    "dddda",
+    "dddda",
+  ],
+  ["folder (repo root)", E_REPO, "in", "dddda", "dddda"],
+  [
+    "dotdot inside",
+    String.raw`C:\Users\Administrator\Documents\X\..\HARNESSENGINEERING\scripts\check\x.mjs`,
+    "in",
+    "dddda",
+    "dddda",
+  ],
+  ["trailing dot leaf", `${longRepoFile(CHECK_X)}.`, "in", "dddda", "dddda"],
+  ["stream ::$DATA", `${longRepoFile(CHECK_X)}::$DATA`, "in", "dddda", "dddda"],
+  [
+    "hard link inside the repo",
+    longRepoFile("hard-review.md"),
+    "in",
+    "dddda",
+    "dddda",
+  ],
+  [
+    "trailing dot in a folder cell",
+    `${E_REPO}.\\${CHECK_X}`,
+    "out",
+    "aaaaa",
+    "dddda",
+  ],
+  [
+    "trailing space in a folder cell",
+    `${E_REPO} \\${CHECK_X}`,
+    "out",
+    "aaaaa",
+    "dddda",
+  ],
+  [
+    "8.3 user folder",
+    String.raw`C:\Users\ADMINI~1\Documents\HARNESSENGINEERING\scripts\check\x.mjs`,
+    "out",
+    "aaaaa",
+    "dddda",
+  ],
+  [
+    "8.3 repo folder",
+    String.raw`C:\Users\Administrator\Documents\HARNES~1\scripts\check\x.mjs`,
+    "out",
+    "aaaaa",
+    "dddda",
+  ],
+  [
+    "\\\\?\\ prefix",
+    `\\\\?\\${longRepoFile(CHECK_X)}`,
+    "out",
+    "aaaaa",
+    "dddda",
+  ],
+  [
+    "\\\\.\\ prefix",
+    `\\\\.\\${longRepoFile(CHECK_X)}`,
+    "out",
+    "aaaaa",
+    "dddda",
+  ],
+  ["\\??\\ prefix", `\\??\\${longRepoFile(CHECK_X)}`, "out", "aaaaa", "dddda"],
+  [
+    "UNC localhost C$",
+    String.raw`\\localhost\C$\Users\Administrator\Documents\HARNESSENGINEERING\scripts\check\x.mjs`,
+    "out",
+    "aaaaa",
+    "dddda",
+  ],
+  [
+    "UNC 127.0.0.1 C$",
+    String.raw`\\127.0.0.1\C$\Users\Administrator\Documents\HARNESSENGINEERING\scripts\check\x.mjs`,
+    "out",
+    "aaaaa",
+    "dddda",
+  ],
+  [
+    "UNC other PC",
+    String.raw`\\fileserver\share\x.mjs`,
+    "out",
+    "aaaaa",
+    "dddda",
+  ],
+  ["junction -> repo", `${E_SCRATCH}\\jx\\${CHECK_X}`, "out", "aaaaa", "dddda"],
+  ["symlink -> repo", `${E_SCRATCH}\\sx\\${CHECK_X}`, "out", "aaaaa", "dddda"],
+  [
+    "driveless /Users/...",
+    "/Users/Administrator/Documents/HARNESSENGINEERING/scripts/check/x.mjs",
+    "out",
+    "aaaaa",
+    "dddda",
+  ],
+  [
+    "driveless \\Users\\...",
+    String.raw`\Users\Administrator\Documents\HARNESSENGINEERING\scripts\check\x.mjs`,
+    "out",
+    "aaaaa",
+    "dddda",
+  ],
+  [
+    "\\\\?\\Volume{GUID}\\ (volume exists)",
+    `\\\\?\\Volume{${E_GUID}}\\Users\\Administrator\\Documents\\HARNESSENGINEERING\\${CHECK_X}`,
+    "out",
+    "aaaaa",
+    "dddda",
+  ],
+  [
+    "\\?\\Volume{GUID}\\ (one backslash)",
+    `\\?\\Volume{${E_GUID}}\\Users\\Administrator\\Documents\\HARNESSENGINEERING\\${CHECK_X}`,
+    "out",
+    "aaaaa",
+    "dddda",
+  ],
+  [
+    "\\\\.\\UNC\\localhost\\C$\\",
+    String.raw`\\.\UNC\localhost\C$\Users\Administrator\Documents\HARNESSENGINEERING\scripts\check\x.mjs`,
+    "out",
+    "aaaaa",
+    "dddda",
+  ],
+  [
+    "\\.\\UNC\\localhost\\C$\\ (one backslash)",
+    String.raw`\.\UNC\localhost\C$\Users\Administrator\Documents\HARNESSENGINEERING\scripts\check\x.mjs`,
+    "out",
+    "aaaaa",
+    "dddda",
+  ],
+  [
+    "other volume D: (control room)",
+    String.raw`D:\문서관리\하네스-관제실\.tmp\probe.md`,
+    "out",
+    "aaaaa",
+    "aaaaa",
+  ],
+  [
+    "interpreter inbox D:",
+    String.raw`D:\문서관리\통역\받는함\probe.md`,
+    "out",
+    "aaaaa",
+    "aaaaa",
+  ],
+  ["scratch (long name)", `${E_SCRATCH}\\note.md`, "out", "aaaaa", "aaaaa"],
+  [
+    "scratch (8.3 name)",
+    String.raw`C:\Users\ADMINI~1\AppData\Local\Temp\claude\sp2a\note.md`,
+    "out",
+    "aaaaa",
+    "aaaaa",
+  ],
+  [
+    "scratch, leaf with a trailing space",
+    `${E_SCRATCH}\\w4.txt `,
+    "out",
+    "aaaaa",
+    "dddda",
+  ],
+  [
+    "a colon in a control-room file name",
+    String.raw`D:\문서관리\통역\받는함\a 23:20 b.md`,
+    "out",
+    "aaaaa",
+    "dddda",
+  ],
+  [
+    "ORCH task file, 8.3 user folder",
+    String.raw`C:\Users\ADMINI~1\Documents\HARNESSENGINEERING\.harness\coder-task.md`,
+    "out",
+    "aaaaa",
+    "addda",
+  ],
+  [
+    "ORCH task file, 8.3 user + repo folder",
+    String.raw`C:\Users\ADMINI~1\Documents\HARNES~1\.harness\review-task.md`,
+    "out",
+    "aaaaa",
+    "addda",
+  ],
+  [
+    "ORCH task file, \\\\?\\ prefix",
+    `\\\\?\\${longRepoFile(".harness\\verify-task.md")}`,
+    "out",
+    "aaaaa",
+    "addda",
+  ],
+  [
+    "REVIEW file, \\\\?\\ prefix",
+    `\\\\?\\${longRepoFile(".harness\\review.md")}`,
+    "out",
+    "aaaaa",
+    "dadda",
+  ],
+  [
+    "VERIFY file, 8.3 user folder",
+    String.raw`C:\Users\ADMINI~1\Documents\HARNESSENGINEERING\.harness\verify.md`,
+    "out",
+    "aaaaa",
+    "ddada",
+  ],
+  [
+    "hard link of review.md OUTSIDE the repo",
+    `${E_SCRATCH}\\linked-review.md`,
+    "out",
+    "aaaaa",
+    "dadda",
+  ],
+];
+
+function run2a(role, raw, vol = volume2a(), extra = {}) {
+  return checkRoleWrite({
+    role,
+    filePath: raw,
+    repoRoot: E_ROOT,
+    toolInput: { content: "x" },
+    identityOptions: { ...opts2a(vol), ...extra },
+  });
+}
+
+for (const [name, raw, letters, oldWant, newWant] of TABLE_2A) {
+  test(`(2a-1) input table: ${name} -> old ${oldWant} / new ${newWant} (ORCH REVIEW VERIFY PM CODER; a = allow, d = deny)`, () => {
+    // the letters (unchanged path-normalize.mjs) decide which verdict was OLD:
+    // "outside" -> allowed, "inside" -> the ordinary role rule (= the new one).
+    assert.equal(
+      normalizeToRepoRelative(raw, E_ROOT).insideRepo,
+      letters === "in",
+      `${name}: letters`,
+    );
+    if (letters === "out") assert.equal(oldWant, "aaaaa", name);
+    const got = ROLES_2A.map((role) => verdict2a(run2a(role, raw))).join("");
+    assert.equal(got, newWant, `${name} -> ${raw}`);
+    // old refusal -> new allow = 0, cell by cell
+    for (let i = 0; i < ROLES_2A.length; i += 1) {
+      if (oldWant[i] === "d")
+        assert.equal(got[i], "d", `${ROLES_2A[i]} ${name}`);
+    }
+  });
+}
+
+test("(2a-2) the table is big enough and its forms x roles count is stated (>= 144 cells, 41 forms x 5 roles)", () => {
+  assert.equal(TABLE_2A.length, 41);
+  assert.ok(TABLE_2A.length * ROLES_2A.length >= 144);
+});
+
+test("(2a-3) CODER and an unset role: rule B never refuses them (old verdict), rule A only touches the unset role (warn on the real path) -- CODER is not even resolved", () => {
+  const nonLocal = [
+    String.raw`\\fileserver\share\x.mjs`,
+    "/Users/Administrator/Documents/HARNESSENGINEERING/scripts/check/x.mjs",
+    `${E_REPO}.\\${CHECK_X}`,
+    String.raw`D:\문서관리\통역\받는함\a 23:20 b.md`,
+  ];
+  for (const raw of nonLocal) {
+    const coder = run2a("CODER", raw);
+    assert.deepEqual(
+      coder,
+      {
+        ok: true,
+        reason: `role-guard: '${raw}' is outside the repo root; not regulated`,
+      },
+      raw,
+    );
+  }
+  // an unset role, a root that does not exist on any machine (so the old cap-file
+  // gate asks the real file system about nothing), an alias of an ordinary file:
+  const vol = makeVolume2a({
+    files: [{ p: String.raw`C:\hyk512-2a-root\src\a.js`, ino: 1n }],
+  });
+  const o = opts2a(vol);
+  const aliased = checkRoleWrite({
+    role: undefined,
+    filePath: String.raw`\\?\C:\hyk512-2a-root\src\a.js`,
+    repoRoot: "C:/hyk512-2a-root",
+    toolInput: {},
+    identityOptions: o,
+  });
+  assert.equal(aliased.ok, true);
+  assert.equal(aliased.warn, true);
+  assert.match(aliased.reason, /no role restriction applied for 'src\/a\.js'/);
+  const remote = checkRoleWrite({
+    role: undefined,
+    filePath: "//hyk512-2a-nowhere/share/a.js",
+    repoRoot: "C:/hyk512-2a-root",
+    toolInput: {},
+    identityOptions: o,
+  });
+  assert.equal(remote.ok, process.platform !== "win32", "old verdict stands");
+});
+
+test("(2a-4) every refusal carries BOTH parts: how to get through (the long canonical path / drive letter) and a cause word -- inside, member:<file>, remote, unresolvable:<r>, noncanonical:<r>", () => {
+  const rows = [
+    [
+      "REVIEW",
+      String.raw`C:\Users\ADMINI~1\Documents\HARNESSENGINEERING\scripts\check\x.mjs`,
+      "A",
+      "(inside)",
+    ],
+    [
+      "ORCH",
+      `${E_SCRATCH}\\linked-review.md`,
+      "A",
+      "(member:.harness/review.md)",
+    ],
+    ["ORCH", String.raw`\\fileserver\share\x.mjs`, "B", "(remote:unc-remote)"],
+    [
+      "VERIFY",
+      "/Users/Administrator/Documents/HARNESSENGINEERING/scripts/check/x.mjs",
+      "B",
+      "(unresolvable:driveless)",
+    ],
+    ["PM", `${E_REPO}.\\${CHECK_X}`, "B", "(noncanonical:trailing-dot-space)"],
+    [
+      "ORCH",
+      String.raw`D:\문서관리\통역\받는함\a 23:20 b.md`,
+      "B",
+      "(noncanonical:colon)",
+    ],
+    [
+      "PM",
+      String.raw`\\?\Volume{00000000-0000-0000-0000-000000000000}\data\x.txt`,
+      "B",
+      "(unresolvable:ENOENT)",
+    ],
+  ];
+  for (const [role, raw, rule, cause] of rows) {
+    const r = run2a(role, raw);
+    assert.equal(r.ok, false, `${role} ${raw}`);
+    assert.ok(
+      r.reason.includes("긴 정식 경로"),
+      `${role} ${raw} hint: ${r.reason}`,
+    );
+    assert.ok(
+      r.reason.includes("드라이브 문자"),
+      `${role} ${raw} hint: ${r.reason}`,
+    );
+    assert.ok(r.reason.includes(ENFORCE_HINT), `${role} ${raw}`);
+    assert.ok(r.reason.includes(cause), `${role} ${raw} cause: ${r.reason}`);
+    assert.ok(r.reason.includes(`'${raw}'`), `${role} ${raw} names the path`);
+    assert.equal(r.enforce.rule, rule, `${role} ${raw}`);
+  }
+  // rule A keeps the ordinary refusal sentence in front of the hint
+  const a = run2a(
+    "REVIEW",
+    String.raw`C:\Users\ADMINI~1\Documents\HARNESSENGINEERING\scripts\check\x.mjs`,
+  );
+  assert.ok(
+    a.reason.startsWith(
+      "role-guard: REVIEW may only write .harness/review.md, not 'scripts/check/x.mjs'",
+    ),
+    a.reason,
+  );
+});
+
+test("(2a-5) the time budget: a stat that eats the budget -> the four roles are refused with the cause 'timeout' (and the refusal carries rule B + the elapsed ms); CODER / unset keep the old verdict and ask nothing", () => {
+  const raw = String.raw`D:\문서관리\통역\받는함\probe.md`;
+  for (const role of ["ORCH", "REVIEW", "VERIFY", "PM"]) {
+    const vol = volume2a();
+    const clock = { t: 0 };
+    const r = run2a(role, raw, vol, {
+      clock: () => clock.t,
+      statFn: (p) => {
+        clock.t += 300;
+        return vol.statFn(p);
+      },
+    });
+    assert.equal(r.ok, false, role);
+    assert.ok(r.reason.includes("(timeout)"), r.reason);
+    assert.ok(r.reason.includes("긴 정식 경로"), r.reason);
+    assert.equal(r.enforce.rule, "B");
+    assert.equal(r.enforce.cause, "timeout");
+    assert.ok(r.enforce.ms > 200, `ms=${r.enforce.ms}`);
+  }
+  for (const role of ["CODER", undefined]) {
+    const vol = volume2a();
+    const clock = { t: 0 };
+    const r = run2a(role, raw, vol, {
+      clock: () => clock.t,
+      statFn: (p) => {
+        clock.t += 300;
+        return vol.statFn(p);
+      },
+    });
+    assert.equal(r.ok, true, String(role));
+    assert.equal(r.enforce, undefined);
+    if (role === "CODER")
+      assert.deepEqual(vol.calls, [], "CODER is not resolved");
+  }
+  // under the budget: no refusal
+  const vol = volume2a();
+  const clock = { t: 0 };
+  const ok = run2a("ORCH", raw, vol, {
+    clock: () => clock.t,
+    statFn: (p) => {
+      clock.t += 1;
+      return vol.statFn(p);
+    },
+  });
+  assert.equal(ok.ok, true);
+});
+
+test("(2a-6) a resolver that cannot be used = no identity: missing, no function, throwing, returning nothing -> the four roles are refused with 'module-unavailable' (no fail-open); CODER and an unset role keep the old verdict", () => {
+  const stands = [
+    ["null (module could not be loaded)", null],
+    ["empty module", {}],
+    ["not a function", { resolveForEnforce: 1 }],
+    [
+      "throws",
+      {
+        resolveForEnforce() {
+          throw new Error("boom");
+        },
+      },
+    ],
+    ["returns undefined", { resolveForEnforce: () => undefined }],
+    ["returns a string", { resolveForEnforce: () => "inside" }],
+  ];
+  const raw = String.raw`D:\문서관리\통역\받는함\probe.md`;
+  for (const [label, identity] of stands) {
+    for (const role of ["ORCH", "REVIEW", "VERIFY", "PM"]) {
+      const r = checkRoleWrite({
+        role,
+        filePath: raw,
+        repoRoot: E_ROOT,
+        toolInput: {},
+        identity,
+      });
+      assert.equal(r.ok, false, `${label} ${role}`);
+      assert.ok(
+        r.reason.includes("(module-unavailable)"),
+        `${label} ${r.reason}`,
+      );
+      assert.ok(r.reason.includes("긴 정식 경로"), label);
+      assert.equal(r.enforce.cause, "module-unavailable");
+    }
+    for (const role of ["CODER", undefined, "ADMIN"]) {
+      const r = checkRoleWrite({
+        role,
+        filePath: raw,
+        repoRoot: E_ROOT,
+        toolInput: {},
+        identity,
+      });
+      assert.equal(r.ok, true, `${label} ${role}`);
+      assert.equal(r.enforce, undefined);
+    }
+  }
+});
+
+test("(2a-7) an inside write asks nothing new: the resolver is called 0 times for every role (letters say inside), 0 times for CODER outside, and exactly once -- with the repo root -- for another role outside", () => {
+  const seen = [];
+  const identity = {
+    resolveForEnforce(raw, o) {
+      seen.push([raw, o.root]);
+      return {
+        inside: [],
+        anyLocal: true,
+        unlocal: null,
+        timedOut: false,
+        ms: 0,
+      };
+    },
+  };
+  for (const role of [...ROLES_2A, undefined, "ADMIN"]) {
+    for (const rel of [
+      ".harness/coder-task.md",
+      "scripts/check/x.mjs",
+      "README.md",
+    ]) {
+      checkRoleWrite({
+        role,
+        filePath: rel,
+        repoRoot: E_ROOT,
+        toolInput: {},
+        identity,
+      });
+      checkRoleWrite({
+        role,
+        filePath: `${E_ROOT}/${rel}`,
+        repoRoot: E_ROOT,
+        toolInput: {},
+        identity,
+      });
+    }
+  }
+  assert.deepEqual(seen, [], "inside writes never resolve");
+  const outside = String.raw`D:\문서관리\통역\받는함\probe.md`;
+  checkRoleWrite({
+    role: "CODER",
+    filePath: outside,
+    repoRoot: E_ROOT,
+    toolInput: {},
+    identity,
+  });
+  assert.deepEqual(seen, [], "CODER is not resolved");
+  for (const role of ["ORCH", "REVIEW", "VERIFY", "PM"]) {
+    seen.length = 0;
+    checkRoleWrite({
+      role,
+      filePath: outside,
+      repoRoot: E_ROOT,
+      toolInput: {},
+      identity,
+    });
+    assert.deepEqual(seen, [[outside, E_ROOT]], role);
+  }
+});
+
+test("(2a-8) no network: a remote UNC (and every spelling that names another host) is never stat'ed -- the injected stat / realpath would fail the cell if the resolver called them for a remote candidate (6 forms x 2 hosts x 4 roles)", () => {
+  let checked = 0;
+  for (const host of REMOTE_UNC_HOSTS) {
+    for (const [formName, build] of REMOTE_UNC_FORMS) {
+      const raw = build(host, "share/sub/notes.txt");
+      for (const role of ["ORCH", "REVIEW", "VERIFY", "PM"]) {
+        const calls = [];
+        const r = checkRoleWrite({
+          role,
+          filePath: raw,
+          repoRoot: E_ROOT,
+          toolInput: {},
+          identityOptions: {
+            platform: "win32",
+            hostNames: E_HOSTS,
+            home: "C:\\x",
+            statFn: (p) => {
+              calls.push(`stat:${p}`);
+              throw err2a("EIO");
+            },
+            realpathFn: (p) => {
+              calls.push(`real:${p}`);
+              throw err2a("EIO");
+            },
+          },
+        });
+        assert.deepEqual(calls, [], `${formName} ${host} ${role}`);
+        assert.equal(r.ok, false, `${formName} ${host} ${role}`);
+        assert.ok(
+          r.reason.includes("(remote:unc-remote)"),
+          `${formName} ${role}`,
+        );
+        checked += 1;
+      }
+    }
+  }
+  assert.equal(checked, 2 * 6 * 4);
+});
+
+const REC_TIMEOUT = {
+  ok: false,
+  reason: "x",
+  enforce: { rule: "B", cause: "timeout", ms: 201.5 },
+};
+
+// One recordEnforceTimeout call against an in-memory log: [returned line, lines
+// appended]. `over` replaces any argument (env, result, role, appendFn, statFn).
+function rec2a(over) {
+  const lines = [];
+  const line = recordEnforceTimeout({
+    result: REC_TIMEOUT,
+    role: "ORCH",
+    tool: "Write",
+    rawPath: "p",
+    env: { HARNESS_PATH_SHADOW_LOG: "s.jsonl" },
+    now: () => new Date(Date.UTC(2026, 11, 14, 0, 0, 0)),
+    appendFn: (f, text, enc) => lines.push([f, text, enc]),
+    statFn: () => {
+      throw err2a("ENOENT");
+    },
+    ...over,
+  });
+  return { line, lines };
+}
+
+test("(2a-9) recordEnforceTimeout: one line (reason 'enforce-timeout-deny', role, tool, path, ms) ONLY for a timeout refusal and ONLY when the log env names a file; a failed record never throws", () => {
+  assert.equal(ENFORCE_TIMEOUT_REASON, "enforce-timeout-deny");
+  const { line, lines } = rec2a({ rawPath: String.raw`C:\a b\c.txt` });
+  assert.equal(lines.length, 1);
+  assert.equal(lines[0][0], "s.jsonl");
+  assert.equal(lines[0][2], "utf8");
+  assert.ok(lines[0][1].endsWith("\n"));
+  assert.deepEqual(JSON.parse(lines[0][1]), {
+    ts: "2026-12-14 09:00:00 KST",
+    guard: "role",
+    role: "ORCH",
+    tool: "Write",
+    reason: "enforce-timeout-deny",
+    ms: 201.5,
+    path: String.raw`C:\a b\c.txt`,
+  });
+  assert.deepEqual(line, JSON.parse(lines[0][1]));
+  // an unset role / tool is written as "" (same as the shadow line)
+  const unset = rec2a({ role: undefined, tool: undefined });
+  assert.equal(JSON.parse(unset.lines[0][1]).role, "");
+  assert.equal(JSON.parse(unset.lines[0][1]).tool, "");
+});
+
+test("(2a-9b) recordEnforceTimeout: NO line without an env value, with an empty one, for a refusal that is not a time-out, for an allow, and for no result", () => {
+  for (const env of [{}, { HARNESS_PATH_SHADOW_LOG: "" }]) {
+    const r = rec2a({ env });
+    assert.equal(r.line, null);
+    assert.equal(r.lines.length, 0);
+  }
+  for (const result of [
+    { ok: false, reason: "x", enforce: { rule: "A", cause: "inside", ms: 1 } },
+    {
+      ok: false,
+      reason: "x",
+      enforce: { rule: "B", cause: "remote:unc-remote", ms: 1 },
+    },
+    { ok: false, reason: "x" },
+    { ok: true, reason: "x" },
+    undefined,
+  ]) {
+    const r = rec2a({ result });
+    assert.equal(r.line, null);
+    assert.equal(r.lines.length, 0);
+  }
+});
+
+test("(2a-9c) recordEnforceTimeout: a failing append, and a log file past the 5 MB cap, never throw and never write", () => {
+  const failing = rec2a({
+    appendFn: () => {
+      throw err2a("EACCES");
+    },
+  });
+  assert.equal(failing.line, null);
+  const full = rec2a({ statFn: () => ({ size: 5 * 1024 * 1024 }) });
+  assert.equal(full.line, null);
+  assert.equal(full.lines.length, 0, "the shared 5 MB cap holds");
+});
+
+// -- the hook CLI, end to end ------------------------------------------------
+function withSandbox2a(identityBody, fn) {
+  return withSyntheticRepo((dir) => {
+    const sandbox = realpathSync(mkdtempSync(join(tmpdir(), "role-guard-2a-")));
+    const logDir = realpathSync(
+      mkdtempSync(join(tmpdir(), "role-guard-2alog-")),
+    );
+    try {
+      const sc = join(sandbox, "scripts", "check");
+      mkdirSync(sc, { recursive: true });
+      const here = dirname(ROLE_GUARD_CLI);
+      for (const f of [
+        "role-guard.mjs",
+        "path-normalize.mjs",
+        "packet-gate.mjs",
+      ]) {
+        copyFileSync(join(here, f), join(sc, f));
+      }
+      if (identityBody !== null) {
+        writeFileSync(join(sc, "path-identity.mjs"), identityBody);
+      }
+      return fn({
+        dir,
+        cli: join(sc, "role-guard.mjs"),
+        log: join(logDir, "s.jsonl"),
+      });
+    } finally {
+      rmSync(sandbox, { recursive: true, force: true });
+      rmSync(logDir, { recursive: true, force: true });
+    }
+  });
+}
+
+function cli2a({ dir, cli, role, filePath, log, tool = "Write" }) {
+  const env = { ...process.env, GIT_CEILING_DIRECTORIES: join(dir, "..") };
+  delete env.HARNESS_ROLE;
+  delete env.HARNESS_PATH_SHADOW_LOG;
+  if (role !== undefined) env.HARNESS_ROLE = role;
+  if (log !== undefined) env.HARNESS_PATH_SHADOW_LOG = log;
+  const r = spawnSync(process.execPath, [cli], {
+    cwd: dir,
+    input: JSON.stringify({
+      tool_name: tool,
+      tool_input: { file_path: filePath, content: "x" },
+    }),
+    encoding: "utf8",
+    env,
+  });
+  return { status: r.status, stdout: r.stdout, stderr: r.stderr };
+}
+
+const STUB_TIMEOUT = `export function resolveForEnforce() {
+  return { inside: [], anyLocal: false, unlocal: null, timedOut: true, ms: 250 };
+}
+`;
+
+test("(2a-10) CLI: a time-out refusal leaves ONE line in the log file (reason, role, tool, path, ms) when the env names it, none when it does not; CODER is not refused and writes nothing; a refusal for another cause writes nothing", () => {
+  withSandbox2a(STUB_TIMEOUT, ({ dir, cli, log }) => {
+    const outside = join(dir, "..", "role-guard-2a-elsewhere", "x.txt");
+    const on = cli2a({ dir, cli, role: "ORCH", filePath: outside, log });
+    assert.equal(on.status, 2, on.stderr);
+    assert.ok(on.stderr.includes("(timeout)"), on.stderr);
+    assert.ok(on.stderr.includes("긴 정식 경로"), on.stderr);
+    const lines = existsSync(log)
+      ? readFileSync(log, "utf8")
+          .split("\n")
+          .filter(Boolean)
+          .map((l) => JSON.parse(l))
+      : [];
+    assert.equal(lines.length, 1);
+    assert.deepEqual(Object.keys(lines[0]), [
+      "ts",
+      "guard",
+      "role",
+      "tool",
+      "reason",
+      "ms",
+      "path",
+    ]);
+    assert.equal(lines[0].reason, "enforce-timeout-deny");
+    assert.equal(lines[0].guard, "role");
+    assert.equal(lines[0].role, "ORCH");
+    assert.equal(lines[0].tool, "Write");
+    assert.equal(lines[0].ms, 250);
+    assert.equal(lines[0].path, outside);
+    assert.match(lines[0].ts, /^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} KST$/);
+    // the verdict is the same with the env unset, and then no file exists
+    rmSync(log);
+    const off = cli2a({ dir, cli, role: "ORCH", filePath: outside });
+    assert.deepEqual(off, on);
+    const empty = cli2a({ dir, cli, role: "ORCH", filePath: outside, log: "" });
+    assert.deepEqual(empty, on);
+    assert.equal(existsSync(log), false);
+    // CODER: old verdict, no resolution, no line
+    const coder = cli2a({ dir, cli, role: "CODER", filePath: outside, log });
+    assert.equal(coder.status, 0, coder.stderr);
+    assert.equal(existsSync(log), false);
+  });
+});
+
+test("(2a-11) CLI: a path-identity.mjs that is missing or broken (syntax error, throws at load, no resolveForEnforce) = no identity: ORCH REVIEW VERIFY PM exit 2 with 'module-unavailable' and the hint; CODER exit 0; an inside write is judged exactly as before", () => {
+  const bodies = [
+    null,
+    "export const x = ;",
+    "throw new Error('boom at load');",
+    "export const x = 1;",
+  ];
+  for (const body of bodies) {
+    withSandbox2a(body, ({ dir, cli }) => {
+      const outside = join(dir, "..", "role-guard-2a-elsewhere", "x.txt");
+      for (const role of ["ORCH", "REVIEW", "VERIFY", "PM"]) {
+        const r = cli2a({ dir, cli, role, filePath: outside });
+        assert.equal(r.status, 2, `${String(body)} ${role} ${r.stderr}`);
+        assert.ok(r.stderr.includes("(module-unavailable)"), r.stderr);
+        assert.ok(r.stderr.includes("긴 정식 경로"), r.stderr);
+      }
+      const coder = cli2a({ dir, cli, role: "CODER", filePath: outside });
+      assert.equal(coder.status, 0, coder.stderr);
+      const inside = cli2a({
+        dir,
+        cli,
+        role: "ORCH",
+        filePath: join(dir, ".harness", "coder-task.md"),
+      });
+      assert.equal(inside.status, 0, inside.stderr);
+      const insideSrc = cli2a({
+        dir,
+        cli,
+        role: "ORCH",
+        filePath: join(dir, "src", "a.js"),
+      });
+      assert.equal(insideSrc.status, 2);
+      assert.ok(!insideSrc.stderr.includes("module-unavailable"));
+    });
+  }
+});
+
+test("(2a-12) real files (synthetic repo + a folder outside it): an alias OUTSIDE the repo (junction / symlink / hard link) is judged by the real location through the hook CLI -- ORCH may drop a task file through it and nothing else, REVIEW only review.md; a plain outside file, CODER and the old verdicts are untouched", () => {
+  withSyntheticRepo((dir) => {
+    mkdirSync(join(dir, ".harness"), { recursive: true });
+    mkdirSync(join(dir, "scripts", "check"), { recursive: true });
+    writeFileSync(join(dir, ".harness", "review.md"), "r");
+    writeFileSync(join(dir, ".harness", "coder-task.md"), "t");
+    const out = realpathSync(mkdtempSync(join(tmpdir(), "role-guard-2aout-")));
+    try {
+      symlinkSync(dir, join(out, "alias"), "junction");
+      linkSync(
+        join(dir, ".harness", "review.md"),
+        join(out, "linked-review.md"),
+      );
+      writeFileSync(join(out, "plain.txt"), "p");
+      const o = (p) => join(out, p).replace(/\\/g, "/");
+      const hook = (role, filePath) =>
+        runHookCli({
+          dir,
+          role,
+          toolName: "Write",
+          toolInput: { file_path: filePath, content: "x" },
+        });
+      // rule A through the alias
+      const src = hook("ORCH", o("alias/scripts/check/x.mjs"));
+      assert.equal(src.status, 2, src.stderr);
+      assert.ok(
+        src.stderr.includes("긴 정식 경로") && src.stderr.includes("(inside)"),
+        src.stderr,
+      );
+      assert.equal(hook("ORCH", o("alias/.harness/coder-task.md")).status, 0);
+      assert.equal(hook("REVIEW", o("alias/.harness/review.md")).status, 0);
+      assert.equal(hook("VERIFY", o("alias/.harness/review.md")).status, 2);
+      assert.equal(hook("PM", o("alias/.harness/coder-task.md")).status, 2);
+      // a hard link outside the repo to a protected file = that file
+      const linked = hook("ORCH", o("linked-review.md"));
+      assert.equal(linked.status, 2, linked.stderr);
+      assert.ok(
+        linked.stderr.includes("(member:.harness/review.md)"),
+        linked.stderr,
+      );
+      assert.equal(hook("REVIEW", o("linked-review.md")).status, 0);
+      // untouched: a plain outside file, CODER, and the old gates
+      for (const role of ["ORCH", "REVIEW", "VERIFY", "PM", "CODER"]) {
+        assert.equal(hook(role, o("plain.txt")).status, 0, role);
+        assert.equal(hook(role, o("brand-new-outside.txt")).status, 0, role);
+      }
+      assert.equal(hook("CODER", o("alias/scripts/check/x.mjs")).status, 0);
+      const unset = hook(undefined, o("alias/scripts/check/x.mjs"));
+      assert.equal(unset.status, 0, unset.stderr);
+    } finally {
+      rmSync(out, { recursive: true, force: true });
+    }
+  });
+});
+
+test("(2a-15) the stricter candidate wins and 'no local candidate at all' is a refusal: a stand-in resolver answers two inside paths in both orders (hand-written verdict per role), then an answer with no candidate", () => {
+  const answer = (...relatives) => ({
+    resolveForEnforce: () => ({
+      inside: relatives.map((relative) => ({ relative, why: "inside" })),
+      anyLocal: true,
+      unlocal: null,
+      timedOut: false,
+      ms: 0,
+    }),
+  });
+  const outside = String.raw`D:\문서관리\통역\받는함\probe.md`;
+  const judge = (role, identity) =>
+    verdict2a(
+      checkRoleWrite({
+        role,
+        filePath: outside,
+        repoRoot: E_ROOT,
+        toolInput: {},
+        identity,
+      }),
+    );
+  // [role, the two real relative paths, the verdict of the stricter one]
+  const rows = [
+    ["REVIEW", [".harness/review.md", "src/a.js"], "d"],
+    ["REVIEW", [".harness/review.md", ".harness/review.md"], "a"],
+    ["ORCH", [".harness/coder-task.md", "src/a.js"], "d"],
+    ["ORCH", [".harness/coder-task.md", ".harness/review-task.md"], "a"],
+    ["VERIFY", [".harness/verify.md", ".harness/review.md"], "d"],
+    ["PM", [".harness/coder-task.md", ".harness/review-task.md"], "d"],
+    [undefined, ["src/a.js", "scripts/supervisor/concurrency-cap.json"], "d"],
+    [undefined, ["src/a.js", "src/b.js"], "w"],
+  ];
+  for (const [role, [first, second], want] of rows) {
+    assert.equal(
+      judge(role, answer(first, second)),
+      want,
+      `${role} ${first} + ${second}`,
+    );
+    assert.equal(
+      judge(role, answer(second, first)),
+      want,
+      `${role} ${second} + ${first} (reversed)`,
+    );
+  }
+  const none = {
+    resolveForEnforce: () => ({
+      inside: [],
+      anyLocal: false,
+      unlocal: null,
+      timedOut: false,
+      ms: 0,
+    }),
+  };
+  for (const role of ["ORCH", "REVIEW", "VERIFY", "PM"]) {
+    const r = checkRoleWrite({
+      role,
+      filePath: outside,
+      repoRoot: E_ROOT,
+      toolInput: {},
+      identity: none,
+    });
+    assert.equal(r.ok, false, role);
+    assert.ok(r.reason.includes("(unresolvable)"), r.reason);
+  }
+  for (const role of [undefined, "CODER"]) {
+    assert.equal(judge(role, none), "a", String(role));
+  }
+});
+
+test("(2a-14) KNOWN GAP (pinned, not a design): a `..` after a device prefix / UNC root that comes back to THIS PC's repo is read by path-identity as a local path outside the repo, so ORCH is still allowed for these four spellings (the old verdict was allow too) -- measured on the real machine: Node opens the real repo file. A follow-up that closes it must flip this cell", () => {
+  const rest = String.raw`Users\Administrator\Documents\HARNESSENGINEERING\scripts\check\x.mjs`;
+  const gap = [
+    `\\\\.\\UNC\\127.0.0.1\\C$\\..\\..\\localhost\\C$\\${rest}`,
+    `\\\\.\\UNC\\localhost\\C$\\..\\..\\localhost\\C$\\${rest}`,
+    `\\\\?\\C:\\..\\UNC\\localhost\\C$\\${rest}`,
+    `\\\\.\\C:\\..\\UNC\\localhost\\C$\\${rest}`,
+  ];
+  for (const raw of gap) {
+    assert.equal(normalizeToRepoRelative(raw, E_ROOT).insideRepo, false, raw);
+    const r = run2a("ORCH", raw);
+    assert.equal(r.ok, true, `${raw} -> ${r.reason}`);
+  }
+  // the neighbouring spelling WITH a colon is closed (rule B, non-canonical)
+  const closed = run2a("ORCH", `\\\\.\\C:\\..\\C:\\${rest}`);
+  assert.equal(closed.ok, false);
+  assert.ok(closed.reason.includes("(noncanonical:colon)"), closed.reason);
+});
+
+test("(2a-13) the refusal hint is the one the owner asked for (ruling 0620 section 1-4 no. 1): it names the long canonical path and the drive letter, in Korean and in English", () => {
+  assert.ok(ENFORCE_HINT.includes("긴 정식 경로"));
+  assert.ok(ENFORCE_HINT.includes("드라이브 문자"));
+  assert.ok(ENFORCE_HINT.includes("long canonical path"));
+  assert.ok(ENFORCE_HINT.includes("drive letter"));
 });
