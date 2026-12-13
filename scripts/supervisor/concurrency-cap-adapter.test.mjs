@@ -2256,7 +2256,8 @@ test("HYK-474 6R evidence [layers L10d + L10e · degenerate answers of the share
   const ref = "/data/통역/보내는함/ruling.md";
   const opts = (vfs) => ({ ...vfs, platform: "linux" });
   // 7R: 빈 글자열은 «절대 경로 꼴이 아님» 으로 좁히는 한 줄이 먼저 거부한다(6R 은 모듈의 빈 후보
-  // 목록 줄이 거부했다 -- 그 줄은 입력으로 닿을 수 없어 뺐다 · 결과는 같은 거부, 사유 줄만 다르다).
+  // 목록 줄이 거부했다 -- 7R 이 그 줄을 뺐고 8R 이 되살렸다 · 되살린 줄은 아래 8R 칸(L10f~h)이 주입으로
+  // 가른다 · 이 칸의 실제 입력은 여전히 좁히는 줄이 먼저 거부해 사유 줄이 NARROW_DETAIL 이다).
   const emptyRef = makeVirtualFs({ ...POSIX_TREE, "": "file" });
   const a = verifyRefUnderRoot("", "/data/통역", OUT, opts(emptyRef));
   assert.equal(a.ok, false);
@@ -2814,5 +2815,102 @@ test("HYK-474 7R evidence [narrowing line's partner · REAL tree]: a real outbox
       assert.equal(r.detail, NON_CANONICAL_DETAIL, ref);
     }
     assert.deepEqual(verifyRefUnderRoot(f, t.root, OUT), { ok: true });
+  });
+});
+
+// ===========================================================================
+// HYK-474 조각 B 8R (책임자 판정 2026-12-14 0520 §8-6 · 7R 검토 P2-1) -- «빈 후보 목록이면 공허하게 참».
+// 공용 모듈이 후보를 «하나도» 돌려주지 않으면(뿌리 쪽이든 근거 쪽이든) 후보 «전부 local» 도 «전부 stat 통과»
+// 도 «전부 뿌리 안» 도 공허하게 참이 되어 근거가 받아졌다(7R 이 빈 후보 거부 줄을 «죽은 층» 이라 뺀 자리).
+// 오늘의 공용 모듈은 비어 있지 않은 입력이면 원 글자를 늘 후보로 넣어 실제 입력으로는 닿지 않는다 -- 그래서
+// 이 칸들은 `io.resolveFn`(시험 주입 통로 1개)으로만 빈 후보를 만든다. 줄을 되살리는 까닭은 공용 모듈 API 가
+// 바뀔 때(HYK-512 강제 조각)의 fail-open 방지다. 기대값은 전부 손으로 적은 글자다(프로덕션 함수로 만들지 않는다).
+// ⚠️ 정직 한계: 실제 입력으로는 닿지 않는 줄이라 이 칸들은 «공용 모듈 API 가 바뀔 때만» 의미가 있다.
+// ===========================================================================
+import { resolveWriteTarget as sharedResolve } from "../check/path-identity.mjs";
+
+// 손으로 적은 거부 결과(status 는 기존 REF_OUTSIDE_ROOT · 새 이름 0).
+const noCandidateOnRoot = {
+  ok: false,
+  status: "REF_OUTSIDE_ROOT",
+  detail: "evidence root has no usable file identity (no candidate)",
+};
+const noCandidateOnRef = {
+  ok: false,
+  status: "REF_OUTSIDE_ROOT",
+  detail: "reason_ref has no usable file identity (no candidate)",
+};
+// 지정한 글자(들)에 대해서만 후보 0개를 돌려주고 그 밖은 공용 모듈 그대로인 주입 판정기.
+const emptyCandidatesFor =
+  (...emptied) =>
+  (p, opts) =>
+    emptied.includes(p) ? { candidates: [] } : sharedResolve(p, opts);
+
+test("HYK-474 8R evidence [control · io.resolveFn channel]: the SAME real input the three cells below inject empty candidates into is accepted without any injection, and with a pass-through resolveFn (so the channel itself refuses nothing)", () => {
+  withEvidenceTree((t) => {
+    for (const folders of [OUT, BOTH]) {
+      assert.deepEqual(verifyRefUnderRoot(t.outFile, t.root, folders), {
+        ok: true,
+      });
+      const asked = [];
+      const passThrough = (p, opts) => {
+        asked.push(p);
+        return sharedResolve(p, opts);
+      };
+      assert.deepEqual(
+        verifyRefUnderRoot(t.outFile, t.root, folders, {
+          resolveFn: passThrough,
+        }),
+        { ok: true },
+      );
+      // 뿌리 1번 · 근거 1번 -- 원 글자 그대로(공용 모듈에 넘기는 인자가 바뀌지 않았다).
+      assert.deepEqual(asked, [t.root, t.outFile]);
+    }
+    // 받는함 근거도 내림 집합에서 같은 모양으로 받는다(통제).
+    assert.deepEqual(
+      verifyRefUnderRoot(t.inFile, t.root, BOTH, {
+        resolveFn: emptyCandidatesFor("not-a-path-asked"),
+      }),
+      { ok: true },
+    );
+  });
+});
+
+test("HYK-474 8R evidence [layer L10f · empty candidate list on the REFERENCE side -- injected io.resolveFn over the REAL tree]: the shared module giving the evidence file zero candidates is refused (every check over an empty list is vacuously true), for the raising and the lowering folder sets", () => {
+  withEvidenceTree((t) => {
+    for (const folders of [OUT, BOTH]) {
+      assert.deepEqual(
+        verifyRefUnderRoot(t.outFile, t.root, folders, {
+          resolveFn: emptyCandidatesFor(t.outFile),
+        }),
+        noCandidateOnRef,
+      );
+    }
+  });
+});
+
+test("HYK-474 8R evidence [layer L10g · empty candidate list on the ROOT side -- injected io.resolveFn over the REAL tree]: the shared module giving the evidence root zero candidates is refused, for the raising and the lowering folder sets", () => {
+  withEvidenceTree((t) => {
+    for (const folders of [OUT, BOTH]) {
+      assert.deepEqual(
+        verifyRefUnderRoot(t.outFile, t.root, folders, {
+          resolveFn: emptyCandidatesFor(t.root),
+        }),
+        noCandidateOnRoot,
+      );
+    }
+  });
+});
+
+test("HYK-474 8R evidence [layer L10h · empty candidate lists on BOTH sides -- injected io.resolveFn over the REAL tree]: refused, and the root's reason is the one given (the root is judged first)", () => {
+  withEvidenceTree((t) => {
+    for (const folders of [OUT, BOTH]) {
+      assert.deepEqual(
+        verifyRefUnderRoot(t.outFile, t.root, folders, {
+          resolveFn: emptyCandidatesFor(t.root, t.outFile),
+        }),
+        noCandidateOnRoot,
+      );
+    }
   });
 });

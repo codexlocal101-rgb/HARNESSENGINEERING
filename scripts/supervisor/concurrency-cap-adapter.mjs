@@ -559,10 +559,13 @@ function judgeWithModule(refPath, root, io) {
   for (const key of ["statFn", "realpathFn", "platform", "clock"]) {
     if (io[key] !== undefined) opts[key] = io[key];
   }
+  // 시험 주입 통로 1개(8R · 판정 0520 §8-6): 공용 모듈이 «후보 0개» 를 돌려주는 경우는 실제 입력으로는
+  // 닿지 않아 주입으로만 만든다. 운영 호출자는 io 를 넘기지 않는다(그러면 공용 모듈 그대로).
+  const resolve = io.resolveFn ?? resolveWriteTarget;
   try {
     return {
-      rootCs: resolveWriteTarget(root, opts).candidates,
-      refCs: resolveWriteTarget(refPath, opts).candidates,
+      rootCs: resolve(root, opts).candidates,
+      refCs: resolve(refPath, opts).candidates,
     };
   } catch (err) {
     return {
@@ -574,12 +577,16 @@ function judgeWithModule(refPath, root, io) {
   }
 }
 
-// 후보 «전부» 가 local 이어야 한다(아니면 사유 줄 · 있으면 undefined). 후보가 «0개» 인 경우의
-// 줄은 없다: 모듈은 비어 있지 않은 입력이면 원 글자를 늘 후보로 넣고(candidateTexts) 빈 입력은
-// 위 좁히는 한 줄이 먼저 막는다 -- 입력으로 닿을 수 없는 줄은 «죽은 층» 이라 뺐다(6R 의 빈 후보
-// 줄 · 7R 에서 그 입력은 «절대 경로 아님» 으로 거부된다).
+// 후보 «전부» 가 local 이어야 한다(아니면 사유 줄 · 있으면 undefined). 후보가 «0개» 이면 사유 줄
+// `no candidate`: 빈 목록 위의 «전부 …» 검사는 모두 공허하게 참이라 이 줄이 없으면 근거가 받아진다
+// (statProblem · underRootExactly · rootIsItself 모두). 오늘의 모듈은 비어 있지 않은 입력이면 원 글자를
+// 늘 후보로 넣고(candidateTexts) 빈 입력은 위 좁히는 한 줄이 먼저 막아 실제 입력으로는 닿지 않는다 --
+// 7R 은 그래서 이 줄을 «죽은 층» 이라 뺐고, 8R 이 되살렸다(판정 0520 §8-6 · 7R 검토 P2-1: 공용 모듈
+// API 가 바뀔 때의 fail-open 방지 · 6R 판의 그 줄 그대로).
 function identityProblem(cs) {
-  return cs.map(unusableCandidate).find((s) => s !== null);
+  return cs.length === 0
+    ? "no candidate"
+    : cs.map(unusableCandidate).find((s) => s !== null);
 }
 
 // ⑶ ⑷ 정확 접두 + 첫 마디. canonical 은 모듈이 돌려준 «실제 경로» 다.
@@ -603,8 +610,9 @@ function underRootExactly(rootCs, refCs, folders, sep) {
 }
 
 // verifyRefUnderRoot(refPath, root, folders, io?) -> {ok:true} | {ok:false, status, detail}
-// io(시험 주입 · 운영 호출자는 안 넘긴다): {statFn, realpathFn, platform, clock} -- 공용 모듈에
-// 그대로 전달된다(같은 이름 · 같은 뜻).
+// io(시험 주입 · 운영 호출자는 안 넘긴다): {statFn, realpathFn, platform, clock, resolveFn} -- 앞 넷은
+// 공용 모듈에 그대로 전달된다(같은 이름 · 같은 뜻) · resolveFn 은 공용 모듈 `resolveWriteTarget` 자리에
+// 끼우는 시험용 판정기(없으면 공용 모듈).
 export function verifyRefUnderRoot(refPath, root, folders, io = {}) {
   const platform = io.platform ?? process.platform;
   // ★좁히는 줄(판정 0020 §2-1) -- 파일시스템을 보기 «전에» 입력 꼴로 거부한다(아래 inputProblem).
