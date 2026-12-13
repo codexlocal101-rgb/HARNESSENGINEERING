@@ -26,14 +26,28 @@
 //
 // Installed targets: this file is deliberately NOT copied to solo-full
 // targets (decision with values, install.mjs comment after the ambient-gate
-// block): on a target without prettier in node_modules it fails at import
-// (ERR_MODULE_NOT_FOUND -- red, not a skip), and install-net-closure.test.mjs
-// runs every installed test on exactly such a target with 0 failures
-// required. The installed enforce.yml is a verbatim copy of the file this
-// test already parses here. The closure test pins this decision.
+// block): on a target without prettier in node_modules it cannot load prettier
+// (red at load, not a skip), and install-net-closure.test.mjs runs every
+// installed test on exactly such a target with 0 failures required. The
+// installed enforce.yml is a verbatim copy of the file this test already
+// parses here. The closure test pins this decision.
+//
+// Loading prettier (measured, 2026-12-13): the canonical runner
+// (scripts/check/isolated-suite-runner.mjs, `npm test`, also CI) does not run
+// tests in the checkout but in a fresh `git clone` of it under the temp
+// folder, and that clone has NO node_modules -- a plain `import "prettier"`
+// was RED there (runner run 1, ERR_MODULE_NOT_FOUND). So loadPrettier() first
+// tries the normal import (works when run straight in a checkout), then
+// falls back to the node_modules of this clone's git `origin`, which the
+// runner's `git clone <root>` sets to the real checkout's path. HONEST LIMIT:
+// that fallback reads the origin checkout's installed tooling (not its state);
+// it works only while that checkout still has node_modules/prettier. If both
+// routes fail the test is RED with both reasons -- never a skip, never green.
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import {
+  mkdirSync,
   mkdtempSync,
   readdirSync,
   readFileSync,
@@ -42,12 +56,54 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
-import * as prettier from "prettier";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, "..", "..");
 const WORKFLOWS_DIR = path.join(REPO_ROOT, ".github", "workflows");
+
+// Imports prettier from `<root>/node_modules/prettier/index.mjs`.
+export async function importPrettierFrom(root) {
+  const entry = path.join(root, "node_modules", "prettier", "index.mjs");
+  return import(pathToFileURL(entry).href);
+}
+
+function gitOriginPath(repoRoot) {
+  try {
+    const origin = execFileSync(
+      "git",
+      ["-C", repoRoot, "remote", "get-url", "origin"],
+      { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] },
+    ).trim();
+    return path.isAbsolute(origin) ? origin : null;
+  } catch {
+    return null;
+  }
+}
+
+export async function loadPrettier(repoRoot = REPO_ROOT) {
+  let firstErr;
+  try {
+    return await import("prettier");
+  } catch (err) {
+    if (err?.code !== "ERR_MODULE_NOT_FOUND") throw err;
+    firstErr = err;
+  }
+  const origin = gitOriginPath(repoRoot);
+  let secondMessage = "no local-path git origin to look in";
+  if (origin !== null) {
+    try {
+      return await importPrettierFrom(origin);
+    } catch (err) {
+      secondMessage = `${origin}: ${err?.code ?? err?.message}`;
+    }
+  }
+  throw new Error(
+    `prettier cannot be loaded -- ${firstErr.message} ; origin fallback: ${secondMessage}`,
+  );
+}
+
+const prettier = await loadPrettier();
 
 // Returns null when `text` parses, else `{ line, column, message }`.
 // prettier's yaml parser throws a SyntaxError carrying `loc.start` (1-based
@@ -281,4 +337,35 @@ test("a blank (whitespace-only) workflow file is RED", async () => {
       [["empty.yml", "workflow file is blank"]],
     );
   });
+});
+
+// The runner-clone fallback (see "Loading prettier" above): the path logic is
+// proven here on a synthetic "origin" that holds a stub prettier; the real
+// chain (runner clone -> origin -> real node_modules) is what `npm test` and
+// CI exercise.
+test("importPrettierFrom: finds <root>/node_modules/prettier/index.mjs, and rejects when the root has none", async () => {
+  await withTempWorkflowDir({}, async (root) => {
+    const pkgDir = path.join(root, "node_modules", "prettier");
+    mkdirSync(pkgDir, { recursive: true });
+    writeFileSync(
+      path.join(pkgDir, "index.mjs"),
+      'export async function format() { return "stub-from-origin"; }\n',
+      "utf8",
+    );
+    const mod = await importPrettierFrom(root);
+    assert.equal(
+      await mod.format("a: 1", { parser: "yaml" }),
+      "stub-from-origin",
+    );
+    await assert.rejects(importPrettierFrom(path.join(root, "nowhere")), {
+      code: "ERR_MODULE_NOT_FOUND",
+    });
+  });
+});
+
+test("the prettier this file really uses is the real one: it throws a located SyntaxError for the B-2 shape (not a stub that formats anything)", async () => {
+  await assert.rejects(
+    prettier.format("steps:\n  - name: x (B-2: y)\n", { parser: "yaml" }),
+    (err) => err?.loc?.start?.line === 2,
+  );
 });

@@ -1200,7 +1200,7 @@ describe("HYK-209-ci-copylist-3: 워크플로 참조 폐쇄 -- 합성 대상 sol
     }
   });
 
-  test("workflow-yaml-parse.test.mjs is deliberately NOT installed (decision with values): not in the copy list, not on the target, and if it WERE put there by hand it is RED at import on a target without prettier -- not a skip", () => {
+  test("workflow-yaml-parse.test.mjs is deliberately NOT installed (decision with values): not in the copy list, not on the target, and if it WERE put there by hand it is RED at load on a target without prettier -- not a skip", () => {
     assert.ok(
       !ENFORCEMENT_CHECK_FILES.includes("workflow-yaml-parse.test.mjs"),
       "copying it needs a reasoned INSTALL_NET_CLOSURE_KNOWN_EXCEPTIONS entry (install-net-closure runs every installed test on a target without prettier); decide that on purpose, not by editing this list alone",

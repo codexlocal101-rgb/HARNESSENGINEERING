@@ -1304,8 +1304,9 @@ export const ENFORCEMENT_CHECK_FILES = [
   // HYK-368-install-gate-1: scripts/check/workflow-yaml-parse.test.mjs
   // (reads every .github/workflows/*.yml with prettier's yaml parser) is
   // DELIBERATELY NOT copied. Measured: installed on a synthetic target that
-  // has no node_modules it is RED at import (ERR_MODULE_NOT_FOUND 'prettier',
-  // not a skip), and install-net-closure.test.mjs runs every installed test
+  // has no node_modules it is RED at load ("prettier cannot be loaded" -- the
+  // ERR_MODULE_NOT_FOUND text is inside; not a skip), and
+  // install-net-closure.test.mjs runs every installed test
   // on exactly such a target with 0 failures required -- copying it would
   // need a reasoned INSTALL_NET_CLOSURE_KNOWN_EXCEPTIONS entry, i.e. a hole
   // in that net. The installed enforce.yml is a verbatim copy of the one this
