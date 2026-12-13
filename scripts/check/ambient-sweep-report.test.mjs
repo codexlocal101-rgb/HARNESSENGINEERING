@@ -23,12 +23,14 @@ import { reportAmbientSweep } from "./ambient-sweep-report.mjs";
 
 const HEAD = "a".repeat(40);
 const OTHER_HEAD = "b".repeat(40);
-// A skipped-cell name the REAL registry (scripts/check/ci-legit-skips.json,
-// entry settings-local-guard-47) covers by its `name_contains`, so a synthetic
-// log holding only this cell is "all registered" for the observer's verdict.
-// Hand-written literal, not read from the registry.
+// The FULL runtime name of one cell the REAL registry
+// (scripts/check/ci-legit-skips.json, entry control-room-dispatch-worker)
+// registers by its `name` -- the observer matches names EXACTLY (HYK-368
+// exact-match slice), so a synthetic log holding exactly this cell is "all
+// registered" for the observer's verdict. Hand-written literal (the whole test
+// name of seat-proof-wrapper-shape.test.mjs), not read from the registry.
 const REGISTERED_CELL =
-  "(47) real-repo regression guard: synthetic wiring cell";
+  "실물: 현재 관제실 dispatch-worker.ps1이 있으면 정본 지문과 일치(회귀 0); 없으면(CI) 사유와 함께 skip";
 
 function withMarkerDir(fn) {
   const dir = mkdtempSync(join(tmpdir(), "ambient-sweep-report-"));
@@ -218,7 +220,7 @@ test("HYK-368 결선: 성공 보고 + 등록 안 skip 만이면 보고 줄은 �
     );
     assert.ok(
       lines.includes(
-        `::notice title=ci-skip-observe registered::registered skipped cells (1):%0A[settings-local-guard-47] ${REGISTERED_CELL}`,
+        `::notice title=ci-skip-observe registered::registered skipped cells (1):%0A[control-room-dispatch-worker] ${REGISTERED_CELL}`,
       ),
       `observer notice missing: ${res.stdout}`,
     );

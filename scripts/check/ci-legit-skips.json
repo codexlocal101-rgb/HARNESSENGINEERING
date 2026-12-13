@@ -1,10 +1,10 @@
 {
   "version": 1,
-  "description": "HYK-368 slice 2 (gate). CI-legitimate skip registry, HAND-WRITTEN. A skipped test cell whose name contains an entry's `name_contains` is 'registered'; any other skipped cell in the CI runner log is reported as NOT registered by scripts/check/ci-skip-observe.mjs and turns that CI step red (::error, exit 1; the message names the cell and says to add one entry to this `entries` array). A registry entry that matched no skipped cell in a run is only a ::warning, never red. ONLY skips that the CI job structurally cannot avoid belong here: a Windows control-room path, a Windows-only drive letter, the git-untracked .claude/settings.local.json, a git hook installed into .git/hooks, a second real checkout, a CLI (codex / claude) the CI image does not install, an opt-in env var (HYK442_LIVE_CODER_MD_PATH), a Windows-only path spelling, a Windows-only file lock or scheduled-task launch. NEVER register a skip caused by an executor the job guarantees with a fail-closed step (pwsh, gitleaks, POSIX sh): such a skip means the job's own guarantee broke, so it must show up as NOT registered. Every entry carries `why_ci_cannot` (why the CI job structurally cannot provide the missing thing) and `recheck_when` (the change in the CI job that makes the entry wrong, so a human looks again). Adding an entry is a reviewed PR diff. HONEST LIMIT: entries 1-7 were seen at CI by name-count only (two CI runs: 7 registered, 0 unseen); entries 8-15 were matched to the CI notice names (codex doctor x3, claude doctor, B5) or derived from reading the test sources (ⓒ-live, N11 x2) -- the next CI run is their first value (`0 NOT registered` is the expectation; anything else must be reported, not registered by guess). Entries 16-25 (eight role-guard Windows-only path-spelling cells, the schedule-plan-core HYK-369 P1-3 cell, the install-net-closure ⓓ real-lock cell) were found NOT registered in the CI notice of PR 410 (names cut at 100 chars there; full names read from the sources) -- the CI run after this registration is their first value.",
+  "description": "HYK-368 slice 2 (gate). CI-legitimate skip registry, HAND-WRITTEN. A skipped test cell whose WHOLE name equals an entry's `name` (the cell's full runtime test name, character for character: no substring, no case folding, no trimming) is 'registered'; any other skipped cell in the CI runner log is reported as NOT registered by scripts/check/ci-skip-observe.mjs and turns that CI step red (::error, exit 1; the message names the cell and says to add one entry to this `entries` array). A registry entry that matched no skipped cell in a run is only a ::warning, never red. ONLY skips that the CI job structurally cannot avoid belong here: a Windows control-room path, a Windows-only drive letter, the git-untracked .claude/settings.local.json, a git hook installed into .git/hooks, a second real checkout, a CLI (codex / claude) the CI image does not install, an opt-in env var (HYK442_LIVE_CODER_MD_PATH), a Windows-only path spelling, a Windows-only file lock or scheduled-task launch. NEVER register a skip caused by an executor the job guarantees with a fail-closed step (pwsh, gitleaks, POSIX sh): such a skip means the job's own guarantee broke, so it must show up as NOT registered. Every entry carries `why_ci_cannot` (why the CI job structurally cannot provide the missing thing) and `recheck_when` (the change in the CI job that makes the entry wrong, so a human looks again). Adding an entry is a reviewed PR diff. HONEST LIMIT: entries 1-7 were seen at CI by name-count only (two CI runs: 7 registered, 0 unseen); entries 8-15 were matched to the CI notice names (codex doctor x3, claude doctor, B5) or derived from reading the test sources (ⓒ-live, N11 x2) -- the next CI run is their first value (`0 NOT registered` is the expectation; anything else must be reported, not registered by guess). Entries 16-25 (eight role-guard Windows-only path-spelling cells, the schedule-plan-core HYK-369 P1-3 cell, the install-net-closure ⓓ real-lock cell) were found NOT registered in the CI notice of PR 410 (names cut at 100 chars there; full names read from the sources) -- the CI run after this registration is their first value.",
   "entries": [
     {
       "id": "control-room-dispatch-worker",
-      "name_contains": "실물: 현재 관제실 dispatch-worker.ps1이 있으면",
+      "name": "실물: 현재 관제실 dispatch-worker.ps1이 있으면 정본 지문과 일치(회귀 0); 없으면(CI) 사유와 함께 skip",
       "file": "scripts/check/seat-proof-wrapper-shape.test.mjs",
       "reason": "The case compares the live control-room dispatch-worker.ps1 (a Windows path D:\\문서관리\\하네스-관제실\\ on the maintainer's machine) against the canonical fingerprint; the ubuntu CI runner has no such path.",
       "basis": "Structural: the path exists only on the maintainer's Windows machine and can never exist in a GitHub-hosted ubuntu checkout (enforce.yml HYK-365 3R comment: 'a Windows-only control-room script path').",
@@ -13,7 +13,7 @@
     },
     {
       "id": "settings-local-guard-47",
-      "name_contains": "(47) real-repo regression guard",
+      "name": "(47) real-repo regression guard: the actual enforcement-inventory.json + the actual repo .claude/settings.local.json agree (report-style-guard drift closed, HYK-160 라이더ⓐ)",
       "file": "scripts/check/selfcheck-inventory.test.mjs",
       "reason": "Needs the git-untracked .claude/settings.local.json of the real repo, which a CI checkout does not contain.",
       "basis": "Structural: .claude/settings.local.json is untracked by design, so a fresh actions/checkout never has it (enforce.yml HYK-365 3R comment: '2 checks on the untracked .claude/settings.local.json').",
@@ -22,7 +22,7 @@
     },
     {
       "id": "settings-local-guard-58",
-      "name_contains": "(58) real-repo regression guard",
+      "name": "(58) real-repo regression guard: EXPECTED_INJECTED_HOOKS all appear in the actual repo settings.local.json + user-level settings.json (both real files, additive check against live wiring)",
       "file": "scripts/check/selfcheck-inventory.test.mjs",
       "reason": "Needs the git-untracked .claude/settings.local.json plus the user-level settings.json of the real machine, which a CI runner does not have.",
       "basis": "Structural: same untracked file as (47) above; additionally reads a user-level settings file that only exists on a developer machine.",
@@ -31,7 +31,7 @@
     },
     {
       "id": "installed-hooks-existence",
-      "name_contains": "installed .git/hooks/* also exist with a sane size",
+      "name": "NC-1 install/measurement (environment-conditional): installed .git/hooks/* also exist with a sane size, when this checkout has them installed",
       "file": "scripts/check/nc-githook-install.test.mjs",
       "reason": "Checks the git hooks INSTALLED into this checkout's .git/hooks; a CI checkout has none installed.",
       "basis": "Structural by reading enforce.yml: no step installs hooks into the checkout's .git/hooks (the hook-sync-check smoke step installs into a mktemp dir only). Not yet measured on a real CI run.",
@@ -40,7 +40,7 @@
     },
     {
       "id": "installed-hooks-same-modules",
-      "name_contains": "the INSTALLED copies (when present) reference the same modules as the tracked mirror",
+      "name": "NC-1 install/measurement (environment-conditional): the INSTALLED copies (when present) reference the same modules as the tracked mirror",
       "file": "scripts/check/nc-githook-install.test.mjs",
       "reason": "Compares the installed .git/hooks copies with the tracked mirror; skipped when no hooks are installed.",
       "basis": "Structural by reading enforce.yml: same reason as installed-hooks-existence. Not yet measured on a real CI run.",
@@ -49,7 +49,7 @@
     },
     {
       "id": "installed-hooks-second-checkout",
-      "name_contains": "the same location-dependent mechanism reproduces against this machine's two REAL checkouts",
+      "name": "NC-1 install/measurement (additional, environment-conditional): the same location-dependent mechanism reproduces against this machine's two REAL checkouts -- corroborates, does not replace, the synthetic proof above",
       "file": "scripts/check/nc-githook-install.test.mjs",
       "reason": "Needs a second real checkout of the repo on the same machine plus installed hooks; a CI runner has exactly one checkout and no installed hooks.",
       "basis": "Structural: a GitHub-hosted job has a single checkout; additionally gated on installed hooks (skip-inventory-contract.test.mjs expectSkippedWhenHooksAbsent).",
@@ -58,7 +58,7 @@
     },
     {
       "id": "installed-precommit-gitleaks-copy",
-      "name_contains": "the INSTALLED pre-commit copy (when present) also documents the fail-open branch",
+      "name": "NC-1 gitleaks/measurement (environment-conditional): the INSTALLED pre-commit copy (when present) also documents the fail-open branch",
       "file": "scripts/check/nc-gitleaks.test.mjs",
       "reason": "Inspects the pre-commit hook INSTALLED into .git/hooks; a CI checkout has none installed. (This is the installed-copy case, not the gitleaks-executor cases, which are NOT registered.)",
       "basis": "Structural by reading enforce.yml: no step installs hooks into .git/hooks. The gitleaks executor itself is installed by a fail-closed step, so the three gitleaks attack/gap cases are deliberately absent from this registry. Not yet measured on a real CI run.",
@@ -67,7 +67,7 @@
     },
     {
       "id": "codex-doctor-baseline",
-      "name_contains": "`codex doctor --all` WITHOUT the extracted override reports startup update check as true",
+      "name": "★근본 행동: `codex doctor --all` WITHOUT the extracted override reports startup update check as true (baseline, before asserting the flip below)",
       "file": "scripts/check/control-room-patch-apply-hyk379-update-suppress-effect.test.mjs",
       "reason": "Runs a real `codex doctor --all`; skipped with SKIP_REASON when no `codex` executable is on PATH.",
       "basis": "Source :153 (test) and :141 (CODEX_SKIP_REASON 'expected on CI without codex installed'); seen at CI by name (ORCH-158 1302 notice, PR 406 run and master f02bd1c run); also reproduced locally with npm removed from PATH.",
@@ -76,7 +76,7 @@
     },
     {
       "id": "codex-doctor-override-flip",
-      "name_contains": "`codex doctor --all` WITH the exact override extracted from the applied fixture flips startup update check to false",
+      "name": "★근본 행동: `codex doctor --all` WITH the exact override extracted from the applied fixture flips startup update check to false",
       "file": "scripts/check/control-room-patch-apply-hyk379-update-suppress-effect.test.mjs",
       "reason": "Runs a real `codex doctor --all` with the extracted -c override; skipped with SKIP_REASON when no `codex` executable is on PATH.",
       "basis": "Source :162 and :141; seen at CI by name (ORCH-158 1302); reproduced locally.",
@@ -85,7 +85,7 @@
     },
     {
       "id": "codex-doctor-mangled-key",
-      "name_contains": "a mangled override key (typo) does NOT flip startup update check to false",
+      "name": "★되돌림 변이 (행동 축): a mangled override key (typo) does NOT flip startup update check to false -- proves the GREEN result above is not vacuous (any -c flag would not do)",
       "file": "scripts/check/control-room-patch-apply-hyk379-update-suppress-effect.test.mjs",
       "reason": "Runs a real `codex doctor --all` with a mangled override key (the mutation that proves the flip cell is not vacuous); skipped when no `codex` executable is on PATH.",
       "basis": "Source :177 and :141; seen at CI by name (ORCH-158 1302); reproduced locally.",
@@ -94,7 +94,7 @@
     },
     {
       "id": "claude-doctor-autoupdater",
-      "name_contains": "`claude doctor` with DISABLE_AUTOUPDATER=1",
+      "name": "★근본 행동: `claude doctor` with DISABLE_AUTOUPDATER=1 (the exact value the applied fixture sets) reports auto-updates disabled by that env var",
       "file": "scripts/check/control-room-patch-apply-hyk379-update-suppress-effect.test.mjs",
       "reason": "Runs a real `claude doctor` with DISABLE_AUTOUPDATER=1; skipped with SKIP_REASON when no `claude` executable is on PATH.",
       "basis": "Source :191 and :143 (CLAUDE_SKIP_REASON); seen at CI by name (ORCH-158 1302); reproduced locally.",
@@ -103,7 +103,7 @@
     },
     {
       "id": "derive-effect-b5-driveless",
-      "name_contains": "B5: ★fail-loud on a DRIVE-LESS worktree path",
+      "name": "B5: ★fail-loud on a DRIVE-LESS worktree path -- Join-Path throws 'Cannot find drive' (Linux CI shape, emulated on Windows with an unused drive letter found at runtime); the block must catch it on the launch arm, not crash",
       "file": "scripts/check/control-room-patch-apply-hyk378-derive-effect.test.mjs",
       "reason": "Emulates a drive-less worktree path with an unused Windows drive letter; on any non-Windows host the case skips with a reason (the drive-less shape is then the native condition).",
       "basis": "Source :334-:343 (`process.platform !== \"win32\"` -> t.skip 'drive letters exist only on Windows; the Linux CI itself is the real drive-less condition and B2's literal already exercises it there'); seen at CI by name (ORCH-158 1302).",
@@ -112,7 +112,7 @@
     },
     {
       "id": "hyk468-live-fixture",
-      "name_contains": "ⓒ-live 갇힌 실물(라이브 대조, HYK442_LIVE_CODER_MD_PATH 설정 시에만)",
+      "name": "ⓒ-live 갇힌 실물(라이브 대조, HYK442_LIVE_CODER_MD_PATH 설정 시에만): 동결 픽스처와 별개로 실제 라이브 파일도 여전히 같은 모양·같은 확정값인지 직접 확인한다",
       "file": "scripts/check/hyk468-2r-real-reader.test.mjs",
       "reason": "Live comparison against a real hyk442 coder.md on the maintainer's machine; it runs only when HYK442_LIVE_CODER_MD_PATH is set, otherwise skipped with an explicit reason. The frozen fixture case is the real check.",
       "basis": "Source :119-:132 (skip decided only by the env var's existence; HYK-476 rule 'live comparison = env gate + explicit skip'); seen in the local reproduction (ORCH-158 1302) and predicted by the 368 review P2-2; its CI notice name was not displayed (the old notice showed 5 names only).",
@@ -121,7 +121,7 @@
     },
     {
       "id": "hyk501-n11-launcher-dryrun-first",
-      "name_contains": "N11 (synthetic drive, Windows): the applied memory-gate dry-runs the launcher BEFORE measuring",
+      "name": "★N11 (synthetic drive, Windows): the applied memory-gate dry-runs the launcher BEFORE measuring; a non-zero launcher exit ends it with CLOSED_ENGINE_PROFILE_UNRESOLVED, no measurement step in the log, and only non-empty arguments were passed",
       "file": "scripts/check/control-room-patch-apply-hyk501-effect.test.mjs",
       "reason": "Synthetic drive of the applied memory-gate (state-file writing uses Get-CimInstance / Get-Counter); skipped with a reason when the platform is not win32 (gateSyntheticSkip).",
       "basis": "Source :779-:792 (gateSyntheticSkip: process.platform !== \"win32\" -> t.skip(NOT_WINDOWS_SKIP_REASON), reason at :60-:61) and the test at :794; derived from reading the source -- its CI notice name was not displayed (the old notice showed 5 names only), so the first CI run with the new notice is its first value.",
@@ -130,7 +130,7 @@
     },
     {
       "id": "hyk501-n11-explicit-overrides",
-      "name_contains": "N11 (synthetic drive, Windows): explicit -Model/-Effort/-Engine reach the launcher dry-run",
+      "name": "N11 (synthetic drive, Windows): explicit -Model/-Effort/-Engine reach the launcher dry-run; nothing explicit means nothing passed",
       "file": "scripts/check/control-room-patch-apply-hyk501-effect.test.mjs",
       "reason": "Same synthetic Windows drive of the applied memory-gate as hyk501-n11-launcher-dryrun-first; skipped with a reason when the platform is not win32.",
       "basis": "Source :811 (test) calling gateSyntheticSkip at :812; derived from reading the source -- first CI value comes with the new notice.",
@@ -139,7 +139,7 @@
     },
     {
       "id": "role-guard-win-only-51",
-      "name_contains": "(51-win) CLI: the cap file spelled the Windows-only ways",
+      "name": "(51-win) CLI: the cap file spelled the Windows-only ways (long-prefix, device-prefix, local UNC, 8.3 root, 8.3 leaf) -> exit 2 with the SAME-FILE reason (Windows only; on Linux/macOS (51) runs the substitute inputs)",
       "file": "scripts/check/role-guard.test.mjs",
       "reason": "Declared skip off Windows: declareWinOnlySkip registers the cell with test(name, { skip: WIN_ONLY_REASON }) when IS_WIN is false; the cell's whole meaning is five Windows-only spellings of the cap file (long prefix, device prefix, local UNC, 8.3 root, 8.3 leaf).",
       "basis": "Source :1145-:1147 (the declareWinOnlySkip call), :908-:910 (declareWinOnlySkip), :886-:888 (IS_WIN), :896-:897 (WIN_ONLY_REASON); production role-guard.mjs :112-:116 (peelPathAlias returns the path unchanged when process.platform !== \"win32\": 'These are Windows spellings; elsewhere they are ordinary file names'). Seen by name in the CI notice of PR 410 (check-run 150395702658, name cut at 100 chars); reproduced locally with ROLE_GUARD_TEST_FORCE_NON_WIN=1 (8 skipped cells).",
@@ -148,7 +148,7 @@
     },
     {
       "id": "role-guard-win-only-52",
-      "name_contains": "(52-win) CLI: known role ORCH + the Windows-only spellings",
+      "name": "(52-win) CLI: known role ORCH + the Windows-only spellings stays exactly as before (Windows only; on Linux/macOS (52) runs the substitute inputs)",
       "file": "scripts/check/role-guard.test.mjs",
       "reason": "Declared skip off Windows (declareWinOnlySkip): known role ORCH combined with the same Windows-only cap-file spellings as (51-win).",
       "basis": "Source :1148-:1150 (the declareWinOnlySkip call), :908-:910, :886-:888, :896-:897; production role-guard.mjs :112-:116. Seen by name in the CI notice of PR 410 (name cut at 100 chars); reproduced locally with ROLE_GUARD_TEST_FORCE_NON_WIN=1.",
@@ -157,7 +157,7 @@
     },
     {
       "id": "role-guard-win-only-53",
-      "name_contains": "(53) unit: further spellings of the same local file",
+      "name": "(53) unit: further spellings of the same local file (\\\\?\\UNC\\localhost, loopback IP, own host name, forward slashes, \\??\\, lower-case drive and share) are the cap file too",
       "file": "scripts/check/role-guard.test.mjs",
       "reason": "Cell body starts with `if (skipOffWindows(t)) return;`, which calls t.skip(WIN_ONLY_REASON) off Windows; the spellings are \\\\?\\UNC\\localhost, loopback IP, own host name, forward slashes, \\??\\, lower-case drive and share.",
       "basis": "Source :1152-:1153 (test + skipOffWindows(t)), :901-:905 (skipOffWindows), :1159-:1170 (the form list is [] off Windows), :1186 (forms.length is IS_WIN ? 8 : 0); production role-guard.mjs :112-:116. Seen by name in the CI notice of PR 410 (name cut at 100 chars); reproduced locally with ROLE_GUARD_TEST_FORCE_NON_WIN=1.",
@@ -166,7 +166,7 @@
     },
     {
       "id": "role-guard-win-only-58",
-      "name_contains": "(58) fail closed, forms that cannot be mapped to a local path",
+      "name": "(58) fail closed, forms that cannot be mapped to a local path are judged by name: cap file name or an 8.3-looking segment -> denied; ordinary names -> allowed",
       "file": "scripts/check/role-guard.test.mjs",
       "reason": "Cell body starts with `if (skipOffWindows(t)) return;`; the six forms that cannot be mapped to a local path (remote UNC, \\\\?\\UNC remote, Volume{GUID}, local share not a drive share, drive-relative C:x) only exist as Windows spellings.",
       "basis": "Source :1357-:1358, :1360-:1369 (denied list is [] off Windows), :1377 (denied.length is IS_WIN ? 6 : 0); production role-guard.mjs :112-:116 (`unmappable` is only ever set on win32) and :143-:154 (mayBeCapByName). Seen by name in the CI notice of PR 410 (name cut at 100 chars); reproduced locally with ROLE_GUARD_TEST_FORCE_NON_WIN=1.",
@@ -175,7 +175,7 @@
     },
     {
       "id": "role-guard-win-only-59",
-      "name_contains": "(59) CLI + identity: every spelling the review 1R reproduced",
+      "name": "(59) CLI + identity: every spelling the review 1R reproduced (and its 'another file' look-alikes) -> blocked / not blocked as the OS says, for unset / unknown roles; ORCH unchanged",
       "file": "scripts/check/role-guard.test.mjs",
       "reason": "Cell body starts with `if (skipOffWindows(t)) return;`; reviewRows() returns empty row lists off Windows (r1 has 12 rows only on Windows).",
       "basis": "Source :1833-:1834, :1463-:1465 (reviewRows returns [] lists when !IS_WIN), :1837 (r1.length is IS_WIN ? 12 : 0); the rows need a Windows volume GUID (mountvol, :1393-:1401) and 8.3 short names (cmd `%~sI`, :914-:921). Seen by name in the CI notice of PR 410 (name cut at 100 chars); reproduced locally with ROLE_GUARD_TEST_FORCE_NON_WIN=1.",
@@ -184,7 +184,7 @@
     },
     {
       "id": "role-guard-win-only-60",
-      "name_contains": "(60) CLI + identity: every spelling the review 2R table reproduced",
+      "name": "(60) CLI + identity: every spelling the review 2R table reproduced (N1..N14, L8, C0) -> blocked for unset / unknown roles; ORCH unchanged",
       "file": "scripts/check/role-guard.test.mjs",
       "reason": "Cell body starts with `if (skipOffWindows(t)) return;`; reviewRows() returns empty row lists off Windows (r2cap has 15 rows only on Windows).",
       "basis": "Source :1842-:1843, :1463-:1465, :1846 (r2cap.length is IS_WIN ? 15 : 0). Seen by name in the CI notice of PR 410 (name cut at 100 chars); reproduced locally with ROLE_GUARD_TEST_FORCE_NON_WIN=1.",
@@ -193,7 +193,7 @@
     },
     {
       "id": "role-guard-win-only-61",
-      "name_contains": "(61) CLI + identity: the review-2R reject",
+      "name": "(61) CLI + identity: the review-2R reject — device prefix + trailing dot / space / '..' and the Volume{GUID} forms reach the REAL cap file and are blocked for unset / unknown roles; ORCH unchanged",
       "file": "scripts/check/role-guard.test.mjs",
       "reason": "Cell body starts with `if (skipOffWindows(t)) return;`; reviewRows() returns empty row lists off Windows (r2dev has 12 rows only on Windows: device prefix + trailing dot / space / '..' and Volume{GUID} forms).",
       "basis": "Source :1851-:1852, :1463-:1465, :1855 (r2dev.length is IS_WIN ? 12 : 0). Seen by name in the CI notice of PR 410 (name cut at 100 chars); reproduced locally with ROLE_GUARD_TEST_FORCE_NON_WIN=1.",
@@ -202,7 +202,7 @@
     },
     {
       "id": "role-guard-win-only-62",
-      "name_contains": "(62) CLI + identity: what the review called 'another file'",
+      "name": "(62) CLI + identity: what the review called 'another file' (trailing dot under \\\\?\\ or UNC, a non-existent folder) is not the cap file and stays allowed; the cap content is untouched by this check",
       "file": "scripts/check/role-guard.test.mjs",
       "reason": "Cell body starts with `if (skipOffWindows(t)) return;`; reviewRows() returns empty row lists off Windows (r2ctl has 4 control rows only on Windows: the look-alikes that must stay allowed).",
       "basis": "Source :1860-:1861, :1463-:1465, :1864 (r2ctl.length is IS_WIN ? 4 : 0). Seen by name in the CI notice of PR 410 (name cut at 100 chars); reproduced locally with ROLE_GUARD_TEST_FORCE_NON_WIN=1.",
@@ -211,7 +211,7 @@
     },
     {
       "id": "schedule-plan-conhost-exec",
-      "name_contains": "HYK-369 P1-3: buildSchedulePlan이 실제로 만드는 plan.commandLine 문자열 그대로 돌리면",
+      "name": "HYK-369 P1-3: buildSchedulePlan이 실제로 만드는 plan.commandLine 문자열 그대로 돌리면 watch.log/last-run.json이 생긴다 -- admission 세 변수가 떠 있어도 같은 결과(1/1)",
       "file": "scripts/supervisor/schedule-plan-core.test.mjs",
       "reason": "The cell runs the real plan.commandLine (a conhost.exe --headless command, the shape a Windows scheduled task executes) through PowerShell Start-Process; skipped with a reason when process.platform !== \"win32\".",
       "basis": "Source :334-:340 (test + `skip: process.platform !== \"win32\" && \"Windows 전용(schtasks/conhost) -- ...\"`), :393-:399 (PowerShell Start-Process of conhost.exe). Seen by name in the CI notice of PR 410 (name cut at 100 chars).",
@@ -220,7 +220,7 @@
     },
     {
       "id": "install-net-closure-real-lock",
-      "name_contains": "install-net-closure ⓓ (Windows only)",
+      "name": "install-net-closure ⓓ (Windows only): removeSyntheticTarget's real rmSync call rides out a real, transient open-handle Windows file lock",
       "file": "templates/harness-init/install-net-closure.test.mjs",
       "reason": "The cell holds a real open handle with FileShare.None (a pwsh child) and checks that the real rmSync retry loop rides it out; skipped with a reason when process.platform !== \"win32\".",
       "basis": "Source :1824-:1831 (test + the skip condition and its Korean reason: an open fd does not block unlink on Linux/macOS), :1812-:1822 (holdRealWindowsFileLock, [System.IO.File]::Open(..., 'None')). Seen by name in the CI notice of PR 410 (name cut at 100 chars). The retry logic itself is covered on every platform by the injected-rmSync cells (cleanup ⓒ) of the same file.",

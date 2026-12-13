@@ -57,8 +57,11 @@
 // differs turns the CI step red (the CI run of the slice-2 change is its first
 // measurement). (2) A test that silently `return`s instead of skipping is
 // invisible to any log reader. (3) A skip name carries no file path: the
-// registry matches by a literal substring of the cell name, so one registered
-// substring also covers any other cell whose name contains it. (4) The registry
+// registry matches by EXACT name (the whole skip name equals the whole `name`),
+// so a cell is covered only by an entry that spells its name out in full; WHICH
+// FILE a registered name belongs to is NOT read from the log -- a static test
+// (ci-skip-observe.test.mjs) checks that each registered name is a literal test
+// name in its own `file` and in no other test file. (4) The registry
 // is hand-written from reading the sources and holds 25 entries: entries 1-7
 // were counted at two real CI runs, entries 8-15 matched by name to CI notices
 // or derived from the sources, entries 16-25 found NOT registered in one CI
@@ -131,9 +134,16 @@ function isNonEmptyString(v) {
 function isValidEntry(e) {
   return (
     Boolean(e) &&
-    ["id", "name_contains", "reason", "basis"].every((k) =>
-      isNonEmptyString(e[k]),
-    )
+    ["id", "name", "reason", "basis"].every((k) => isNonEmptyString(e[k]))
+  );
+}
+
+// An entry that still carries the retired substring key `name_contains` and has
+// no `name` is told so by name (HYK-368 exact-match slice): the same red path
+// as any other invalid entry, with a reason that says what to rename.
+function isOldKeyOnlyEntry(e) {
+  return (
+    Boolean(e) && Object.hasOwn(e, "name_contains") && !isNonEmptyString(e.name)
   );
 }
 
@@ -141,8 +151,11 @@ function isValidEntry(e) {
 function findEntryError(entries) {
   const seen = new Set();
   for (const [i, e] of entries.entries()) {
+    if (isOldKeyOnlyEntry(e)) {
+      return `entry #${i} still uses the retired key \`name_contains\` (substring match): rename it to \`name\` and give the cell's FULL test name`;
+    }
     if (!isValidEntry(e)) {
-      return `entry #${i} needs non-empty id / name_contains / reason / basis`;
+      return `entry #${i} needs non-empty id / name / reason / basis`;
     }
     if (seen.has(e.id)) return `duplicate id ${e.id}`;
     seen.add(e.id);
@@ -192,7 +205,7 @@ const error = (subtitle, body) => annotation("error", subtitle, body);
 const REGISTRY_REL_PATH = "scripts/check/ci-legit-skips.json";
 const LOG_WHERE =
   "red on purpose: without the runner log this step cannot tell which test cells were skipped. Look at the 'check test suites' step above: the runner writes .harness/full-runner-<N>.log inside the checkout (no log = the runner did not start or died early)";
-const REGISTRY_WHERE = `red on purpose: without a readable registry this step cannot tell which skips are legitimate. Open ${REGISTRY_REL_PATH}: it needs a top-level "entries" array, every entry a non-empty id / name_contains / reason / basis, and unique ids`;
+const REGISTRY_WHERE = `red on purpose: without a readable registry this step cannot tell which skips are legitimate. Open ${REGISTRY_REL_PATH}: it needs a top-level "entries" array, every entry a non-empty id / name / reason / basis, and unique ids`;
 const INTERNAL_WHERE =
   "red on purpose: the skip observer itself failed. Re-run the job; if it repeats, run `node scripts/check/ci-skip-observe.mjs .harness` in the same checkout";
 const CROSS_CHECK_WHERE =
@@ -288,7 +301,7 @@ function unregisteredError(unregistered) {
         MAX_UNREGISTERED_SHOWN,
         "NOT-registered",
       ),
-      'Entry shape (copy an existing entry of that file): {"id": "<unique-short-id>", "name_contains": "<a literal part of the cell name above>", "file": "<test file path>", "reason": "...", "basis": "...", "why_ci_cannot": "...", "recheck_when": "..."}',
+      'Entry shape (copy an existing entry of that file): {"id": "<unique-short-id>", "name": "<the FULL cell name above, character for character>", "file": "<test file path>", "reason": "...", "basis": "...", "why_ci_cannot": "...", "recheck_when": "..."}',
       "Register ONLY a skip the CI job structurally cannot avoid. A skip caused by pwsh, gitleaks or POSIX sh missing is NOT registrable: the job guarantees those, so such a skip means the job itself broke -- fix the job.",
     ].join("\n"),
   );
@@ -313,7 +326,9 @@ function classifySkips(skips, entries) {
   const unregistered = [];
   const matchedIds = new Set();
   for (const skip of skips) {
-    const hit = entries.find((e) => skip.name.includes(e.name_contains));
+    // EXACT match: the whole skip name equals the whole registered `name`
+    // (no substring, no case folding, no trimming).
+    const hit = entries.find((e) => skip.name === e.name);
     if (hit) {
       registered.push({ ...skip, id: hit.id });
       matchedIds.add(hit.id);
