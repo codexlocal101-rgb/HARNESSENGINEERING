@@ -984,6 +984,21 @@
       "owner": "ORCH",
       "claude_only": false,
       "self_registration_note": "HYK-402-seat-bind-s3-2 self-registration (OBSERVER convention, same as judge-root-guard). Honesty: install_targets is EMPTY on purpose -- this round writes NO live control-room file; the patch goes live only after merge + the ORCH applies it, and the marker file is never created by this round. UNDECIDABLE and ERROR (registry empty, pane registered after delivery, hand-launched unregistered seat, CLI missing, 20 s timeout) are recorded, not blocked; the live block discards the CLI exit code (Start-Job) so the signal is one stdout JSON field; the marker is writable by the ORCH; a worker that calls `orca orchestration dispatch` directly bypasses the dispatcher; the correction-key skip rule stays an aggregate-only rule; the exit number 13 is a candidate not checked against the control-room exit-code ledger; the known-gaps entry is left to the ORCH after PR 403 merges."
+    },
+    {
+      "id": "abs-path-literal-guard",
+      "substrate": "manual",
+      "script": "scripts/check/abs-path-literal-guard.mjs",
+      "test": "scripts/check/abs-path-literal-guard.test.mjs",
+      "install_targets": [],
+      "expected_bad": "n/a -- this is a REPORT-ONLY observer (shadow), not a gate, in this slice. `node scripts/check/abs-path-literal-guard.mjs --mode ci --base-sha <sha> --report-only` (or `--mode staged`, `--mode full`) scans *.mjs/*.cjs/*.js for absolute-path literals that point outside the repository (C:\\Users, C:/Users, orca/workspaces, /Users/ -- backslash x1, x2 and slash spellings) and prints one `::warning file=..,line=..::` per finding plus ONE `::notice::` summary; it exits 0 BY ITSELF (also on an internal error, which becomes a `::warning`), so the CI job result is unchanged. Findings: V1 = a literal used directly in a node:fs / node:child_process call argument or as a `cwd:` value; V2 = a `const X = <literal>` that flows into such a call or `cwd:` later in the same file (the HYK-476 incident shape); V3 = a literal that flows nowhere (counted only); V4 = a literal in a comment (ignored). Without `--report-only` any V1/V2/invalid-marker finding exits 1 (the slot HYK-476 B-2 will use; not wired anywhere yet).",
+      "expected_good": "n/a -- a changed set with no such literal, or every V1/V2 covered by a well-formed `// abs-path-ok(<kind>): <reason of at least 10 characters>` marker on the same or the previous line (kind = synthetic | frozen-fixture | env-gated | production-default) -> no warning for it. An empty reason, a too-short reason or an unknown kind is itself a finding; a well-formed marker with no literal beside it is a stale-marker warning.",
+      "failure_exit": null,
+      "uncertain_exit": null,
+      "owner": "ORCH",
+      "claude_only": false,
+      "self_registration_note": "HYK-476-abs-guard-ab1-1 self-registration (OBSERVER / shadow convention, same as ci-skip-observe and ci-fail-annotate). Slice A + B-1 of HYK-476 (owner ruling 0520 section 1): the guard core + synthetic tests + one report-only CI step; B-2 (red) and B-3 (pre-commit) are later slices. Honesty: single-file, text-level analysis -- a path handed to another module, built from an env var / os.homedir(), or touched inside a called helper is not seen (the one production line the design doc left, scripts/supervisor/partial-count-report.mjs, is of that kind and is counted as V3); name collisions can give a false V2; the workflow step cannot be run locally (first real CI run = first measurement) and CI pins Node 20 while the tests here ran on a newer Node. The guard's own source and test are excluded (exact two paths). Gap number 117. See docs/enforcement-known-gaps.md gap#117.",
+      "invocation_note": "Called by `.github/workflows/enforce.yml` step 'abs-path-literal-guard -- ... (report-only, HYK-476 ...)' right after the live-harness-scratch-guard step: one `--mode ci` run on the PR's changed files and one `--mode full` run for the repository-wide count. No `continue-on-error`, no `|| true`: the script itself exits 0. Not hook-installed (hooks/pre-commit is B-3)."
     }
   ]
 }
