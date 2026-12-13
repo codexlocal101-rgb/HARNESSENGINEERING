@@ -183,7 +183,7 @@ export function ensureSafetyKeys(configSettingsPath) {
   if (changed) {
     try {
       writeFileSync(
-        // abs-path-ok(production-default): same settings.json path as the existsSync check above (CLI --config-dir || DEFAULT_CONFIG_DIR) -- the live worker config is written ON PURPOSE, only when a safety key differs
+        // abs-path-ok(production-default): same settings.json path as the existsSync check above (CLI --config-dir ?? DEFAULT_CONFIG_DIR) -- the live worker config is written ON PURPOSE, only when a safety key differs
         configSettingsPath,
         JSON.stringify(settings, null, 2) + "\n",
         "utf8",
