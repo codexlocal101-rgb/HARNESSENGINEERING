@@ -800,10 +800,53 @@ function cleanupFolder(label) {
   return dir;
 }
 
+// HYK-513-seat-hook-prep-2: the age rule now also asks "is the name's PID a
+// running process?". Fixed numbers like 111 / 222 can be live PIDs on another
+// machine (a Linux CI box has low live PIDs), so the stale files below carry
+// PIDs picked at run time:
+//   live PID = this test process's own pid (it is blocked in spawnSync while the
+//              CLI child runs, so it is certainly running during the call);
+//   dead PID = the pid of a child that has just exited (checked not running
+//              right before use; PIDs are not handed out again within milliseconds
+//              in practice -- that "in practice" is the residual risk, see the
+//              result file).
+// This helper is a hand-written precondition check, not the production function.
+function runningNow(pid) {
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err?.code === "EPERM";
+  }
+}
+
+function deadPid(avoid = []) {
+  for (let i = 0; i < 20; i += 1) {
+    const r = spawnSync(
+      process.execPath,
+      ["-e", "process.stdout.write(String(process.pid))"],
+      { encoding: "utf8", timeout: 30000 },
+    );
+    const pid = Number(r.stdout);
+    if (
+      Number.isSafeInteger(pid) &&
+      pid > 0 &&
+      pid !== process.pid &&
+      !avoid.includes(pid) &&
+      !runningNow(pid)
+    ) {
+      return pid;
+    }
+  }
+  throw new Error("could not obtain a dead pid");
+}
+
 test("cleanup: stale <Role>-<digits>.json files are deleted; every other name, kind and folder is untouched", () => {
   const dir = cleanupFolder("main");
-  plantFile(dir, "CODER-111.json", 30); // stale, exact name form -> deleted
-  plantFile(dir, "REVIEW-222.json", 15); // stale -> deleted
+  const dead1 = deadPid();
+  const dead2 = deadPid([dead1]);
+  plantFile(dir, `CODER-${dead1}.json`, 30); // stale, exact name form, dead PID -> deleted
+  plantFile(dir, `REVIEW-${dead2}.json`, 15); // stale, dead PID -> deleted
   plantFile(dir, "VERIFY-333.json", 13); // 13 days: younger than the cap -> kept
   plantFile(dir, "PM-444.json", 0); // fresh -> kept
   plantFile(dir, "ORCH-555.json", 60); // role not in the seat list -> kept
@@ -939,8 +982,15 @@ test("pruneStaleSeatSettings: the 14-day boundary is exclusive (injected clock, 
   const written = path.join(dir, "PM-2.json");
   writeFileSync(written, "{}\n");
   // exactly 14 days old -> kept ; one millisecond more -> deleted
+  // (the third argument stands in for the PID check: "every PID is dead", so
+  // this cell measures the AGE boundary only -- name PID 1 is a live init on Linux)
+  const allDead = () => false;
   assert.equal(
-    m.pruneStaleSeatSettings(written, t * 1000 + m.SEAT_SETTINGS_MAX_AGE_MS),
+    m.pruneStaleSeatSettings(
+      written,
+      t * 1000 + m.SEAT_SETTINGS_MAX_AGE_MS,
+      allDead,
+    ),
     0,
   );
   assert.equal(existsSync(old), true);
@@ -948,6 +998,7 @@ test("pruneStaleSeatSettings: the 14-day boundary is exclusive (injected clock, 
     m.pruneStaleSeatSettings(
       written,
       t * 1000 + m.SEAT_SETTINGS_MAX_AGE_MS + 1,
+      allDead,
     ),
     1,
   );
@@ -965,6 +1016,105 @@ test("pruneStaleSeatSettings: the 14-day boundary is exclusive (injected clock, 
     m.pruneStaleSeatSettings(path.join(dir, "no-such", "CODER-3.json")),
     0,
   );
+});
+
+// ------- HYK-513-seat-hook-prep-2: age cleanup skips a name whose PID is alive
+
+test("cleanup (real CLI, real PIDs): a running seat keeps its file however old; only a dead one's old file goes", () => {
+  const dir = cleanupFolder("liveness");
+  const live = process.pid; // this process is alive during the call below
+  const dead = deadPid();
+  const dead2 = deadPid([dead]);
+  const dead3 = deadPid([dead, dead2]);
+  plantFile(dir, `CODER-${live}.json`, 30); // live PID, 30 days -> KEPT (P1-1)
+  plantFile(dir, `REVIEW-${dead}.json`, 30); // dead PID, 30 days -> deleted
+  plantFile(dir, `VERIFY-${live}.json`, 1); // live PID, 1 day -> kept
+  plantFile(dir, `PM-${dead2}.json`, 1); // dead PID, 1 day -> kept (younger than 14 days)
+  plantFile(dir, `ORCH-${dead3}.json`, 30); // dead PID but name form outside -> untouched
+  plantFile(dir, `CODER-0.json`, 30); // PID 0 = not a usable pid -> check cannot tell -> kept
+  plantFile(dir, "PM-99999999999999999999.json", 30); // beyond a safe integer -> cannot tell -> kept
+  const out = path.join(dir, "CODER-999999.json");
+  const r = runCli(
+    cliArgs({ role: "CODER", engine: "claude", mode: "shadow", out }),
+  );
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stderr, "");
+  assert.equal(
+    r.stdout.trimEnd().split("\n")[1],
+    "worker-seat-settings: pruned 1 stale seat settings file(s) (older than 14 days)",
+  );
+  assert.deepEqual(
+    readdirSync(dir).sort(),
+    [
+      "CODER-0.json",
+      `CODER-${live}.json`,
+      "CODER-999999.json",
+      `ORCH-${dead3}.json`,
+      `PM-${dead2}.json`,
+      "PM-99999999999999999999.json",
+      `VERIFY-${live}.json`,
+    ].sort(),
+  );
+});
+
+test("pruneStaleSeatSettings: the PID check runs on old files only, gets the number from the name, and an error keeps the file", async () => {
+  const m = await import("./worker-seat-settings.mjs");
+  const dir = cleanupFolder("injected");
+  const NOW = 1_700_000_000_000;
+  const t = NOW / 1000;
+  const plant = (name, ageDays) => {
+    const f = path.join(dir, name);
+    writeFileSync(f, "{}\n");
+    utimesSync(f, t - ageDays * DAY_S, t - ageDays * DAY_S);
+    return f;
+  };
+  const written = plant("PM-5.json", 0);
+  const oldAlive = plant("CODER-4242.json", 30);
+  const oldDead = plant("REVIEW-4243.json", 30);
+  const oldThrows = plant("VERIFY-4244.json", 30);
+  const young = plant("CODER-4245.json", 1);
+  const asked = [];
+  const isAlive = (pid) => {
+    asked.push(pid);
+    if (pid === 4242) return true;
+    if (pid === 4243) return false;
+    throw new Error("cannot tell");
+  };
+  assert.equal(m.pruneStaleSeatSettings(written, NOW, isAlive), 1);
+  assert.deepEqual(asked.sort(), [4242, 4243, 4244]); // young file: never asked
+  assert.equal(existsSync(oldAlive), true); // alive -> kept
+  assert.equal(existsSync(oldDead), false); // dead -> deleted
+  assert.equal(existsSync(oldThrows), true); // error -> kept (safe side)
+  assert.equal(existsSync(young), true);
+  assert.equal(existsSync(written), true);
+});
+
+test("isPidAlive: ESRCH = not running, EPERM = running (not ours), anything else or an unusable PID = throws", async () => {
+  const m = await import("./worker-seat-settings.mjs");
+  const killing = (code) => () => {
+    throw Object.assign(new Error(code), { code });
+  };
+  assert.equal(
+    m.isPidAlive(77, () => {}),
+    true,
+  ); // signal 0 delivered -> running
+  assert.equal(m.isPidAlive(77, killing("ESRCH")), false);
+  assert.equal(m.isPidAlive(77, killing("EPERM")), true);
+  assert.throws(() => m.isPidAlive(77, killing("EINVAL")), /EINVAL/);
+  for (const bad of [0, -1, 1.5, Number.NaN, 1e20]) {
+    let called = false;
+    assert.throws(
+      () =>
+        m.isPidAlive(bad, () => {
+          called = true;
+        }),
+      /not a usable pid/,
+    );
+    assert.equal(called, false, `${bad}: the system is not even asked`);
+  }
+  // the real check on real processes: this process runs, a finished child does not
+  assert.equal(m.isPidAlive(process.pid), true);
+  assert.equal(m.isPidAlive(deadPid()), false);
 });
 
 // -------------- HYK-513-seat-hook-prep-1: the patch document's unit blocks
@@ -1207,4 +1357,91 @@ test("patch units: a revert document with one line missing does NOT give the ori
   // the anchor of the revert unit no longer matches the applied text -> refused
   assert.notEqual(revert.status, 0);
   assert.match(revert.stderr, /ANCHOR_NOT_FOUND/);
+});
+
+// ------------- HYK-513-seat-hook-prep-2: seat close deletes the seat's own file
+
+test("patch units: the claude line deletes ONLY its own seat's settings file in a finally (main rule, review P1-1)", () => {
+  for (const eol of ["\n", "\r\n"]) {
+    const { applied } = applyThenRevert(eol);
+    const lines = readFileSync(applied, "utf8").split(eol);
+    const b = lines.findIndex((l) =>
+      l.includes("# >>> HYK-513 seat hooks (shadow) claude-line begin"),
+    );
+    const e = lines.findIndex((l) =>
+      l.includes("# <<< HYK-513 seat hooks (shadow) claude-line end"),
+    );
+    assert.ok(b >= 0 && e > b, "claude-line markers");
+    const region = lines.slice(b, e + 1);
+    // order, written by hand: try { claude --settings } finally { removals } else { original }
+    const iIf = region.indexOf("  if ($seatSettingsPath) {");
+    const iTry = region.indexOf("    try {");
+    const iCall = region.findIndex((l) =>
+      l.includes("--settings $seatSettingsPath"),
+    );
+    const iFinally = region.indexOf("    } finally {");
+    const iElse = region.indexOf("  } else {");
+    assert.ok(
+      iIf >= 0 && iIf < iTry && iTry < iCall && iCall < iFinally,
+      "if > try > claude --settings > finally",
+    );
+    assert.ok(iFinally < iElse, "finally closes before the else branch");
+    // exactly these two removals, both inside the finally, nothing else removes anything
+    const removals = region
+      .map((l, i) => ({ l: l.trim(), i }))
+      .filter((x) => x.l.includes("Remove-Item"));
+    assert.deepEqual(
+      removals.map((x) => x.l),
+      [
+        "Remove-Item -LiteralPath $seatSettingsPath -ErrorAction SilentlyContinue",
+        "Remove-Item Env:HARNESS_HOOK_SHADOW_LOG -ErrorAction SilentlyContinue",
+      ],
+    );
+    for (const x of removals) {
+      assert.ok(
+        x.i > iFinally && x.i < iElse,
+        "removal sits inside the finally",
+      );
+      // never a wildcard, recursion, the folder variable or a directory listing
+      assert.equal(
+        /[*?]|-Recurse|seatSettingsDir|Get-ChildItem/.test(x.l),
+        false,
+        x.l,
+      );
+    }
+    // the else branch (switch off) keeps the original claude line, outside any try
+    assert.equal(
+      region[iElse + 1],
+      ORIGINAL_CLAUDE_LINE.replace(/^ {2}/, "    "),
+    );
+  }
+});
+
+test("patch doc: the switch one-liner removes the switch from the PARENT shell in a finally (review P2-1)", () => {
+  const doc = readFileSync(PATCH_DOC, "utf8");
+  const withSwitch = fenceBodies(doc, "powershell").filter((b) =>
+    b.includes("$env:HARNESS_SEAT_HOOK_TEST_SEAT="),
+  );
+  assert.equal(withSwitch.length, 1);
+  // hand-written expectation: set -> try launch -> finally remove (the `.cmd`
+  // wrapper's child cannot clear the parent's variable; this line does)
+  assert.equal(
+    withSwitch[0],
+    "$env:HARNESS_SEAT_HOOK_TEST_SEAT='1'; try { & '<런처 .cmd 또는 .ps1>' -Role CODER -Worktree '<경로>' } finally { Remove-Item Env:HARNESS_SEAT_HOOK_TEST_SEAT -ErrorAction SilentlyContinue }",
+  );
+});
+
+test("patch doc: header table states the launcher's measured line endings, section 1 names the final goal, the cleanup rows name both rules (review P2-3)", () => {
+  const doc = readFileSync(PATCH_DOC, "utf8");
+  assert.equal(doc.includes("CRLF 231"), false); // the old, wrong notation
+  assert.ok(doc.includes("줄끝 LF 231 · CR 0 · BOM 없음"));
+  const sec1 = doc.slice(doc.indexOf("## 1."), doc.indexOf("## 2."));
+  assert.ok(sec1.includes("최종 목표"));
+  assert.ok(
+    sec1.includes(
+      "스위치(`HARNESS_SEAT_HOOK_TEST_SEAT`)가 켜진 시험 좌석 1개의 그 한 번의 기동",
+    ),
+  );
+  assert.ok(doc.includes("좌석 설정 파일 **주 규칙**"));
+  assert.ok(doc.includes("이름의 PID 가 살아 있는 프로세스가 아닌"));
 });
