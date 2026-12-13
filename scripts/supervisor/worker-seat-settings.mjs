@@ -26,6 +26,26 @@
 // constrain, and an old worktree may not have the file at all. The path is
 // always an argument -- this file contains no machine path.
 //
+// Seat settings file lifetime (HYK-513-seat-hook-prep-1 review P2-4, then
+// prep-2 review P1-1). The launcher names each seat's file `<Role>-<PID>.json`
+// in one folder. MAIN rule = the launcher deletes ITS OWN seat's file when the
+// seat closes (patch doc section 3, try/finally around the claude call). This
+// generator only carries the SECONDARY rule, for files a seat that died
+// abnormally (window closed, process killed -- no finally) left behind: when
+// THIS call writes a file whose own name has that exact form, it also deletes
+// sibling files in the same folder that (a) match `^(CODER|REVIEW|VERIFY|PM)-
+// <digits>.json$` exactly, (b) are regular files (a link or folder is left
+// alone), (c) have a modification time older than 14 days AND (d) whose name
+// PID is not a live process. Age alone is not enough: the file is written once
+// at seat start, so its mtime is the seat's START time and a seat that has run
+// for more than 14 days is alive with an "old" file. If the liveness check
+// cannot tell (it throws, or the PID is not a usable number) the file is KEPT.
+// A reused PID reads as alive, so a stale file may survive longer: the wrong
+// guess is always on the keep side. The file just written, every other name
+// form, subfolders and every other folder are never touched. A cleanup problem
+// is never an error: it cannot change the exit code or stop a seat from
+// starting. One extra stdout line is printed only when something was deleted.
+//
 // Honest limits: the file content does not depend on the role (the role
 // reaches the hooks through env HARNESS_ROLE at run time, set by the
 // launcher); the role is validated so a typo cannot silently produce a file.
@@ -33,6 +53,7 @@
 
 import {
   mkdirSync,
+  readdirSync,
   renameSync,
   rmSync,
   statSync,
@@ -44,6 +65,9 @@ import { getEngineAttr, getKnownEngines } from "../check/engine-profile.mjs";
 export const SEAT_ROLES = Object.freeze(["CODER", "REVIEW", "VERIFY", "PM"]);
 export const SEAT_MODES = Object.freeze(["shadow", "enforce"]);
 export const SEAT_MATCHER = "Edit|Write|MultiEdit|NotebookEdit";
+export const SEAT_SETTINGS_NAME_RE =
+  /^(?:CODER|REVIEW|VERIFY|PM)-[0-9]+\.json$/;
+export const SEAT_SETTINGS_MAX_AGE_MS = 14 * 24 * 60 * 60 * 1000;
 
 const SHADOW_SCRIPT = "scripts/check/worker-hook-shadow.mjs";
 const ENFORCE_SCRIPTS = Object.freeze([
@@ -156,6 +180,62 @@ function writeAtomically(target, text) {
   }
 }
 
+// Is a process with this PID running? true / false, or THROWS when it cannot
+// tell (callers keep the file then). `kill` is injectable for tests only.
+//   signal 0 delivers nothing; it only reports whether the PID can be signalled.
+//   ESRCH = no such process -> false. EPERM = it exists but belongs to someone
+//   else -> alive (true). Any other error, or a PID that is not a positive safe
+//   integer (0 would address the whole process group), -> throw.
+export function isPidAlive(pid, kill = (p, s) => process.kill(p, s)) {
+  if (!Number.isSafeInteger(pid) || pid <= 0) {
+    throw new Error(`not a usable pid: ${pid}`);
+  }
+  try {
+    kill(pid, 0);
+    return true;
+  } catch (err) {
+    if (err?.code === "ESRCH") return false;
+    if (err?.code === "EPERM") return true;
+    throw err;
+  }
+}
+
+// -> number of files deleted. Never throws (a cleanup problem is not an
+// error). Only runs when the file just written has the launcher's own name
+// form, so an arbitrary --out folder is never swept. `isAlive` is injectable
+// for tests only.
+export function pruneStaleSeatSettings(
+  writtenPath,
+  nowMs = Date.now(),
+  isAlive = isPidAlive,
+) {
+  let removed = 0;
+  try {
+    const written = path.resolve(writtenPath);
+    if (!SEAT_SETTINGS_NAME_RE.test(path.basename(written))) return 0;
+    const dir = path.dirname(written);
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (!entry.isFile() || !SEAT_SETTINGS_NAME_RE.test(entry.name)) continue;
+      const full = path.join(dir, entry.name);
+      if (full === written) continue;
+      try {
+        if (nowMs - statSync(full).mtimeMs <= SEAT_SETTINGS_MAX_AGE_MS)
+          continue;
+        // old enough -> only a DEAD seat's file may go. Throw = cannot tell = keep.
+        const namePid = Number(/-([0-9]+)\.json$/.exec(entry.name)[1]);
+        if (isAlive(namePid)) continue;
+        rmSync(full, { force: true });
+        removed += 1;
+      } catch {
+        // one file that cannot be inspected or deleted: leave it, go on
+      }
+    }
+  } catch {
+    // folder unreadable: nothing to clean, never an error
+  }
+  return removed;
+}
+
 // -> { exitCode, stdout, stderr }. Argument and file problems come back as
 // exitCode 1; only a non-usage fault (e.g. a broken engine registry) throws,
 // and the CLI entry maps that to exit 1 too.
@@ -197,9 +277,14 @@ export function generateSeatSettings(argv) {
     }
     const settings = buildSeatSettings({ judgeRoot, mode: args.mode });
     writeAtomically(args.out, `${JSON.stringify(settings, null, 2)}\n`);
+    const pruned = pruneStaleSeatSettings(args.out);
     return {
       exitCode: 0,
-      stdout: `worker-seat-settings: wrote ${args.out} (role=${args.role} mode=${args.mode} engine=${args.engine})\n`,
+      stdout:
+        `worker-seat-settings: wrote ${args.out} (role=${args.role} mode=${args.mode} engine=${args.engine})\n` +
+        (pruned > 0
+          ? `worker-seat-settings: pruned ${pruned} stale seat settings file(s) (older than 14 days)\n`
+          : ""),
       stderr: "",
     };
   } catch (err) {
