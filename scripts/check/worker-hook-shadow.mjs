@@ -14,10 +14,18 @@
 //     (the same derivation the guards' own CLI entry points use).
 //   * The recorder is OFF unless env HARNESS_HOOK_SHADOW_LOG names a jsonl
 //     file. Unset or empty -> no judgement, no write, no output, exit 0.
-//   * Exit code is ALWAYS 0 and stdout is ALWAYS empty -- broken stdin, a guard
-//     module that fails to import, an unwritable log, a log at its size cap:
-//     none of them can reach the tool call. (Both entry-point throw paths are
-//     also caught by process-level handlers.)
+//   * The log path must be ABSOLUTE (HYK-513-seat-hook-prep-1). A relative or
+//     drive-relative (`C:x`) or `~`-leading value would resolve against the
+//     hook's cwd = the worker's worktree and create a file there, so it is
+//     refused: no judgement, no write, ONE stderr line, exit 0.
+//   * Exit code is ALWAYS 0 and stdout is ALWAYS empty for every error that
+//     happens INSIDE this process -- broken stdin, a guard module that fails
+//     to import, an unwritable log, a log at its size cap, a non-absolute log
+//     path: none of them can reach the tool call. (Both entry-point throw
+//     paths are also caught by process-level handlers.) What happens OUTSIDE
+//     this process (no `node` on PATH, this file deleted or broken before it
+//     starts) is not covered here -- that is exit 1 from the shell/node, which
+//     Claude reads as a non-blocking hook error.
 //   * One record is a single line well under the platform's atomic-append
 //     size. Only tool name, path, role and the two verdicts are stored -- never
 //     the written content.
@@ -152,6 +160,20 @@ function stderrLine(text) {
   }
 }
 
+// Platform-literal absolute-path test (no `node:path` import). Windows: a
+// drive letter followed by a separator (`C:\x`, `C:/x`) or a UNC / device
+// prefix (`\\host\share`, `//host/share`). POSIX: a leading `/`. Everything
+// else is refused: `rel.jsonl`, `./a`, `C:x` (drive-relative -- resolves
+// against that drive's cwd), `~/a` (nothing expands it), `\x` (drive-less
+// root on Windows).
+const WINDOWS_ABSOLUTE = /^(?:[A-Za-z]:[\\/]|[\\/]{2}[^\\/])/;
+export function isAbsoluteLogPath(value, platform = process.platform) {
+  if (typeof value !== "string") return false;
+  return platform === "win32"
+    ? WINDOWS_ABSOLUTE.test(value)
+    : value.startsWith("/");
+}
+
 // -> true when a line was appended. Never throws.
 function appendRecord(logPath, record) {
   let size = 0;
@@ -214,6 +236,14 @@ async function main() {
   const raw = readStdin();
   const logPath = process.env[SHADOW_LOG_ENV];
   if (!logPath) return;
+  // Before any judgement or write: a non-absolute path would land inside the
+  // hook's cwd (the worker's worktree). Skip, say so once, exit 0.
+  if (!isAbsoluteLogPath(logPath)) {
+    stderrLine(
+      `log path is not absolute (${JSON.stringify(clip(logPath, 120))}) -- record skipped`,
+    );
+    return;
+  }
 
   const role = process.env.HARNESS_ROLE;
   let hookInput;
