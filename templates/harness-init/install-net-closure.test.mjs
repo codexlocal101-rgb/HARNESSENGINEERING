@@ -64,6 +64,7 @@ import {
   INSTALL_NET_CLOSURE_KNOWN_EXCEPTIONS,
 } from "./install.mjs";
 import {
+  INSTALLED_TEST_CHILD_ENV_KEYS_TO_STRIP,
   LOAD_RETRY_FREE_THRESHOLD_MB,
   UNDER_FULL_RUNNER_TIMEOUT_MS,
   attemptWithRetryGate,
@@ -262,13 +263,22 @@ function removeSyntheticTarget(
 // installed target's own child `node --test` sees itself as a "recursive"
 // call and silently skips running -- a false "0 failures" that is actually
 // "0 tests ran at all").
+//
+// HYK-368-install-gate-2 (PR #422 CI red): the same stripping now also covers
+// the two CI-only switches enforce.yml's `npm test` step sets
+// (HARNESS_FULL_AMBIENT_SWEEP / HARNESS_AMBIENT_SWEEP_MARKER). The installed
+// target ships hyk359-ambient-env-regression.test.mjs, and handed on, those
+// two made it re-run the whole nested sweep INSIDE the synthetic target
+// (CI-measured ~500 s against this file's 180 s per-file limit) and point it
+// at CI's REAL marker file, which the parent's own sweep step writes and the
+// report step reads. A target's own CI turns both on itself, through ITS own
+// enforce.yml. The key list is ONE shared list (install-retry-gate.mjs's
+// INSTALLED_TEST_CHILD_ENV_KEYS_TO_STRIP, also used by
+// install-g1-adapter-list.test.mjs) -- a CI-only switch added to enforce.yml
+// later is added there, not here.
 function isolatedEnv() {
   const env = { ...process.env };
-  delete env.ADMISSION_LEDGER_PATH;
-  delete env.ADMISSION_LOCK_PATH;
-  delete env.DISPATCH_RECEIPT_PATH;
-  delete env.NODE_TEST_CONTEXT;
-  delete env.NODE_TEST_WORKER_ID;
+  for (const key of INSTALLED_TEST_CHILD_ENV_KEYS_TO_STRIP) delete env[key];
   return env;
 }
 
@@ -893,6 +903,155 @@ test("HYK-509 failure tail wiring: classifyInstalledTestFileRun (real production
     );
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// HYK-368-install-gate-2 (PR #422 CI red, 책임자 판정 1020 §1-1): the two
+// cells below drive a tiny SYNTHETIC installed test file through the
+// production classifyInstalledTestFileRun path (-> runInstalledTestFileWith
+// LoadRetry -> runOneInstalledTestFile -> isolatedEnv), NOT through a helper
+// copy, while the parent process carries the two CI-only variables the real
+// enforce.yml `npm test` step sets. The synthetic file stands in for the
+// installed hyk359-ambient-env-regression.test.mjs: it records which of the
+// two variables its own process saw (observed-env.json, written into the
+// child's cwd = the synthetic target), overwrites the file the marker
+// variable points at when that variable is present (what the real sweep test
+// does after its sweep), and carries one cell gated exactly like the real
+// sweep cell (`skip` unless the sweep variable is "1") whose body fails at
+// once. Nothing here can start a real sweep: the target holds only this one
+// file, and the real installed hyk359 file is never run by these cells.
+const SYNTHETIC_AMBIENT_PROBE_REL =
+  "scripts/check/hyk368-synthetic-ambient-probe.test.mjs";
+const SYNTHETIC_SWEEP_CELL_NAME =
+  "synthetic CI-only sweep cell -- its body fails at once if it ever runs (HYK-368-install-gate-2)";
+const SYNTHETIC_AMBIENT_PROBE_SOURCE =
+  [
+    'import { test } from "node:test";',
+    'import { writeFileSync } from "node:fs";',
+    "const sweep = process.env.HARNESS_FULL_AMBIENT_SWEEP;",
+    "const marker = process.env.HARNESS_AMBIENT_SWEEP_MARKER;",
+    'writeFileSync("observed-env.json", JSON.stringify({ sweep: sweep ?? null, marker: marker ?? null }));',
+    'if (marker) writeFileSync(marker, "CHILD-OVERWROTE-THE-PARENT-MARKER");',
+    `test(${JSON.stringify(SYNTHETIC_SWEEP_CELL_NAME)}, { skip: sweep !== "1" }, () => {`,
+    '  writeFileSync("sweep-body-ran.flag", "1");',
+    '  throw new Error("the CI-only sweep body ran inside the synthetic installed target");',
+    "});",
+    'test("synthetic witness cell -- always runs", () => {});',
+  ].join("\n") + "\n";
+
+// Sets (string) / deletes (undefined) the given variables on THIS process for
+// the duration of fn and puts every one back exactly as it was -- also when
+// fn throws -- so the cells below leave a real CI `HARNESS_FULL_AMBIENT_SWEEP`
+// / `HARNESS_AMBIENT_SWEEP_MARKER` of the enclosing run untouched.
+function withParentEnv(overrides, fn) {
+  const prior = {};
+  for (const [key, value] of Object.entries(overrides)) {
+    prior[key] = process.env[key];
+    if (value === undefined) delete process.env[key];
+    else process.env[key] = value;
+  }
+  try {
+    return fn();
+  } finally {
+    for (const [key, value] of Object.entries(prior)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+}
+
+// Production path twice over the same synthetic file: classifyInstalledTest
+// FileRun (the verdict the real loop uses) and runOneInstalledTestFile (its
+// raw TAP, for the pass/skip counts classify does not return).
+function runSyntheticAmbientProbe(t, dir, parentEnv) {
+  mkdirSync(path.join(dir, "scripts", "check"), { recursive: true });
+  writeFileSync(
+    path.join(dir, SYNTHETIC_AMBIENT_PROBE_REL),
+    SYNTHETIC_AMBIENT_PROBE_SOURCE,
+  );
+  const { classified, raw } = withParentEnv(parentEnv, () => ({
+    classified: classifyInstalledTestFileRun(
+      t,
+      dir,
+      SYNTHETIC_AMBIENT_PROBE_REL,
+      new Map(),
+    ),
+    raw: runOneInstalledTestFile(dir, SYNTHETIC_AMBIENT_PROBE_REL),
+  }));
+  const observed = JSON.parse(
+    readFileSync(path.join(dir, "observed-env.json"), "utf8"),
+  );
+  return { classified, raw, observed };
+}
+
+test("HYK-368-install-gate-2 ⓑ⑴: with HARNESS_FULL_AMBIENT_SWEEP=1 on the parent, an installed test file run through classifyInstalledTestFileRun never sees it -- its CI-only sweep cell is skipped (fail 0, skip 1), the body never runs", (t) => {
+  const dir = mkdtempSync(path.join(longFormTmpdir(), "hyk368-ig2-sweep-"));
+  try {
+    const { classified, raw, observed } = runSyntheticAmbientProbe(t, dir, {
+      HARNESS_FULL_AMBIENT_SWEEP: "1",
+      HARNESS_AMBIENT_SWEEP_MARKER: undefined,
+    });
+    assert.equal(
+      observed.sweep,
+      null,
+      `the child saw HARNESS_FULL_AMBIENT_SWEEP=${JSON.stringify(observed.sweep)} -- isolatedEnv() handed the CI-only sweep switch to an installed test file`,
+    );
+    assert.equal(
+      existsSync(path.join(dir, "sweep-body-ran.flag")),
+      false,
+      "the CI-only sweep cell's body ran inside the synthetic installed target",
+    );
+    assert.equal(
+      classified.outcome,
+      "passed",
+      `classifyInstalledTestFileRun said ${classified.outcome}:\n${classified.tail ?? ""}`,
+    );
+    assert.equal(parseTapFailCount(raw.stdout), 0, raw.stdout);
+    assert.match(raw.stdout, /^# skipped 1\r?$/m, raw.stdout);
+    assert.ok(
+      raw.stdout
+        .split(/\r?\n/)
+        .some(
+          (line) =>
+            /^ok \d+ - /.test(line) &&
+            line.includes(SYNTHETIC_SWEEP_CELL_NAME) &&
+            /# SKIP/.test(line),
+        ),
+      `the sweep cell is not reported as skipped:\n${raw.stdout}`,
+    );
+  } finally {
+    removeSyntheticTarget(dir);
+  }
+});
+
+test("HYK-368-install-gate-2 ⓑ⑵: with HARNESS_AMBIENT_SWEEP_MARKER pointing at a parent file, an installed test file run through classifyInstalledTestFileRun neither sees the variable nor touches that file -- the parent's marker stays byte-identical and the parent env is restored", (t) => {
+  const dir = mkdtempSync(path.join(longFormTmpdir(), "hyk368-ig2-marker-"));
+  try {
+    const markerPath = path.join(dir, "parent-marker.json");
+    const knownBytes = Buffer.from(
+      '{"files":5,"note":"synthetic parent marker, known bytes"}\n',
+    );
+    writeFileSync(markerPath, knownBytes);
+    const sweepBefore = process.env.HARNESS_FULL_AMBIENT_SWEEP;
+    const markerBefore = process.env.HARNESS_AMBIENT_SWEEP_MARKER;
+    const { classified, observed } = runSyntheticAmbientProbe(t, dir, {
+      HARNESS_FULL_AMBIENT_SWEEP: undefined,
+      HARNESS_AMBIENT_SWEEP_MARKER: markerPath,
+    });
+    assert.equal(
+      observed.marker,
+      null,
+      `the child saw HARNESS_AMBIENT_SWEEP_MARKER=${JSON.stringify(observed.marker)} -- isolatedEnv() handed CI's marker path to an installed test file`,
+    );
+    assert.ok(
+      readFileSync(markerPath).equals(knownBytes),
+      `the parent's marker file was rewritten by the installed test file: ${JSON.stringify(readFileSync(markerPath, "utf8"))}`,
+    );
+    assert.equal(classified.outcome, "passed", classified.tail ?? "");
+    assert.equal(process.env.HARNESS_FULL_AMBIENT_SWEEP, sweepBefore);
+    assert.equal(process.env.HARNESS_AMBIENT_SWEEP_MARKER, markerBefore);
+  } finally {
+    removeSyntheticTarget(dir);
   }
 });
 

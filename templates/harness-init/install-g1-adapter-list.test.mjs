@@ -49,6 +49,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { ENFORCEMENT_CHECK_FILES } from "./install.mjs";
 import {
+  INSTALLED_TEST_CHILD_ENV_KEYS_TO_STRIP,
   UNDER_FULL_RUNNER_TIMEOUT_MS,
   attemptWithRetryGate,
   formatRetryGateDiagnostic,
@@ -257,11 +258,17 @@ function runRealInstall(base, targetRepoPath) {
 // DISPATCH_RECEIPT_PATH in the invoking shell cannot leak into the child
 // `node --test` process this file now actually runs against the installed
 // target.
+//
+// HYK-368-install-gate-2: the key list is now ONE shared list
+// (install-retry-gate.mjs's INSTALLED_TEST_CHILD_ENV_KEYS_TO_STRIP, the same
+// one install-net-closure.test.mjs's isolatedEnv() uses) and it also carries
+// the two CI-only switches enforce.yml's `npm test` step sets
+// (HARNESS_FULL_AMBIENT_SWEEP / HARNESS_AMBIENT_SWEEP_MARKER). The installed
+// tests this file runs are named, not hyk359, so nothing here ran the CI-only
+// sweep yet -- the strip is the same latent hole closed in the same place.
 function ledgerIsolatedEnv() {
   const env = { ...process.env };
-  delete env.ADMISSION_LEDGER_PATH;
-  delete env.ADMISSION_LOCK_PATH;
-  delete env.DISPATCH_RECEIPT_PATH;
+  for (const key of INSTALLED_TEST_CHILD_ENV_KEYS_TO_STRIP) delete env[key];
   // 측정 live(HYK-434 H2): 이 시험 파일 자신이 `node --test`로 돌 때 node
   // 자신이 NODE_TEST_CONTEXT/NODE_TEST_WORKER_ID를 이미 환경에 심어 둔다
   // -- 이걸 그대로 물려주면 아래에서 설치된 대상에 또 거는 "자식"
@@ -269,8 +276,7 @@ function ledgerIsolatedEnv() {
   // 오인해 파일을 «돌리지도 않고» 조용히 exit 0(tests 0/pass 0)으로
   // 접는다 -- 실패 0이 아니라 "실행 자체가 0"이 되는 거짓 초록이었다.
   // 지우지 않으면 (b)/(b-negative) 둘 다 즉시 통과하는 헛시험이 된다.
-  delete env.NODE_TEST_CONTEXT;
-  delete env.NODE_TEST_WORKER_ID;
+  // (두 키는 위 공용 목록에 들어 있어 위 반복문이 지운다 -- HYK-368 2R.)
   return env;
 }
 
@@ -1069,4 +1075,70 @@ test("install-g1-adapter-list retry-gate ⓓ (ENOENT): a non-timeout spawn error
   );
   assert.equal(retried, false);
   assert.equal(result.error?.code, "ENOENT");
+});
+
+// HYK-368-install-gate-2 (PR #422 CI red): the env this file hands to the child
+// `node --test` that runs INSTALLED tests must not carry the two CI-only
+// switches enforce.yml's `npm test` step sets. Driven through the production
+// runInstalledNodeTest with an injected spawnSync that only records the call's
+// own `env` option (no child, nothing can start a sweep). The parent values are
+// probe values, never "1".
+test("HYK-368-install-gate-2 (install-g1-adapter-list): runInstalledNodeTest's child env drops HARNESS_FULL_AMBIENT_SWEEP and HARNESS_AMBIENT_SWEEP_MARKER (and the ledger / NODE_TEST_* keys) although the parent carries them, and keeps an unrelated key", () => {
+  const parentValues = {
+    HARNESS_FULL_AMBIENT_SWEEP: "probe-not-1",
+    HARNESS_AMBIENT_SWEEP_MARKER: "probe-marker-path.json",
+    ADMISSION_LEDGER_PATH: "probe-ledger.json",
+    ADMISSION_LOCK_PATH: "probe-lock",
+    DISPATCH_RECEIPT_PATH: "probe-receipts.jsonl",
+    NODE_TEST_CONTEXT: "probe-context",
+    NODE_TEST_WORKER_ID: "probe-worker",
+    HYK368_IG2_UNRELATED_KEY: "kept",
+  };
+  const prior = {};
+  let seenEnv;
+  const fakeSpawn = (cmd, args, opts) => {
+    seenEnv = opts.env;
+    return {
+      error: undefined,
+      signal: null,
+      status: 0,
+      stdout: "",
+      stderr: "",
+    };
+  };
+  try {
+    for (const [key, value] of Object.entries(parentValues)) {
+      prior[key] = process.env[key];
+      process.env[key] = value;
+    }
+    runInstalledNodeTest("/fake/dir", ["fake.test.mjs"], 300000, {
+      spawnSync: fakeSpawn,
+    });
+  } finally {
+    for (const [key, value] of Object.entries(prior)) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+  }
+  assert.ok(seenEnv, "the injected spawnSync was never called");
+  for (const key of [
+    "HARNESS_FULL_AMBIENT_SWEEP",
+    "HARNESS_AMBIENT_SWEEP_MARKER",
+    "ADMISSION_LEDGER_PATH",
+    "ADMISSION_LOCK_PATH",
+    "DISPATCH_RECEIPT_PATH",
+    "NODE_TEST_CONTEXT",
+    "NODE_TEST_WORKER_ID",
+  ]) {
+    assert.equal(
+      key in seenEnv,
+      false,
+      `${key} reached the installed-test child env (value ${JSON.stringify(seenEnv[key])})`,
+    );
+  }
+  assert.equal(
+    seenEnv.HYK368_IG2_UNRELATED_KEY,
+    "kept",
+    "an unrelated parent key must still reach the child -- the strip is a fixed list, not a wipe",
+  );
 });

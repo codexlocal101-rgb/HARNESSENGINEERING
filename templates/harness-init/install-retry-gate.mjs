@@ -60,6 +60,39 @@ export const RETRY_GATE_NODE_COUNT_THRESHOLD = 8;
 // (⛔무조건 상향 금지 · ⛔180초 시한 변경 0, coder-task.md product_scope).
 export const UNDER_FULL_RUNNER_TIMEOUT_MS = 180000;
 
+// HYK-368-install-gate-2 (PR #422 CI red): the ONE list of environment keys
+// the two install tests (install-net-closure.test.mjs's isolatedEnv(),
+// install-g1-adapter-list.test.mjs's ledgerIsolatedEnv()) delete from the env
+// they hand to a child `node --test` that runs INSTALLED test files inside a
+// synthetic target. Test-only, like the rest of this module: it is never
+// copied to an installed target.
+//   - ADMISSION_LEDGER_PATH / ADMISSION_LOCK_PATH / DISPATCH_RECEIPT_PATH:
+//     a floating ledger path of the invoking shell must not leak in.
+//   - NODE_TEST_CONTEXT / NODE_TEST_WORKER_ID: the parent is itself a
+//     `node --test` process; handed on, the child believes it is a nested
+//     call and silently runs nothing (a false "0 failures").
+//   - HARNESS_FULL_AMBIENT_SWEEP / HARNESS_AMBIENT_SWEEP_MARKER (HYK-368
+//     install-gate-2): the two switches enforce.yml's `npm test` step sets
+//     for CI ONLY. The installed target now ships
+//     hyk359-ambient-env-regression.test.mjs (so the target's reporter has a
+//     marker writer); handed on, the sweep variable made that installed file
+//     re-run the whole CI-only nested sweep inside the synthetic target (a
+//     180 s per-file limit against a ~500 s sweep), and the marker variable
+//     pointed it at CI's REAL marker file, which the parent's own sweep step
+//     writes and the report step reads. A target's own CI turns them on
+//     itself through ITS enforce.yml.
+// Any later CI-only switch added to enforce.yml's `npm test` step belongs in
+// this one list -- nowhere else.
+export const INSTALLED_TEST_CHILD_ENV_KEYS_TO_STRIP = Object.freeze([
+  "ADMISSION_LEDGER_PATH",
+  "ADMISSION_LOCK_PATH",
+  "DISPATCH_RECEIPT_PATH",
+  "NODE_TEST_CONTEXT",
+  "NODE_TEST_WORKER_ID",
+  "HARNESS_FULL_AMBIENT_SWEEP",
+  "HARNESS_AMBIENT_SWEEP_MARKER",
+]);
+
 // isolated-suite-runner.mjs's NESTED_CONCURRENCY_ENV_VAR literal,
 // duplicated (not imported) by this repo's own consumer/producer
 // decoupling convention (install-net-closure.test.mjs's own header already
