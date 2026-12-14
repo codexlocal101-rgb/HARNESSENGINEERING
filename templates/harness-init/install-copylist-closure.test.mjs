@@ -468,7 +468,7 @@ const PAIR_TEST_EXCEPTIONS = [
     main: "concurrency-cap-adapter.mjs",
     sibling: "concurrency-cap-adapter.test.mjs",
     reason:
-      "미편입 · 편입 후보 -- 짝 시험은 자기 자신(./concurrency-cap-adapter.mjs)만 import한다(차단 사유 없음) 〔직접〕; product_scope(생산 코드 0)가 편입을 막는다.",
+      "미편입 · 편입 후보 -- 짝 시험은 자기 자신(./concurrency-cap-adapter.mjs)만 import한다(차단 사유 없음) 〔직접〕; HYK-474 b-6: 어댑터 본체는 ../check/path-identity.mjs(이미 check 목록 안)도 import한다 -- 닫힘 시험이 그 변을 check 목록으로 풀어 닫혀 있음을 본다; product_scope(생산 코드 0)가 편입을 막는다.",
   },
   // HYK-209-ci-copylist-3 (판정 2026-11-17 08:18 ⑤ = 상신 2333 안 A): the two
   // guards enforce.yml calls are now in ENFORCEMENT_CHECK_FILES, but their

@@ -123,6 +123,21 @@ export const CLI_CONTRACTS = Object.freeze([
           "되돌아온다 -- 선언 유지.",
       }),
     ]),
+    // HYK-474 조각 B (판정 0220 §2-1 · 1320 §2): 덮어쓰기 선택 인자 3개 -- «인식용»으로만
+    // 등재한다(필수 선언 아님). 이유(실측 · 2026-12-11): 근거 뿌리 인자를 requiredArgs 에
+    // hard=false 로 넣어도 코어(dispatch-arg-contract-core)는 hard 를 보지 않고 모든
+    // requiredArgs 를 필수로 대조한다 -- 그러면 오늘의 실물 배달기 사본(12-07 · 08-20 스냅숏)이
+    // admission-cli-admit MISSING_ARGS 로 바뀌어 기존 시험 6칸(합성 완전판 · 스냅숏 PASS
+    // 기대 등)의 단언을 바꿔야 한다 -- 이 조각이 못 바꾸는 단언이다. 인식용 등재는 «이 인자가
+    // 있는 호출»도 같은 CLI 호출 지점으로 알아보게 하고(고정 사본 시험이 증명) 필수화는 패치
+    // 적용 상신(조각 D) 뒤 별도 판정으로 미룬다. ⚠️정직 한계: 이 등재만으로는 «패치된 배달기가
+    // --cap-override-root 를 빠뜨리는 누락»을 검출하지 못한다(검출은 새 시험의 after 사본 문면
+    // 대조 몫).
+    recognitionOnlyFlags: Object.freeze([
+      "--cap-override-path",
+      "--inbox-dir",
+      "--cap-override-root",
+    ]),
   }),
   Object.freeze({
     id: "dispatch-receipt-cli",

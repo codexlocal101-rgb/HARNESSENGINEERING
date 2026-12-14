@@ -1099,7 +1099,11 @@ export const ENFORCEMENT_CHECK_FILES = [
   // closure check cannot see that edge -- it is listed here on purpose so an
   // installed hook can record shadow lines. path-shadow-report.mjs reads that
   // log (read-only). A hook copy without path-identity.mjs keeps working
-  // (the shadow just does nothing).
+  // (the shadow just does nothing). HYK-474-cap-override-b-6: the supervisor
+  // list's concurrency-cap-adapter.mjs now imports it STATICALLY
+  // ("../check/path-identity.mjs"), so for that adapter (and admission-cli /
+  // concurrency-cap-check through it) the file is no longer optional -- the
+  // closure test resolves that edge through this list.
   "path-identity.mjs",
   "path-identity.test.mjs",
   "path-shadow-report.mjs",
@@ -1659,7 +1663,13 @@ export const ENFORCEMENT_RELAY_FILES = [
 // dispatch pipeline calls (docs/control-room-patches/HYK-256-...); without it
 // on the target, delivery is refused (ADMISSION_CLI_MISSING). Its static
 // relative imports are exactly the three below (fixpoint: none of them import
-// another "./X.mjs"). concurrency-cap.json is a VALUE file and is deliberately
+// another "./X.mjs"). HYK-474-cap-override-b-6: the one cross-directory edge is
+// concurrency-cap-adapter.mjs -> "../check/path-identity.mjs" (the shared
+// location + file-identity judgement); path-identity.mjs is already in
+// ENFORCEMENT_CHECK_FILES (installed to scripts/check/), so "../check/..."
+// resolves from scripts/supervisor/ on the target and no new list element is
+// needed -- the closure test resolves that import through the check list.
+// concurrency-cap.json is a VALUE file and is deliberately
 // NOT copied here -- a separate scope decision. Any other scripts/supervisor/*
 // file is still a separate scope decision, not added here.
 // HYK-209-install-list-dispatch-start-1 (1R, 책임자 판정 2026-10-23 08:45
