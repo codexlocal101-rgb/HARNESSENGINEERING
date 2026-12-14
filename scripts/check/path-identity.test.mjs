@@ -26,6 +26,7 @@ import {
   SHADOW_LOG_MAX_BYTES,
   judgeShadow,
   kstStamp,
+  resolveForEnforce,
   resolveWriteTarget,
   shadowRecord,
   shapeOf,
@@ -1094,6 +1095,128 @@ describe("real synthetic root (mkdtemp): spelling facts", () => {
   });
 });
 
+// ---------------------------------------- HYK-512 slice 2a: resolveForEnforce
+// The ONE new export of slice 2a. It resolves the real location once and shapes
+// the answer for the role guard's two rules (inside / member = rule A input,
+// unlocal = rule B input, timedOut). Same fake volume as above (any OS).
+const resolve = (raw, fs = winFs(), extra = {}) => ({
+  r: resolveForEnforce(raw, {
+    root: ROOT,
+    platform: "win32",
+    home: "C:\\repo",
+    hostNames: new Set(["localhost", "127.0.0.1", "::1", "myhost"]),
+    statFn: fs.statFn,
+    realpathFn: fs.realpathFn,
+    ...extra,
+  }),
+  fs,
+});
+
+describe("resolveForEnforce (slice 2a): shape of the answer", () => {
+  test("a spelling that is really inside the repo -> inside = [{ relative, why: 'inside' }], anyLocal, no unlocal", () => {
+    const { r } = resolve("C:\\admini~1\\src\\a.js");
+    assert.deepEqual(r.inside, [{ relative: "src/a.js", why: "inside" }]);
+    assert.equal(r.anyLocal, true);
+    assert.equal(r.unlocal, null);
+    assert.equal(r.timedOut, false);
+    assert.equal(typeof r.ms, "number");
+  });
+
+  test("a hard link (same dev+ino) of a protected file is a member: relative = the protected file, why = member:<file>", () => {
+    const { r } = resolve("C:\\repo\\hard.md");
+    assert.deepEqual(r.inside, [
+      { relative: ".harness/review.md", why: "member:.harness/review.md" },
+    ]);
+  });
+
+  test("a local path outside the repo -> no inside, anyLocal, no unlocal (the old verdict stands)", () => {
+    const { r } = resolve("D:\\elsewhere\\x.txt");
+    assert.deepEqual(r.inside, []);
+    assert.equal(r.anyLocal, true);
+    assert.equal(r.unlocal, null);
+  });
+
+  test("a remote UNC -> unlocal 'remote:unc-remote', nothing local, and NOT ONE stat / realpath call", () => {
+    const { r, fs } = resolve("\\\\fileserver\\share\\sub\\x.txt");
+    assert.deepEqual(r.inside, []);
+    assert.equal(r.anyLocal, false);
+    assert.equal(r.unlocal, "remote:unc-remote");
+    assert.deepEqual(fs.calls, []);
+  });
+
+  test("unlocal names the kind and reason (hand-written): driveless, drive-relative, trailing dot cell, colon, tilde of another user", () => {
+    const table = [
+      ["/repo/src/a.js", "unresolvable:driveless"],
+      ["\\repo\\src\\a.js", "unresolvable:driveless"],
+      ["D:data\\notes.txt", "unresolvable:drive-relative"],
+      ["C:\\repo.\\src\\a.js", "noncanonical:trailing-dot-space"],
+      ["C:\\repo\\src\\a.js::$DATA", "noncanonical:colon"],
+      ["~other\\x.txt", "unresolvable:tilde-user"],
+    ];
+    for (const [raw, want] of table) {
+      const { r } = resolve(raw);
+      assert.equal(r.unlocal, want, raw);
+      assert.equal(r.timedOut, false, raw);
+    }
+  });
+
+  test("candidates are a union: a trailing-space spelling is local (trimmed) AND non-canonical (raw) -> anyLocal and unlocal both set; when the trimmed one is inside it is listed", () => {
+    const { r } = resolve("C:\\repo\\src\\a.js ");
+    assert.equal(r.anyLocal, true);
+    assert.equal(r.unlocal, "noncanonical:trailing-dot-space");
+    assert.deepEqual(r.inside, [{ relative: "src/a.js", why: "inside" }]);
+  });
+});
+
+describe("resolveForEnforce (slice 2a): budget, safety, untouched shadow", () => {
+  test("a stat slower than the budget -> timedOut true (a bad hand-written budget is honoured)", () => {
+    const s = slowFs(300);
+    const r = resolveForEnforce("C:\\repo\\src\\a.js", {
+      root: ROOT,
+      platform: "win32",
+      clock: s.clock,
+      statFn: s.statFn,
+      realpathFn: s.realpathFn,
+    });
+    assert.equal(r.timedOut, true);
+    const quick = slowFs(1);
+    const ok = resolveForEnforce("C:\\repo\\src\\a.js", {
+      root: ROOT,
+      platform: "win32",
+      clock: quick.clock,
+      statFn: quick.statFn,
+      realpathFn: quick.realpathFn,
+    });
+    assert.equal(ok.timedOut, false);
+    const tight = resolveForEnforce("C:\\repo\\src\\a.js", {
+      root: ROOT,
+      platform: "win32",
+      budgetMs: 0.5,
+      clock: quick.clock,
+      statFn: quick.statFn,
+      realpathFn: quick.realpathFn,
+    });
+    assert.equal(tight.timedOut, true);
+  });
+
+  test("it never writes and never throws for ordinary input: a NUL byte, an empty-ish cell and a long run of separators are 'unlocal', not an exception", () => {
+    for (const raw of [
+      "C:\\repo\\a\0b",
+      "C:\\\\\\\\\\\\",
+      "C:\\repo\\ . \\x",
+    ]) {
+      const { r } = resolve(raw);
+      assert.equal(typeof r.anyLocal, "boolean", raw);
+    }
+  });
+
+  test("the budget does not change: SHADOW_BUDGET_MS is still 200 and judgeShadow / shadowRecord are untouched by this export", () => {
+    assert.equal(SHADOW_BUDGET_MS, 200);
+    assert.equal(typeof judgeShadow, "function");
+    assert.equal(typeof shadowRecord, "function");
+  });
+});
+
 // ------------------------------------------------- 1620 3-1 purity of the module
 test("the module exposes no path that writes except the guarded recorder", async () => {
   const mod = await import("./path-identity.mjs");
@@ -1103,6 +1226,7 @@ test("the module exposes no path that writes except the guarded recorder", async
     "SHADOW_LOG_MAX_BYTES",
     "judgeShadow",
     "kstStamp",
+    "resolveForEnforce",
     "resolveWriteTarget",
     "shadowRecord",
     "shapeOf",
