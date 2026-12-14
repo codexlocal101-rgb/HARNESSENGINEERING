@@ -504,7 +504,18 @@ test("real guards through the builder: reason codes per guard branch (hand-writt
       "NOT_RESULT_FILE",
     ],
     [
-      rec("PM", "Write", "/synthetic/control-room/PM/pm.md", { content: "x" }),
+      // HYK-512 slice 2a: on Windows a driveless `/synthetic/...` has no known
+      // location (rule B refuses PM), so the "genuinely outside" input is spelled
+      // with a drive there (the Git-Bash `/c/...` form: it starts with `/`, which
+      // the `rec` helper above leaves alone); elsewhere it is unchanged.
+      rec(
+        "PM",
+        "Write",
+        process.platform === "win32"
+          ? "/c/synthetic-control-room/PM/pm.md"
+          : "/synthetic/control-room/PM/pm.md",
+        { content: "x" },
+      ),
       "allow",
       "OUTSIDE_REPO",
       "OUTSIDE_REPO",
