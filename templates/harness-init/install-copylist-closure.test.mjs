@@ -18,14 +18,16 @@
 // the same list.
 import { test, describe } from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import {
   readFileSync,
   existsSync,
   mkdtempSync,
   mkdirSync,
   realpathSync,
+  copyFileSync,
   rmSync,
+  writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
@@ -680,10 +682,15 @@ describe("HYK-209-install-pair-test-1: 짝 .test.mjs 목록 편입 관례 (ⓓ m
 // This axis makes "every script the installed workflow calls is either
 // copied or sits in a reasoned exclusion list" a machine-checked property.
 //
-// EXACTLY two exclusions, by ruling (2026-11-16 23:05 · 2026-11-17 08:18):
+// EXACTLY one exclusion now (it was two, by ruling 2026-11-16 23:05 ·
+// 2026-11-17 08:18; HYK-368-install-gate-1 closed the second):
 //   - hook-sync-check.mjs: INTENTIONAL (install.mjs's own comment).
-//   - ambient-sweep-report.mjs: a KNOWN, UNRESOLVED GAP -- NOT an intentional
-//     exclusion. Do not reword it as intentional.
+//   - ambient-sweep-report.mjs was "a KNOWN, UNRESOLVED GAP" and is now
+//     COPIED (with its paired test and the marker-writing test) -- see
+//     AMBIENT_GATE_FILES below. The condition that stays open on a target is
+//     NOT in the copy list but in the target's own package.json "test"
+//     script (install.mjs never writes package.json); it is recorded in
+//     docs/enforcement-known-gaps.md gap#115 item 7.
 const WORKFLOW_SRC = path.join(
   REPO_ROOT,
   ".github",
@@ -699,13 +706,26 @@ const WORKFLOW_REF_EXCLUSIONS = [
     reason:
       "의도적 제외 -- install.mjs:1192-1196 · :1215-1242 의 기존 주석이 근거(줄 번호는 base f3f6789 기준 · 안정 표지 = «hook-sync-check.mjs is DELIBERATELY LEFT OUT»): hook-sync-check.mjs 가 import 하는 selfcheck-inventory.mjs 가 이 머신 관제실 경로를 하드코드하고 있어 설치 대상으로 새므로 복사 목록에서 뺀다(그 주석이 스스로 설치 대상 CI 가 이 단계에서 빨강으로 남는다고 적고 있다).",
   },
-  {
-    main: "ambient-sweep-report.mjs",
-    kind: "known-gap",
-    reason:
-      "알려진 미해결 — HYK-209 후속 등재 · 사유 = 마커 시험 미복사 + package.json 복사 미확인",
-  },
 ];
+
+// HYK-368-install-gate-1: the files an installed target needs for the CI
+// "ambient-sweep report" step to RUN: the reporter itself, its paired test,
+// and the test that writes the marker the reporter reads. Hand-written on
+// purpose (not derived from the code): removing any of them from the copy
+// list re-opens the gap, and findAmbientGateViolations must say so.
+const AMBIENT_GATE_FILES = [
+  "ambient-sweep-report.mjs",
+  "ambient-sweep-report.test.mjs",
+  "hyk359-ambient-env-regression.test.mjs",
+];
+
+function findAmbientGateViolations(copyList) {
+  const listSet = new Set(copyList);
+  return AMBIENT_GATE_FILES.filter((n) => !listSet.has(n)).map((n) => ({
+    main: n,
+    why: "needed by the installed CI ambient-sweep report step, but not in the copy list",
+  }));
+}
 
 // `node scripts/check/<x>.mjs` as a command in the workflow text. Whole-line
 // YAML/shell comments are dropped first: a comment is not a call (the real
@@ -809,30 +829,34 @@ describe("HYK-209-ci-copylist-3: 워크플로 참조 폐쇄 (enforce.yml 이 부
     );
   });
 
-  test("the exclusion list is exactly 2 entries, and neither is stale", () => {
+  test("the exclusion list is exactly 1 entry (hook-sync-check.mjs), and it is not stale", () => {
     assert.deepEqual(WORKFLOW_REF_EXCLUSIONS.map((e) => e.main).sort(), [
-      "ambient-sweep-report.mjs",
       "hook-sync-check.mjs",
     ]);
     assert.deepEqual(findStaleWorkflowExclusions(workflowCtx()), []);
   });
 
-  test("exclusion reasons: hook-sync-check = intentional (points at install.mjs's own comment), ambient-sweep-report = known gap in the ruled wording, NOT 'intentional'", () => {
+  test("HYK-368-install-gate-1: the ambient-sweep gap is CLOSED in the copy list -- ambient-sweep-report.mjs is not excluded any more and all three AMBIENT_GATE_FILES are in the real list", () => {
+    assert.ok(
+      !WORKFLOW_REF_EXCLUSIONS.some(
+        (e) => e.main === "ambient-sweep-report.mjs",
+      ),
+      "ambient-sweep-report.mjs must not be re-added to the exclusion list",
+    );
+    assert.deepEqual(AMBIENT_GATE_FILES, [
+      "ambient-sweep-report.mjs",
+      "ambient-sweep-report.test.mjs",
+      "hyk359-ambient-env-regression.test.mjs",
+    ]);
+    assert.deepEqual(findAmbientGateViolations(ENFORCEMENT_CHECK_FILES), []);
+  });
+
+  test("exclusion reasons: hook-sync-check = intentional (points at install.mjs's own comment)", () => {
     const byName = new Map(WORKFLOW_REF_EXCLUSIONS.map((e) => [e.main, e]));
     const hook = byName.get("hook-sync-check.mjs");
     assert.equal(hook.kind, "intentional");
     assert.match(hook.reason, /install\.mjs:1192-1196/);
     assert.match(hook.reason, /:1215-1242/);
-    const ambient = byName.get("ambient-sweep-report.mjs");
-    assert.equal(ambient.kind, "known-gap");
-    assert.equal(
-      ambient.reason,
-      "알려진 미해결 — HYK-209 후속 등재 · 사유 = 마커 시험 미복사 + package.json 복사 미확인",
-    );
-    assert.ok(
-      !ambient.reason.includes("의도적 제외"),
-      "a known gap must not be written up as an intentional exclusion",
-    );
     // The reason's pointer must still be true: install.mjs still carries the
     // comment the hook-sync-check reason cites.
     const installerText = readFileSync(INSTALLER_PATH, "utf8");
@@ -848,6 +872,7 @@ describe("HYK-209-ci-copylist-3: 워크플로 참조 폐쇄 -- 음성 대조 (in
     "nul-byte-guard.mjs",
     "live-harness-scratch-guard.mjs",
     "quality-check.mjs",
+    "ambient-sweep-report.mjs",
   ]) {
     test(`removing "${removed}" from the copy list goes RED`, () => {
       const reduced = ENFORCEMENT_CHECK_FILES.filter((n) => n !== removed);
@@ -862,14 +887,38 @@ describe("HYK-209-ci-copylist-3: 워크플로 참조 폐쇄 -- 음성 대조 (in
     });
   }
 
-  test("dropping the ambient-sweep-report exclusion goes RED (nothing may be silently uncovered)", () => {
-    const reduced = WORKFLOW_REF_EXCLUSIONS.filter(
-      (e) => e.main !== "ambient-sweep-report.mjs",
+  // HYK-368-install-gate-1: the old "빼면 빨강" cell (dropping the
+  // ambient-sweep-report EXCLUSION went red) is closed-side-flipped: the file
+  // is now copied, so what must go red is REMOVING it (or its pair test, or
+  // the marker-writing test) from the copy list -- the same gap re-opening.
+  for (const removed of AMBIENT_GATE_FILES) {
+    test(`removing "${removed}" from the copy list re-opens the ambient-sweep gap and goes RED`, () => {
+      const reduced = ENFORCEMENT_CHECK_FILES.filter((n) => n !== removed);
+      assert.equal(reduced.length, ENFORCEMENT_CHECK_FILES.length - 1);
+      const violations = findAmbientGateViolations(reduced);
+      assert.deepEqual(
+        violations.map((v) => v.main),
+        [removed],
+      );
+    });
+  }
+
+  test("re-adding ambient-sweep-report.mjs to the EXCLUSION list while it is in the copy list is reported as stale", () => {
+    const stale = findStaleWorkflowExclusions(
+      workflowCtx({
+        exclusions: [
+          ...WORKFLOW_REF_EXCLUSIONS,
+          { main: "ambient-sweep-report.mjs", kind: "x", reason: "probe" },
+        ],
+      }),
     );
-    const violations = findWorkflowRefViolations(
-      workflowCtx({ exclusions: reduced }),
+    assert.ok(
+      stale.some(
+        (s) =>
+          s.main === "ambient-sweep-report.mjs" &&
+          s.why === "already in the copy list",
+      ),
     );
-    assert.ok(violations.some((v) => v.main === "ambient-sweep-report.mjs"));
   });
 
   test("an exclusion with a blank reason goes RED (an exclusion needs its reason)", () => {
@@ -980,6 +1029,226 @@ describe("HYK-209-ci-copylist-3: 워크플로 참조 폐쇄 -- 합성 대상 sol
     }
   });
 });
+
+// HYK-368-install-gate-1: what the installed CI observer gate does ON A
+// TARGET, measured on a real mkdtemp solo-full install (nothing of this
+// machine's control room is touched). What is SIMULATED, stated plainly:
+//   - the marker JSON is written by hand in the exact shape the sweep test
+//     writes (files / duration_ms / head / node / full_ambient_sweep) -- the
+//     real marker comes only from the full nested sweep, which needs
+//     HARNESS_FULL_AMBIENT_SWEEP=1 and is CI-only;
+//   - the runner log is a one-line synthetic `ℹ skipped 0` file -- the real
+//     one comes from the target's `npm test` (package.json is the target's).
+// NOT simulated: the installer, the installed reporter/observer/registry, the
+// installed marker-writing test file, git in the target.
+// (A plain block of helpers and tests, no describe callback: eslint's
+// max-lines-per-function counts a describe callback as one 187-line function.)
+{
+  function childEnv() {
+    const env = { ...process.env };
+    for (const key of Object.keys(env)) {
+      if (
+        key.startsWith("NODE_TEST") ||
+        key === "HARNESS_FULL_AMBIENT_SWEEP" ||
+        key === "HARNESS_AMBIENT_SWEEP_MARKER"
+      ) {
+        delete env[key];
+      }
+    }
+    return env;
+  }
+
+  function installIntoSyntheticTarget(base) {
+    const targetRepo = path.join(base, "target-repo");
+    mkdirSync(targetRepo, { recursive: true });
+    execFileSync("git", ["-C", targetRepo, "init", "-q"]);
+    execFileSync(
+      process.execPath,
+      [
+        INSTALLER_PATH,
+        ...["--profile", "solo-full", "--repo-path", targetRepo],
+        ...["--control-room-path", path.join(base, "fake-control-room")],
+        ...["--github-repo", "someorg/somerepo", "--bot-account", "bot-x"],
+        ...["--verify-cmd", "npm test", "--notify-dir", path.join(base, "n")],
+        ...["--approver-login", "approver-x", "--approver-id", "1"],
+        ...["--workspaces-root", path.join(base, "workspaces")],
+        ...["--main-repo-path", path.join(base, "main-repo")],
+      ],
+      { encoding: "utf8", stdio: "pipe", timeout: 120000 },
+    );
+    execFileSync(
+      "git",
+      [
+        ...["-C", targetRepo, "-c", "user.name=t", "-c", "user.email=t@t"],
+        // The installer put commit-msg / pre-commit into the target's
+        // .git/hooks; this synthetic head commit is not what they guard, and
+        // running them would make the cell depend on `sh` + `node` on PATH.
+        ...["-c", `core.hooksPath=${path.join(base, "no-hooks")}`],
+        ...["-c", "commit.gpgsign=false", "commit", "-q", "--allow-empty"],
+        ...["-m", "synthetic target head"],
+      ],
+      { stdio: "pipe" },
+    );
+    const head = execFileSync("git", ["-C", targetRepo, "rev-parse", "HEAD"], {
+      encoding: "utf8",
+    }).trim();
+    return { targetRepo, head };
+  }
+
+  function runInTarget(targetRepo, args) {
+    return spawnSync(process.execPath, args, {
+      cwd: targetRepo,
+      env: childEnv(),
+      encoding: "utf8",
+      timeout: 120000,
+    });
+  }
+
+  test("the three ambient-gate files are on the target; the reporter prints ::notice and exits 0 for a good marker + clean runner log, and fails closed (::error, exit 1) for an absent marker or a missing runner log", () => {
+    const base = mkdtempSync(
+      path.join(realpathSync.native(tmpdir()), "hyk368-install-gate-1-"),
+    );
+    try {
+      const { targetRepo, head } = installIntoSyntheticTarget(base);
+      for (const name of AMBIENT_GATE_FILES) {
+        assert.ok(
+          existsSync(path.join(targetRepo, "scripts", "check", name)),
+          `${name} must be installed on the target`,
+        );
+      }
+      const marker = path.join(base, "ambient-sweep-ran.json");
+      writeFileSync(
+        marker,
+        JSON.stringify({
+          files: 5,
+          duration_ms: 2500,
+          head,
+          node: "v20.0.0",
+          full_ambient_sweep: "1",
+        }),
+      );
+      const logDir = path.join(targetRepo, ".harness");
+      mkdirSync(logDir, { recursive: true });
+      const reporter = path.join(
+        "scripts",
+        "check",
+        "ambient-sweep-report.mjs",
+      );
+
+      // closed side 1: no runner log yet -> observer cannot tell -> red.
+      const noLog = runInTarget(targetRepo, [reporter, marker]);
+      assert.equal(noLog.status, 1, noLog.stdout + noLog.stderr);
+      assert.match(noLog.stdout, /^::notice title=ambient-sweep::ran 5 files/m);
+      assert.match(
+        noLog.stdout,
+        /::error title=ci-skip-observe::OBSERVATION UNAVAILABLE/,
+      );
+
+      // good: marker for this head + a runner log that says nothing skipped.
+      writeFileSync(
+        path.join(logDir, "full-runner-1.log"),
+        "ℹ tests 1\nℹ skipped 0\n",
+      );
+      const good = runInTarget(targetRepo, [reporter, marker]);
+      assert.equal(good.status, 0, good.stdout + good.stderr);
+      assert.match(
+        good.stdout,
+        /^::notice title=ambient-sweep::ran 5 files in 2\.5 s /m,
+      );
+      assert.ok(!/::error/.test(good.stdout), good.stdout);
+
+      // closed side 2: the marker is missing -> red with the marker-not-found line.
+      const absent = runInTarget(targetRepo, [
+        reporter,
+        path.join(base, "absent.json"),
+      ]);
+      assert.equal(absent.status, 1);
+      assert.match(
+        absent.stdout,
+        /^::error title=ambient-sweep::marker not found at /m,
+      );
+    } finally {
+      rmSync(base, {
+        recursive: true,
+        force: true,
+        maxRetries: 5,
+        retryDelay: 200,
+      });
+    }
+  });
+
+  test("the installed marker-writing test file runs green on the target (single file, TAP, no sweep env)", () => {
+    const base = mkdtempSync(
+      path.join(realpathSync.native(tmpdir()), "hyk368-install-gate-1-"),
+    );
+    try {
+      const { targetRepo } = installIntoSyntheticTarget(base);
+      const r = runInTarget(targetRepo, [
+        "--test",
+        "--test-reporter=tap",
+        path.join("scripts", "check", "hyk359-ambient-env-regression.test.mjs"),
+      ]);
+      assert.equal(r.status, 0, r.stdout.slice(-2000) + r.stderr.slice(-2000));
+      assert.match(r.stdout, /^# fail 0$/m);
+    } finally {
+      rmSync(base, {
+        recursive: true,
+        force: true,
+        maxRetries: 5,
+        retryDelay: 200,
+      });
+    }
+  });
+
+  test("workflow-yaml-parse.test.mjs is deliberately NOT installed (decision with values): not in the copy list, not on the target, and if it WERE put there by hand it is RED at load on a target without prettier -- not a skip", () => {
+    assert.ok(
+      !ENFORCEMENT_CHECK_FILES.includes("workflow-yaml-parse.test.mjs"),
+      "copying it needs a reasoned INSTALL_NET_CLOSURE_KNOWN_EXCEPTIONS entry (install-net-closure runs every installed test on a target without prettier); decide that on purpose, not by editing this list alone",
+    );
+    const base = mkdtempSync(
+      path.join(realpathSync.native(tmpdir()), "hyk368-install-gate-1-"),
+    );
+    try {
+      const { targetRepo } = installIntoSyntheticTarget(base);
+      const file = path.join(
+        "scripts",
+        "check",
+        "workflow-yaml-parse.test.mjs",
+      );
+      assert.ok(
+        !existsSync(path.join(targetRepo, file)),
+        "the installer must not ship workflow-yaml-parse.test.mjs",
+      );
+      copyFileSync(path.join(REPO_ROOT, file), path.join(targetRepo, file));
+      const bare = runInTarget(targetRepo, [
+        "--test",
+        "--test-reporter=tap",
+        file,
+      ]);
+      assert.notEqual(bare.status, 0, bare.stdout + bare.stderr);
+      assert.match(
+        bare.stdout + bare.stderr,
+        /ERR_MODULE_NOT_FOUND|Cannot find package 'prettier'/,
+      );
+      assert.ok(
+        !/^# skipped [1-9]/m.test(bare.stdout),
+        "an import failure must not look like a skip",
+      );
+      // The "with prettier it is green" half is NOT linked in here on purpose:
+      // linking this repo's node_modules into the target and then removing the
+      // target tree would risk the recursive delete following the link into
+      // the real node_modules. This repo's own run of
+      // scripts/check/workflow-yaml-parse.test.mjs already proves it green.
+    } finally {
+      rmSync(base, {
+        recursive: true,
+        force: true,
+        maxRetries: 5,
+        retryDelay: 200,
+      });
+    }
+  });
+}
 
 // ⛔음성 대조 (negative control) + ★회귀 증명 (regression proof), both at
 // once: filter the REAL, CURRENT list down (in-memory only -- the real list

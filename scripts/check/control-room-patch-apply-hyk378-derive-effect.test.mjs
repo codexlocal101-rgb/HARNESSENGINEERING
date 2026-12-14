@@ -152,6 +152,7 @@ function harnessFor({ block, worktree, sessionHome }) {
 // ---- layer A: values, no PowerShell -------------------------------------
 
 test("A1: the #294 single-source CLI reproduces the spec's measured REAL folder name for the spec's worktree path (no filesystem access needed)", () => {
+  // abs-path-ok(synthetic): argv text for the derive CLI (pure string->name regex replace, no fs call) -- this call never opens the path
   const r = spawnSync(process.execPath, [CLI_PATH, SPEC_WORKTREE], {
     encoding: "utf8",
   });
