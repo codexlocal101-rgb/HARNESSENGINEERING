@@ -6,6 +6,9 @@ import {
   mkdirSync,
   writeFileSync,
   appendFileSync,
+  openSync,
+  readSync,
+  closeSync,
 } from "node:fs";
 import { join, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -4784,6 +4787,10 @@ const RETIRE_AUTHOR_SHADOW_RECORD_FILE = "shadow.jsonl";
 // path-identity.mjs SHADOW_LOG_MAX_BYTES 선례 -- 이 크기 이상이면 덧붙이지
 // 않는다(조용히).
 const RETIRE_AUTHOR_SHADOW_RECORD_MAX_BYTES = 5 * 1024 * 1024;
+// HYK-419 S1 3R (판정 2026-12-15 0620 §6-2 · 검토 1R P2-2): 덧붙이기 직전
+// «바로 직전 줄» 하나만 보려고 파일 끝에서 읽는 크기. 줄 하나는 수백 바이트라
+// 64KiB 면 충분하고, 5MB 근처 파일에서도 매 시도 같은 비용이다(전체 읽기 0).
+const RETIRE_AUTHOR_SHADOW_RECORD_TAIL_BYTES = 64 * 1024;
 
 const SHADOW_RECORD_LINE_RE =
   /^retire-author-shadow: ([A-Z][A-Z_]{0,39}) reason=(.*?) label=.*? \(shadow -- 아무것도 차단하지 않음\)(.*)$/;
@@ -4831,6 +4838,63 @@ function parseRetireAuthorShadowLine(line) {
   };
 }
 
+// HYK-419 S1 3R: 파일 끝 RETIRE_AUTHOR_SHADOW_RECORD_TAIL_BYTES 안에서 «마지막
+// 완전한 줄» 한 개의 글자를 돌려준다. 읽을 수 없으면 null(빈 파일 · 끝이
+// 줄바꿈이 아님 · 읽기 실패 · 줄이 읽기 크기보다 길어 잘림).
+function readLastShadowRecordLine(file, size) {
+  if (size <= 0) return null;
+  let fd = null;
+  try {
+    const start = Math.max(0, size - RETIRE_AUTHOR_SHADOW_RECORD_TAIL_BYTES);
+    const buf = Buffer.alloc(size - start);
+    fd = openSync(file, "r");
+    const got = readSync(fd, buf, 0, buf.length, start);
+    if (got !== buf.length || buf[buf.length - 1] !== 0x0a) return null;
+    const end = buf.length - 1;
+    if (end === 0) return null;
+    const nl = buf.lastIndexOf(0x0a, end - 1);
+    // 앞쪽에 줄바꿈이 없는데 읽기 시작점이 파일 처음이 아니면 줄이 잘렸다.
+    if (nl < 0 && start > 0) return null;
+    return buf.subarray(nl + 1, end).toString("utf8");
+  } catch {
+    return null;
+  } finally {
+    if (fd !== null) {
+      try {
+        closeSync(fd);
+      } catch {
+        // 닫기 실패도 소비를 막지 않는다.
+      }
+    }
+  }
+}
+
+// HYK-419 S1 3R: «바로 직전 줄» 이 새로 쓸 줄과 `recorded_at` 만 다르고 나머지
+// 칸이 모두 같으면 true(= 같은 판정의 되풀이 · 쓰지 않는다). 대조할 수 없는
+// 모든 경우(직전 줄을 못 읽음 · JSON 아님 · 객체 아님 · 칸 모양이 다름)는
+// false -- 기록이 사라지는 쪽으로 기울지 않는다.
+function isRepeatOfLastShadowRecordLine(file, size, row) {
+  const text = readLastShadowRecordLine(file, size);
+  if (text === null) return false;
+  let prev;
+  try {
+    prev = JSON.parse(text);
+  } catch {
+    return false;
+  }
+  if (prev === null || typeof prev !== "object" || Array.isArray(prev)) {
+    return false;
+  }
+  if (typeof prev.recorded_at !== "string") return false;
+  if (Object.keys(prev).join(",") !== Object.keys(row).join(",")) return false;
+  const strip = (r) => {
+    const copy = { ...r };
+    delete copy.recorded_at;
+    return JSON.stringify(copy);
+  };
+  return strip(prev) === strip(row);
+}
+
 // 그림자 판정 한 건 = 줄 한 개. ★조용히 건너뜀 -- 폴더 만들기 · 덧붙이기
 // 실패, 5MB 이상, harnessDir 없음 어느 것도 화면 · 반환값 · 종료 코드에
 // 닿지 않는다(그래서 try/catch 가 이 함수 «안»에 있다 · 호출자는 이 함수가
@@ -4870,6 +4934,9 @@ function recordRetireAuthorShadowLine({
         : "DONE",
       ...parseRetireAuthorShadowLine(line),
     };
+    // 같은 판정의 되풀이(예: 거부된 라운드를 폴링)는 파일을 채우지 않는다 --
+    // 화면 줄 · 반환값 · 종료 코드는 호출자 몫이라 여기서 건드리지 않는다.
+    if (isRepeatOfLastShadowRecordLine(file, size, row)) return;
     appendFileSync(file, `${JSON.stringify(row)}\n`, "utf8");
   } catch {
     // 기록 실패는 소비를 막지 않는다(판정 0320 §1 ⓑ) -- 조용히 건너뜀.
