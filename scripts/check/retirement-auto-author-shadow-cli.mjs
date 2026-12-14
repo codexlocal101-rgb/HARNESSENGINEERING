@@ -38,7 +38,13 @@ import { recheckBlockReasonForAutoAuthorShadow } from "./retirement-block-reason
 // (실제 저장소에서 «스폰»될 때만 로드된다)이라 아래 세 import 가 그 24개 격리
 // 시험의 정적 import 그래프를 건드리지 않는다. ⓒ dropped_at 정본 함수 · C 결속의
 // 정본 task_id 해석기 · ⓓ 표지 뒤 작성기.
-import { __probeFindArchivedRoundMeta } from "./dispatch-gate-decision.mjs";
+// HYK-419-refused-door-shadow-1: 같은 정본 모듈에서 R형 문 판정(디스크 사실 ->
+// 순수 코어)도 «그대로» 가져온다 -- 게이트 그림자 줄과 이 CLI 꼬리가 같은 함수를
+// 쓰므로 두 번 구현하지 않는다.
+import {
+  __probeFindArchivedRoundMeta,
+  __probeJudgeRefusedDoorFromDisk,
+} from "./dispatch-gate-decision.mjs";
 import { resolveHeaderTaskId } from "./header-task-id-shared.mjs";
 import { writeRetirementRecord } from "./retirement-record-writer.mjs";
 // HYK-419-autoauthor-shadow-4: 표지 기본 경로의 «관제실 루트» 는 글자로 적지
@@ -457,7 +463,52 @@ function buildOpenDoorLine({
   return `${judgedLine}${formatWouldAuthorSuffix(recheck)}${writeSuffix ?? ""}`;
 }
 
+// HYK-419-refused-door-shadow-1 -- «R형 입력» = 관측 지점이 정확히 REFUSED 인
+// 호출(소비 거부 길에서 부른 호출). 이때만 줄 «맨 끝»에 R형 문 판정 꼬리
+// ` rdoor=<코드>` 를 더한다 -- 다른 지점 · 지점 없음(기존 DONE 길)의 줄은 이 판
+// 이전과 바이트가 같다. 꼬리는 «적을 뿐»이다: 기록 작성 · 반납 호출 0 (S3 몫),
+// 판정이 던지면 `rdoor=OBSERVATION_ERROR` 로 정직하게 적고 줄 앞부분은 그대로다.
+const REFUSED_OBSERVATION_POINT = "REFUSED";
+
+function buildRefusedDoorTail({
+  role,
+  taskId,
+  harnessDir,
+  refusedDoorJudgeFn,
+}) {
+  try {
+    const resultText = readFileSync(
+      join(harnessDir, `${String(role).toLowerCase()}.md`),
+      "utf8",
+    );
+    const judged = refusedDoorJudgeFn({
+      role,
+      harnessDir,
+      resultText,
+      harnessTaskLabel: taskId,
+      admissionLedgerPath: resolveLedgerPathForShadow(harnessDir),
+    });
+    return ` rdoor=${judged.code}`;
+  } catch {
+    return " rdoor=OBSERVATION_ERROR";
+  }
+}
+
 export function buildShadowLine({
+  refusedDoorJudgeFn = __probeJudgeRefusedDoorFromDisk,
+  ...params
+}) {
+  const line = buildBaseShadowLine(params);
+  if (params.observationPoint !== REFUSED_OBSERVATION_POINT) return line;
+  return `${line}${buildRefusedDoorTail({
+    role: params.role,
+    taskId: params.taskId,
+    harnessDir: params.harnessDir,
+    refusedDoorJudgeFn,
+  })}`;
+}
+
+function buildBaseShadowLine({
   role,
   taskId,
   harnessDir,

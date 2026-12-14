@@ -101,7 +101,21 @@ import {
 // RUNNER_GREEN_UNREACHABLE_AT_HEAD-only helper) used to be defined in this
 // file, with a byte-drifted twin in admission-completion-adapter.mjs -- see
 // retirement-block-reason-shared.mjs's header for the merge rationale.
-import { confirmRetirementBlockReason } from "./retirement-block-reason-shared.mjs";
+import {
+  confirmRetirementBlockReason,
+  recheckBlockReasonForAutoAuthorShadow,
+} from "./retirement-block-reason-shared.mjs";
+// HYK-419-refused-door-shadow-1 (판정 0320 §1 ⓐ · PM 설계 S2): R형 문 «그림자»
+// 판정 코어(순수). 이 import 의 결과는 화면 줄 1개에만 쓰인다 -- 게이트 판정 ·
+// 종료 코드를 바꾸는 값으로 흘러가지 않는다(아래 emitRefusedDoorShadowLine).
+// ⛔이 새 import 도 이 파일을 격리 clone 하는 시험들의 고정 목록
+// (dispatch-gate-decision-deps.mjs DISPATCH_GATE_DECISION_SIBLINGS)에 함께 넣었다.
+import {
+  judgeRefusedDoor,
+  REFUSED_STATE,
+  REFUSED_STATE_EXPECTED_REASON,
+  REFUSED_DOOR_CODE,
+} from "./retirement-refused-door-core.mjs";
 // HYK-307-order-1 §1: the delivery-time round-task snapshot (§ bestEffortSnapshotRoundTaskFile
 // below) reuses this existing, already-tested preservation primitive
 // (envelope-archive.mjs, HYK-204/HYK-241) rather than inventing a second
@@ -2359,6 +2373,141 @@ function resolveRetirementArchiveCandidate(
 // fixture -- tests spawn it at its real repo path instead -- so no
 // sibling-list update was needed on this side.
 
+// ===========================================================================
+// HYK-419-refused-door-shadow-1 (판정 0320 §1 ⓐ · PM 설계 1R §Q-B B1 §Q-C C1
+// §다 S2) -- «R형 문»(소비 거부 라운드: STALE · 러너 계약) 그림자.
+//
+// ★그림자다(기록 0 · 반납 0 · 판정 0): 아래 함수들은 디스크 사실을 «모아»
+// 순수 코어(retirement-refused-door-core.mjs)에 넘기고, 돌아온 코드를 stderr
+// 한 줄로 «적을 뿐»이다. 이 줄을 읽는 코드는 저장소에 없다(`git grep
+// 'refused-door='` -- 시험 파일과 이 파일뿐). 게이트 결정 · 종료 코드 · 다른
+// 모든 화면 줄은 이 함수들이 있든 없든 바이트가 같다 -- 배달기(관제실
+// dispatch-worker.ps1)는 게이트를 `& node <gate> …` 로 부르고 종료 코드로만
+// 가른다(읽기만 재확인 · 결과 파일 참조).
+//
+// ★R형 판정(누가 «R형 라운드»라고 주장하는가): 디스크에 남은 거부 «증거»로만
+// 정한다 -- ⑴ 러너 계약 거부 1줄 기록(`receipts/<role>-runner-contract-refused-
+// <라벨>.json` · relay-handshake.mjs 가 남김)이 있으면 RUNNER_CONTRACT 주장 ⑵
+// 없으면 공용 재확인이 DONE_PREDATES_DROPPED_AT 를 «참»이라 하면 STALE 주장 ⑶
+// 둘 다 아니면 R형이 아니다(줄을 내지 않는다 · 판정 대상 아님). 주장은 문의
+// 입구일 뿐이고, 사유가 «정확히 1개 참»인지 · 지문 · 에코는 코어가 따로 대조한다.
+// ===========================================================================
+
+// 거부 1줄 기록 파일명 규칙은 relay-handshake.mjs sanitizeRunnerContractRefusal
+// Label 과 retirement-block-reason-shared.mjs deriveRefusalRecordRelPath 와 같은
+// 규칙의 의도적 복제다(그 두 파일을 끌어들이지 않는다 -- 후자는 export 가 없고
+// 이 라운드 범위에서 고치지 않는다).
+function refusedDoorRefusalRecordExists(harnessDir, role, harnessTaskLabel) {
+  const label = String(harnessTaskLabel).replace(/[^A-Za-z0-9._-]/g, "_");
+  const spellings = [
+    ...new Set([
+      String(role),
+      String(role).toLowerCase(),
+      String(role).toUpperCase(),
+    ]),
+  ];
+  return spellings.some((spelling) =>
+    existsSync(
+      join(
+        harnessDir,
+        "receipts",
+        `${spelling}-runner-contract-refused-${label}.json`,
+      ),
+    ),
+  );
+}
+
+// 보관함(`rounds/<role>-r<N>.md`) 전부를 «거르지 않고» 사실 목록으로 만든다 --
+// 어느 사본이 이 라운드의 것인지는 코어가 에코로 가른다.
+function collectRefusedDoorArchives(harnessDir, role) {
+  let names;
+  try {
+    names = readdirSync(join(harnessDir, "rounds"));
+  } catch {
+    return [];
+  }
+  const pattern = new RegExp(`^${role}-r\\d+\\.md$`, "i");
+  const archives = [];
+  for (const name of names) {
+    if (!pattern.test(name)) continue;
+    let raw;
+    try {
+      raw = readFileSync(join(harnessDir, "rounds", name), "utf8");
+    } catch {
+      continue;
+    }
+    const stripped = stripArchiveEnvelopeHeader(raw);
+    const echo = resolveHeaderTaskId(stripped);
+    archives.push({
+      path: `rounds/${name}`,
+      taskIdEcho: echo.ok ? echo.id : null,
+      fingerprint: computeConsumptionResultFingerprint(stripped),
+      envelopeBindingValid: resolveEnvelopeBindingValidity(raw, stripped),
+    });
+  }
+  return archives;
+}
+
+function deriveRefusedDoorClaim(refusalRecordPresent, confirmedCodes) {
+  if (refusalRecordPresent) return REFUSED_STATE.RUNNER_CONTRACT;
+  if (
+    confirmedCodes.includes(REFUSED_STATE_EXPECTED_REASON[REFUSED_STATE.STALE])
+  ) {
+    return REFUSED_STATE.STALE;
+  }
+  return undefined;
+}
+
+// 디스크 사실 -> 코어 판정. 그림자 CLI(retirement-auto-author-shadow-cli.mjs)도
+// 같은 함수를 부른다(두 번 구현하지 않는다). resultText 는 live `<role>.md` 의
+// 내용이어야 한다(재확인 함수도 같은 파일을 harnessDir 에서 읽는다).
+function judgeRefusedDoorFromDisk({
+  role,
+  harnessDir,
+  resultText,
+  harnessTaskLabel,
+  admissionLedgerPath,
+}) {
+  const recheck = recheckBlockReasonForAutoAuthorShadow({
+    role,
+    harnessTaskLabel,
+    harnessDir,
+    ledgerPath: admissionLedgerPath,
+    // 정본 퇴역 재확인(evaluateRetirementDecision)과 같은 dropped_at 출처.
+    droppedAtResolver: (ctx) =>
+      findArchivedRoundMeta(ctx.harnessDir, ctx.role, ctx.harnessTaskLabel)
+        ?.droppedAt,
+  });
+  const confirmedReasonCodes = Array.isArray(recheck?.confirmedCodes)
+    ? recheck.confirmedCodes
+    : [];
+  return judgeRefusedDoor({
+    refusalState: deriveRefusedDoorClaim(
+      refusedDoorRefusalRecordExists(harnessDir, role, harnessTaskLabel),
+      confirmedReasonCodes,
+    ),
+    harnessTaskLabel,
+    liveFingerprint: computeConsumptionResultFingerprint(resultText),
+    archives: collectRefusedDoorArchives(harnessDir, role),
+    confirmedReasonCodes,
+  });
+}
+export { judgeRefusedDoorFromDisk as __probeJudgeRefusedDoorFromDisk };
+
+// 게이트 그림자 줄 -- R형 라운드를 볼 때만 stderr 한 줄. 판정 함수가 던지면
+// 조용히 건너뛴다(게이트 결과 무변). ⛔이 함수는 값을 돌려주지 않는다.
+function emitRefusedDoorShadowLine(context) {
+  try {
+    const judged = judgeRefusedDoorFromDisk(context);
+    if (judged.code === REFUSED_DOOR_CODE.NOT_REFUSED_TYPE) return;
+    console.error(
+      `dispatch-gate-decision (shadow -- 아무것도 막지 않음 · 기록 0) refused-door=${judged.code} label=${context.harnessTaskLabel}`,
+    );
+  } catch {
+    // 그림자 실패는 게이트를 건드리지 않는다.
+  }
+}
+
 // 이 축의 메인 진입점. checkRetirementRecord(코어)의 판정을 그대로
 // 내놓는다(RETIRED면 null=ALLOW, 아니면 {state, allow:false, reason}) --
 // abort 축의 evaluateAbortRecordDecision과 동일한 관례, 조용한 통과/조용한
@@ -2420,6 +2569,18 @@ function evaluateRetirementDecision({
   });
   if (candidates.length > 0) {
     console.error(`dispatch-gate-decision ${verdict.reason}`);
+  }
+  // HYK-419-refused-door-shadow-1: 은퇴 기록이 «아직 없는» R형 라운드(S3 가
+  // 기록을 쓸 자리)에서만 그림자 줄 1개 -- 기록이 이미 있는 라운드의 화면 줄은
+  // 바이트가 같다. 결과(null/{state,allow,reason})는 이 줄과 무관하다.
+  if (verdict.state === RETIREMENT_RECORD_STATE.NO_RECORD) {
+    emitRefusedDoorShadowLine({
+      role,
+      harnessDir,
+      resultText,
+      harnessTaskLabel,
+      admissionLedgerPath,
+    });
   }
   if (verdict.state === RETIREMENT_RECORD_STATE.RETIRED) return null;
   return { state: verdict.state, allow: false, reason: verdict.reason };
