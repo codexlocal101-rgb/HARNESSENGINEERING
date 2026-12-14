@@ -1,4 +1,5 @@
-import { readFileSync } from "node:fs";
+import { readFileSync, realpathSync } from "node:fs";
+import { basename, dirname, isAbsolute } from "node:path";
 import { normalizeAbsolute } from "./path-normalize.mjs";
 
 const WRITE_TOOLS = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
@@ -37,7 +38,25 @@ const LINEAR_WRITE_TOOL_RE =
 // derive its fixtures from whatever value is actually live, in this repo
 // or an installed copy, instead of duplicating the literal a second time.
 export const CONTROL_ROOM_ROOT = "D:/문서관리/하네스-관제실";
+
+// HYK-512-pm-temp-1 (owner ruling 2026-12-13 2120 §1): the scratchpad allow
+// used to be "the spelled path CONTAINS appdata/local/temp/claude/" -- so a
+// folder with that spelling in ANY repo or drive passed (a live hole). It is
+// now: the path, resolved to its REAL location, must START under
+// `<this user's real temp root>/claude/`. The temp root is read from the
+// environment (resolveTempRoot) and resolved to a real path; if it cannot be
+// read or resolved, ONLY this allow closes (the control-room allow is a
+// separate branch and is untouched).
+//
+// The old spelling below is kept for two reasons, neither of which is "the
+// substring decides": (1) it is a NECESSARY, never sufficient, condition --
+// so the new allow set is a subset of the old one by construction (this fix
+// may only shrink what PM can write, "old refuse -> new allow = 0"); (2) its
+// last segment is the single source of the `claude` folder name (this file's
+// engine-name literal count is pinned by engine-name-literal-allowlist.json,
+// which is outside this round's scope, so the name is derived, not respelled).
 const SCRATCHPAD_MARKER = "appdata/local/temp/claude/";
+const SCRATCHPAD_FOLDER = SCRATCHPAD_MARKER.split("/").filter(Boolean).pop();
 
 // HYK-309 2R (REVIEW P2): exported with an optional `root` override (default
 // preserves checkPmGuard's exact prior behavior, which always calls this
@@ -55,15 +74,106 @@ export function isControlRoomPath(normalized, root = CONTROL_ROOM_ROOT) {
   return lower === rootLower || lower.startsWith(`${rootLower}/`);
 }
 
-function isScratchpadPath(normalized) {
-  return normalized.toLowerCase().includes(SCRATCHPAD_MARKER);
+// Comparison key: forward slashes, no trailing slash. Folded to lower case only
+// where the filesystem itself is case-insensitive (Windows, macOS default) --
+// on a case-sensitive filesystem `/X/y` and `/x/y` are different folders and
+// must not be equated by a real-path comparison. (The marker pre-check below
+// stays lower-case on every platform: it is the old, wider condition.)
+const FOLD_CASE = process.platform === "win32" || process.platform === "darwin";
+const fold = (s) => (FOLD_CASE ? s.toLowerCase() : s);
+function pathKey(p) {
+  return fold(p.replace(/\\/g, "/").replace(/\/+$/, ""));
+}
+
+// The one place the "starts under <temp root>/claude/" comparison lives, on
+// two already-resolved keys. Exported so a test can pin it with synthetic
+// strings on any platform (start-of-path, not "somewhere inside").
+export function startsUnderScratchpad(realKey, rootKey) {
+  return realKey.startsWith(`${rootKey}/${SCRATCHPAD_FOLDER}/`);
+}
+
+// The user's real temp root, or null when it cannot be read / resolved.
+// Source = the environment variables the OS and Node themselves use for the
+// per-user temp folder (Windows: TEMP then TMP; elsewhere: TMPDIR, TMP, TEMP
+// -- the same order as os.tmpdir(), which is where the seat's scratchpad is
+// created). os.tmpdir() itself is NOT used: when the variables are unset it
+// silently falls back to a machine-wide folder (%SystemRoot%\temp, /tmp),
+// which is not "this user's temp root" and must not become an allow root.
+// The value must be an absolute path that really exists; it is resolved with
+// realpath.native, which also expands 8.3 short names (ADMINI~1) and junction
+// / symlink hops. Exported with injectable env/platform so tests can
+// synthesize a temp root instead of depending on the machine's real one.
+export function resolveTempRoot(
+  env = process.env,
+  platform = process.platform,
+) {
+  const names =
+    platform === "win32" ? ["TEMP", "TMP"] : ["TMPDIR", "TMP", "TEMP"];
+  let raw = "";
+  for (const name of names) {
+    const value = env ? env[name] : undefined;
+    if (typeof value === "string" && value !== "") {
+      raw = value;
+      break;
+    }
+  }
+  if (raw === "" || !isAbsolute(raw)) return null;
+  try {
+    return pathKey(realpathSync.native(raw));
+  } catch {
+    return null;
+  }
+}
+
+// Resolves an absolute, already-normalized path to its real location even
+// when the target (and some of its parents) do not exist yet -- a PM's first
+// write to a new file is the normal case. The nearest EXISTING ancestor is
+// resolved with realpath.native (8.3 names, junctions and symlinks included)
+// and the not-yet-existing tail is appended unchanged. Returns null (= treat
+// as "not provably inside") for anything that is not absolute on this host
+// and for any filesystem error other than "does not exist". (UNC and device
+// spellings never reach the filesystem as such: normalizeAbsolute has already
+// collapsed their leading `//` into a rooted path on the current drive, which
+// can only be looked up locally and never matches the temp root.)
+function resolveRealPath(normalized) {
+  if (!isAbsolute(normalized)) return null;
+  let head = normalized;
+  const tail = [];
+  for (;;) {
+    try {
+      const real = pathKey(realpathSync.native(head));
+      return tail.length > 0 ? `${real}/${fold(tail.join("/"))}` : real;
+    } catch (error) {
+      const code = error && error.code;
+      if (code !== "ENOENT" && code !== "ENOTDIR") return null;
+      const parent = dirname(head);
+      if (parent === head || !isAbsolute(parent)) return null;
+      tail.unshift(basename(head));
+      head = parent;
+    }
+  }
+}
+
+function isScratchpadPath(normalized, env) {
+  // Necessary condition (see the comment at SCRATCHPAD_MARKER): keeps the new
+  // allow set inside the old one. Never sufficient on its own.
+  if (!normalized.toLowerCase().includes(SCRATCHPAD_MARKER)) return false;
+  const root = resolveTempRoot(env);
+  if (root === null) return false;
+  const real = resolveRealPath(normalized);
+  if (real === null) return false;
+  return startsUnderScratchpad(real, root);
 }
 
 // PM-only PreToolUse guard: outside a PM session this is a no-op (other
 // roles are role-guard's concern). Inside a PM session, writes are
 // allow-listed to the control room + scratchpad, and Linear's write MCP
 // tools are blocked outright — PM proposes, it does not commit.
-export function checkPmGuard({ role, toolName, filePath }) {
+//
+// `env` (default: the real process environment) is where the user's temp root
+// is read from; tests inject a synthetic one. The hook entry point below never
+// passes it.
+export function checkPmGuard({ role, toolName, filePath, env = process.env }) {
   if (role !== "PM") {
     return { ok: true, reason: "pm-guard: not a PM session; not regulated" };
   }
@@ -87,7 +197,7 @@ export function checkPmGuard({ role, toolName, filePath }) {
   }
 
   const normalized = normalizeAbsolute(filePath);
-  if (isControlRoomPath(normalized) || isScratchpadPath(normalized)) {
+  if (isControlRoomPath(normalized) || isScratchpadPath(normalized, env)) {
     return { ok: true, reason: `pm-guard: PM write allowed for '${filePath}'` };
   }
 
