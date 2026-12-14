@@ -198,6 +198,17 @@ export const MENTION_BASELINE = Object.freeze([
       "scripts/check/fixtures/control-room-dispatch-worker-2026-12-09-hyk402-s3-enforce-applied.ps1.txt",
     role: "copy",
   },
+  // HYK-474-cap-override-b-2 (판정 1320 §2 · 설계 2R (마)): 조각 B 패치 적용본 -- 편집 두 곳이
+  // 래퍼 함수 «밖»이라 지문이 12-07 사본과 같지만, 이 사본은 «등록 복사본»(copy)이 아니라
+  // 참조(reference)로 둔다: 지문 고정은 control-room-patch-apply-hyk474b-collect.test.mjs 의
+  // 전용 칸이 한다(복사본 목록을 늘리면 기존 «정확히 N개» 단언이 바뀐다).
+  {
+    relPath:
+      "scripts/check/fixtures/control-room-dispatch-worker-2026-12-11-hyk474b-cap-override-applied.ps1.txt",
+    role: "reference",
+    reason:
+      "HYK-474 조각 B 패치(상한 덮어쓰기 인자 2곳)를 12-07 사본에 적용한 고정 사본 · 편집이 래퍼 함수 본문 밖이라 지문 64e900c5 불변 · 그 불변은 control-room-patch-apply-hyk474b-collect.test.mjs 의 wrapper fingerprint 칸이 직접 잰다",
+  },
   // -- HYK-507-canonical-fp-2 (판정 1258 정본 승계): the three copies below
   // held the 910dfbcd (HYK-271 wire applied) body and are no longer
   // registered copies; they stay as frozen history, bytes untouched --

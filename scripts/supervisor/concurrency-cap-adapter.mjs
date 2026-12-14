@@ -39,6 +39,8 @@
 //   확정, coder-task.md §2).
 
 import { readFileSync, statSync } from "node:fs";
+// HYK-474 조각 B 6R: 「아래」 판정의 위치 + 신원은 공용 모듈이 한다(이 파일에 자체 층 없음).
+import { resolveWriteTarget } from "../check/path-identity.mjs";
 
 export const CONCURRENCY_CAP_REASON = Object.freeze({
   INVALID_ARGUMENTS: "INVALID_ARGUMENTS",
@@ -187,6 +189,11 @@ export const CAP_OVERRIDE_STATUS = Object.freeze({
   POLICY_UNSET: "POLICY_UNSET",
   WINDOW_INVALID: "WINDOW_INVALID",
   FUTURE_DATED: "FUTURE_DATED",
+  // HYK-474 조각 B -- «근거 뿌리» 인자가 있는 호출(strict)에서만 나오는 사유.
+  ROOT_UNSET: "ROOT_UNSET",
+  ROLE_NOT_ORCH: "ROLE_NOT_ORCH",
+  REF_UNSAFE_PATH: "REF_UNSAFE_PATH",
+  REF_OUTSIDE_ROOT: "REF_OUTSIDE_ROOT",
 });
 
 // time-authority.mjs MAX_FUTURE_SKEW_MS 와 같은 값(5분). 새 import 를 만들지
@@ -416,6 +423,262 @@ function checkReason(doc, repo, refExists) {
   return null;
 }
 
+// ===========================================================================
+// HYK-474 조각 B (책임자 판정 0220 §2 · 0620 §3-1 · 1247 §3 · 1320 §2) -- 근거 뿌리.
+//
+// `resolveEffectiveCap` 에 `evidenceRoot` 인자가 «주어지면»(문자열 또는 null =
+// strict) 위 조각 A 판정이 전부 통과한 «APPLIED 후보» 에 한해 아래를 더 건다:
+//   1. written_by.role 이 정확히 "ORCH" 인가(대소문자 · 앞뒤 공백 무시 안 함 --
+//      덮어쓰기 파일은 ORCH 도구가 정확히 이 낱말로 쓰므로 느슨하게 받을 이유가
+//      없다 · fail-closed).
+//   2. reason_ref 에 `\\?\` `\\.\` `\??\` 접두 · 명명 파이프 · 드라이브 문자 말고
+//      `:`(대체 스트림) · NUL 이 있으면 거부(뿌리 인자와 무관 -- 내림에도 건다).
+//   3. 뿌리 인자가 null 이면 «올림 · 내림 · 같은 값 모두» 무조건 무시(ROOT_UNSET ·
+//      판정 1822 §3-2) -- 뿌리 없이 덮어쓰기가 통하는 길 0(관계없는 파일 하나로 최대
+//      12시간 전면 정지가 되는 길을 남기지 않는다 · 브레이크는 배달기 경로 세 플래그로
+//      늘 쓸 수 있다). role(1) · 접두(2) 검사는 뿌리와 무관하게 그 앞에서 그대로 건다.
+//      뿌리가 있으면: «올림»(값 > 저장소 값)은 reason_ref 가 `<뿌리>/보내는함/` 아래의
+//      «실재 파일»이어야 하고, «내림 · 같은 값»은 `<뿌리>/보내는함/` 또는
+//      `<뿌리>/받는함/` 아래여야 한다.
+//
+// «아래」 판정 (HYK-474 조각 B 6R · 판정 1820 §2 · 2020 §1) -- 이 파일은 신원 층을
+// «따로 들고 있지 않는다». 공용 모듈 `../check/path-identity.mjs` 의 `resolveWriteTarget`
+// 이 «위치(realpath) + 파일 신원(ino 0 이면 못 얻음)» 을 판정하고, 이 파일은 그 답을
+// 읽기만 한다:
+//   ⑴ ★좁히는 한 줄(7R · 판정 0020 §2-1): reason_ref 와 뿌리가 «이 플랫폼의 절대 경로 꼴»
+//      (Windows = 드라이브 문자 꼴 · 그 밖 = `/` 꼴)이 아니면 파일시스템을 보기 «전에» 거부.
+//   ⑵ 뿌리와 reason_ref 를 둘 다 공용 모듈에 넘긴다 -- 후보 «전부» kind = local 이고
+//      뿌리 안(inside)이어야 한다. 신원을 못 얻음(ino 0 · 조상 stat 오류 · 시간 초과 ·
+//      throw · 원격 · 비정규 이름) = 거부(사유 줄에 이유).
+//   ⑵' ★한 번 푼 경로 공유(7R · 판정 0020 §2-2): «근거가 실존 일반 파일 · 뿌리가 폴더» 확인은
+//      원 문자열이 아니라 위 ⑵ 에서 모듈이 돌려준 후보의 «실제 경로(canonical)» 에 대해 한다
+//      (후보 «전부»). 6R 은 이 확인을 원 문자열(작업 폴더 기준)로, 위치 판정을 모듈(뿌리 기준)로
+//      «따로» 풀어 상대 경로에서 옛 판이 거부한 입력을 받았다(6R 검토 1R P1-1).
+//   ⑶ ★정확 접두 한 줄(판정 2020 §1): 모듈이 돌려준 근거의 canonical 이 뿌리의 canonical
+//      + 구분자(win32 `\` · 그 밖 `/`)로 «대소문자 그대로» 시작해야 한다. 모듈의 inside 는
+//      소문자로 접어 비교하므로(쓰기 훅 «막을 목록» 에는 안전한 쪽) «받아 줄 목록» 인 이
+//      판정에서는 접으면 같아 보이는 다른 폴더(켈빈 기호 쌍둥이 따위)를 뿌리 안으로 받아
+//      버린다 -- 이 한 줄이 그 길을 닫는다(좁히기만 한다).
+//   ⑷ 뿌리 바로 아래 첫 마디가 허용 폴더 이름(올림 = `보내는함` · 내림 = `보내는함` 또는
+//      `받는함`)과 «글자 그대로» 같고 그 아래에 파일이 있어야 한다.
+// 공용 모듈은 이 라운드에서 한 줄도 바꾸지 않았다.
+//
+// 정직 한계: 하드 링크는 못 가린다(같은 파일 신원이 뿌리 안과 밖 두 곳에 이름을 가질
+// 수 있고 이 검사는 «열린 경로의 위치»를 본다 · 판정 0620 §3-1). ORCH 는 `보내는함`
+// 에도 쓸 수 있다 -- 위조 방지가 아니다(role 도 ORCH 가 적는 글자다). 공용 모듈의 두 번째
+// 소비자라서 모듈 API 가 바뀌면(HYK-512 강제 조각) 이 파일 시험도 움직인다.
+// ===========================================================================
+const INBOX_SEGMENT = "받는함";
+const REQUIRED_ROLE = "ORCH";
+// 공용 모듈 판정 «한 번»(뿌리 1 + 근거 1 각각)에 주는 시간 예산(ms). 실측: 통역 보내는함
+// 936 + 받는함 3906 실파일의 판정 최대 1.31 ms(5R §2) -- 그 약 1500 배. 모듈 기본값(200 ms ·
+// 쓰기 훅의 짧은 예산)보다 크게 둔 까닭: 이 호출은 어드미션 CLI 한 번에 한 번이고, 느린 공유
+// 폴더에서 근거가 «시간 초과로 거부» 되면 올림이 조용히 무시된다(브레이크는 늘 쓸 수 있다).
+export const EVIDENCE_BUDGET_MS = 2000;
+
+// `\\?\` · `\\.\`(명명 파이프 `\\.\pipe\x` 포함) · `\??\` · 슬래시 짝.
+const DEVICE_PREFIX = /^(?:[\\/]{2}[?.][\\/]|[\\/]\?\?[\\/])/;
+
+// reason_ref 문자열 «모양» 거부(파일시스템을 보지 않는다).
+export function isUnsafeRefPath(refPath) {
+  if (typeof refPath !== "string" || refPath.length === 0) return true;
+  if (refPath.includes("\0")) return true;
+  if (DEVICE_PREFIX.test(refPath)) return true;
+  // 드라이브 문자 `X:` 하나만 `:` 를 가질 수 있다 -- 그 밖의 `:` 는 대체 스트림
+  // (`file.md:stream` · `dir::$INDEX_ALLOCATION`) 또는 폴더 스트림 모양이다.
+  return refPath.replace(/^[A-Za-z]:/, "").includes(":");
+}
+
+// 공용 모듈이 «지금 판정을 못 내렸다» 고 말하는 후보 한 개의 사유 줄(원격 · 신원 못 얻음
+// (ino 0 · 조상 stat 오류) · 비정규 이름). kind 가 local 이면 null.
+function unusableCandidate(c) {
+  if (c.kind === "local") return null;
+  return `${c.kind}${c.reason ? `: ${c.reason}` : ""}`;
+}
+
+const outsideFailure = (detail) => ({
+  ok: false,
+  status: CAP_OVERRIDE_STATUS.REF_OUTSIDE_ROOT,
+  detail,
+});
+
+const NOT_ABSOLUTE_DETAIL =
+  "reason_ref and evidence root must both be absolute paths (drive-letter form on Windows, '/' form elsewhere)";
+const NON_CANONICAL_DETAIL =
+  "reason_ref path has an empty, '.' or '..' segment (not normalised, rejected)";
+
+// 좁히는 한 줄의 판정(판정 0020 §2-1): «이 플랫폼의 절대 경로 꼴» 인가. ABSOLUTE_PATH_SHAPE
+// (아래 선언)를 쓰되, 그것이 받는 `\\`(UNC · 장치 접두)와 한 칸 `/` 는 Windows 에서 드라이브 문자가
+// 없는 꼴이다 -- 공용 모듈은 로컬 관리 공유(`\\localhost\C$\…`)를 이름으로 드라이브에 묶고
+// `/c/…` · `/mnt/c/…` 를 `C:` 로 읽으므로, 이 꼴을 받으면 «옛 판이 거부한 입력을 새 판이 받는» 길이
+// 된다(입력 꼴 표 〔직접〕). 그래서 Windows 는 드라이브 문자 꼴만 · 그 밖은 `/` 꼴만 받는다.
+function isAbsoluteForHost(p, platform) {
+  if (typeof p !== "string" || !ABSOLUTE_PATH_SHAPE.test(p)) return false;
+  return platform === "win32" ? !"\\/".includes(p[0]) : p[0] === "/";
+}
+
+const bothAbsolute = (refPath, root, platform) =>
+  isAbsoluteForHost(refPath, platform) && isAbsoluteForHost(root, platform);
+
+// 입력 꼴 판정(파일시스템을 보지 않는다) -> 사유 줄 | null. 두 줄 모두 «좁히기만» 한다.
+//   첫 줄(판정 0020 §2-1): 근거와 뿌리가 절대 경로 꼴이 아니면 거부.
+//   둘째 줄: 근거에 빈 칸 · `.` · `..` 마디(끝 구분자 포함)가 있으면 거부. 공용 모듈은 이 마디를
+//   «글자로» 접어 풀지만(`a/ghost/../b` · `file.md/`) 리눅스 커널은 «실제로» 풀어 ENOTDIR · ENOENT
+//   로 거부한다 -- 이 줄이 없으면 리눅스에서 옛 판이 거부한 입력을 새 판이 받는다. Windows 는 두 판
+//   모두 글자로 접어 같다(입력 꼴 표). 운영 경로는 checkReason 이 같은 규칙을 이미 건다.
+function inputProblem(refPath, root, platform) {
+  if (!bothAbsolute(refPath, root, platform)) return NOT_ABSOLUTE_DETAIL;
+  if (hasNonCanonicalSegment(refPath)) return NON_CANONICAL_DETAIL;
+  return null;
+}
+
+// ⑵ stat: «모듈이 돌려준 실제 경로(canonical)» 에 대해 근거는 일반 파일 · 뿌리는 폴더인가
+// (후보 «전부»). 원 문자열은 stat 하지 않는다 -- 한 번 푼 경로를 위치 판정과 같이 쓴다(판정 0020
+// §2-2). 문제가 있으면 사유 줄, 없으면 null.
+function statProblem(refCs, rootCs, statFn) {
+  try {
+    for (const c of refCs) {
+      if (!statFn(c.canonical, { bigint: true }).isFile()) {
+        return "reason_ref is not a regular file";
+      }
+    }
+    for (const c of rootCs) {
+      if (!statFn(c.canonical, { bigint: true }).isDirectory()) {
+        return "evidence root is not a folder";
+      }
+    }
+  } catch (err) {
+    return `reason_ref / evidence root could not be resolved (${err && err.code ? err.code : "error"})`;
+  }
+  return null;
+}
+
+// ⑵ 공용 모듈 판정(뿌리 · 근거 각각 한 번) -> {rootCs, refCs} | {detail}
+function judgeWithModule(refPath, root, io) {
+  const opts = { root, budgetMs: EVIDENCE_BUDGET_MS };
+  for (const key of ["statFn", "realpathFn", "platform", "clock"]) {
+    if (io[key] !== undefined) opts[key] = io[key];
+  }
+  // 시험 주입 통로 1개(8R · 판정 0520 §8-6): 공용 모듈이 «후보 0개» 를 돌려주는 경우는 실제 입력으로는
+  // 닿지 않아 주입으로만 만든다. 운영 호출자는 io 를 넘기지 않는다(그러면 공용 모듈 그대로).
+  const resolve = io.resolveFn ?? resolveWriteTarget;
+  try {
+    return {
+      rootCs: resolve(root, opts).candidates,
+      refCs: resolve(refPath, opts).candidates,
+    };
+  } catch (err) {
+    return {
+      detail:
+        err && err.message === "over budget"
+          ? `path judgement ran over its time budget (${EVIDENCE_BUDGET_MS} ms)`
+          : "path judgement failed",
+    };
+  }
+}
+
+// 후보 «전부» 가 local 이어야 한다(아니면 사유 줄 · 있으면 undefined). 후보가 «0개» 이면 사유 줄
+// `no candidate`: 빈 목록 위의 «전부 …» 검사는 모두 공허하게 참이라 이 줄이 없으면 근거가 받아진다
+// (statProblem · underRootExactly · rootIsItself 모두). 오늘의 모듈은 비어 있지 않은 입력이면 원 글자를
+// 늘 후보로 넣고(candidateTexts) 빈 입력은 위 좁히는 한 줄이 먼저 막아 실제 입력으로는 닿지 않는다 --
+// 7R 은 그래서 이 줄을 «죽은 층» 이라 뺐고, 8R 이 되살렸다(판정 0520 §8-6 · 7R 검토 P2-1: 공용 모듈
+// API 가 바뀔 때의 fail-open 방지 · 6R 판의 그 줄 그대로).
+function identityProblem(cs) {
+  return cs.length === 0
+    ? "no candidate"
+    : cs.map(unusableCandidate).find((s) => s !== null);
+}
+
+// ⑶ ⑷ 정확 접두 + 첫 마디. canonical 은 모듈이 돌려준 «실제 경로» 다.
+function underRootExactly(rootCs, refCs, folders, sep) {
+  const folderSet = new Set(folders);
+  for (const r of rootCs) {
+    const rootBase = r.canonical.replace(/[\\/]+$/, "");
+    const rootCellCount = rootBase.split(sep).length;
+    const exact = `${rootBase}${sep}`;
+    for (const c of refCs) {
+      // ★정확 접두 한 줄(판정 2020 §1): 근거 canonical 이 뿌리 canonical + 구분자로 «대소문자
+      // 그대로» 시작해야 한다(모듈의 inside 는 접어서 비교한다).
+      if (!c.canonical.startsWith(exact)) return false;
+      // 뿌리 바로 아래 첫 마디 = 허용 폴더 이름(글자 그대로) · 그 아래에 파일 이름이 더 있다
+      // (마디 수로 자른다 -- 위 접두 한 줄과 «독립» 이라 그 한 줄만 지우면 그 한 줄만 빠진다).
+      const rest = c.canonical.split(sep).slice(rootCellCount);
+      if (rest.length < 2 || !folderSet.has(rest[0])) return false;
+    }
+  }
+  return true;
+}
+
+// verifyRefUnderRoot(refPath, root, folders, io?) -> {ok:true} | {ok:false, status, detail}
+// io(시험 주입 · 운영 호출자는 안 넘긴다): {statFn, realpathFn, platform, clock, resolveFn} -- 앞 넷은
+// 공용 모듈에 그대로 전달된다(같은 이름 · 같은 뜻) · resolveFn 은 공용 모듈 `resolveWriteTarget` 자리에
+// 끼우는 시험용 판정기(없으면 공용 모듈).
+export function verifyRefUnderRoot(refPath, root, folders, io = {}) {
+  const platform = io.platform ?? process.platform;
+  // ★좁히는 줄(판정 0020 §2-1) -- 파일시스템을 보기 «전에» 입력 꼴로 거부한다(아래 inputProblem).
+  const badInput = inputProblem(refPath, root, platform);
+  if (badInput !== null) return outsideFailure(badInput);
+  const judged = judgeWithModule(refPath, root, io);
+  if (judged.detail !== undefined) return outsideFailure(judged.detail);
+  const { rootCs, refCs } = judged;
+  const rootBad = identityProblem(rootCs);
+  if (rootBad !== undefined) {
+    return outsideFailure(
+      `evidence root has no usable file identity (${rootBad})`,
+    );
+  }
+  const refBad = identityProblem(refCs);
+  if (refBad !== undefined) {
+    return outsideFailure(`reason_ref has no usable file identity (${refBad})`);
+  }
+  // ★한 번 푼 경로 공유(판정 0020 §2-2): 일반 파일 · 폴더 확인도 위에서 모듈이 돌려준 실제 경로로.
+  const problem = statProblem(refCs, rootCs, io.statFn ?? statSync);
+  if (problem !== null) return outsideFailure(problem);
+  const sep = platform === "win32" ? "\\" : "/";
+  // 뿌리는 모듈이 «뿌리 자신»(inside · relative 빈 문자열)으로 풀어야 한다. 근거 쪽 «안에 있는가» 는
+  // 모듈의 접은 inside 를 읽지 않는다 -- 정확 접두(underRootExactly)가 그보다 «더 좁은» 판정이라
+  // inside 를 같이 읽어도 결과가 달라지는 입력이 없다(그 읽기를 지운 변이가 칸 전부 초록이었다 ·
+  // 죽은 층이라 뺐다).
+  const rootIsItself = rootCs.every((c) => c.relative === "");
+  if (rootIsItself && underRootExactly(rootCs, refCs, folders, sep)) {
+    return { ok: true };
+  }
+  return outsideFailure(
+    `reason_ref is not a real file under the evidence root's ${folders.join(" / ")} folder (links and case are resolved first)`,
+  );
+}
+
+function checkEvidence(doc, repo, evidenceRoot) {
+  const role = isPlainObject(doc.written_by) ? doc.written_by.role : undefined;
+  if (role !== REQUIRED_ROLE) {
+    return verdict(
+      CAP_OVERRIDE_STATUS.ROLE_NOT_ORCH,
+      `written_by.role must be exactly ${JSON.stringify(REQUIRED_ROLE)}`,
+    );
+  }
+  if (isUnsafeRefPath(doc.reason_ref)) {
+    return verdict(
+      CAP_OVERRIDE_STATUS.REF_UNSAFE_PATH,
+      "reason_ref has a device/pipe prefix, an alternate-stream ':' or a NUL (rejected)",
+    );
+  }
+  const raising = doc.global_hard_cap > repo.cap;
+  if (evidenceRoot === null) {
+    // 판정 1822 §3-2: 뿌리 인자가 없으면 «내림도» 무시한다(올림과 같은 코드) -- 관계없는
+    // 파일 하나로 최대 override_max_hours 의 전면 정지가 되는 길을 남기지 않는다.
+    // 브레이크는 배달기 경로(세 플래그)로 늘 쓸 수 있다. role · 접두 검사는 위에서 그대로.
+    return verdict(
+      CAP_OVERRIDE_STATUS.ROOT_UNSET,
+      raising
+        ? "raising the cap needs an evidence root argument (none given -- ignored)"
+        : "lowering the cap (or keeping it) also needs an evidence root argument (none given -- ignored)",
+    );
+  }
+  const folders = raising ? [OUTBOX_SEGMENT] : [OUTBOX_SEGMENT, INBOX_SEGMENT];
+  const checked = verifyRefUnderRoot(doc.reason_ref, evidenceRoot, folders);
+  return checked.ok ? null : verdict(checked.status, checked.detail);
+}
+
 function checkTimeAndCeiling(doc, ceiling, nowMs) {
   if (nowMs >= parseKstStamp(doc.expires_at)) {
     return verdict(CAP_OVERRIDE_STATUS.EXPIRED, "expires_at has passed");
@@ -444,15 +707,27 @@ function parseOverrideDoc(overrideText) {
   }
 }
 
-function judgeOverrideDoc(doc, repo, nowMs, refExists) {
+// evidenceRoot: undefined = 조각 A 거동 그대로(순수 함수 옛 거동) · null | 문자열 =
+// 조각 B strict(운영 호출자는 전부 이쪽 -- 두 CLI 가 항상 null 또는 값을 넘긴다).
+function judgeOverrideDoc(doc, repo, nowMs, refExists, evidenceRoot) {
   return (
     checkShape(doc) ??
     checkRecorded(doc) ??
     checkWindow(doc, repo, nowMs) ??
     checkReason(doc, repo, refExists) ??
     checkTimeAndCeiling(doc, repo.ceiling, nowMs) ??
+    (evidenceRoot === undefined
+      ? null
+      : checkEvidence(doc, repo, evidenceRoot)) ??
     verdict(CAP_OVERRIDE_STATUS.APPLIED, "")
   );
+}
+
+// 뿌리 인자 값 정리: undefined 만 «인자 없음(옛 거동)». 빈 문자열 · 문자열 아닌 값은
+// null(= strict · 뿌리 없음)로 접는다 -- 잘못 넘긴 값이 옛 거동으로 빠지지 않게.
+function normaliseEvidenceRoot(v) {
+  if (v === undefined) return undefined;
+  return typeof v === "string" && v.trim().length > 0 ? v : null;
 }
 
 // resolveEffectiveCap({repo:{cap, ceiling, maxHours}, overrideText, now,
@@ -464,6 +739,9 @@ function judgeOverrideDoc(doc, repo, nowMs, refExists) {
 // overrideText: 덮어쓰기 파일 내용(문자열) · 파일이 없으면 null/undefined.
 // now: 고정 시각 주입(ISO 문자열 · Date · epoch ms) -- 이 함수는 시계를 읽지
 // 않는다. refExists: reason_ref 실존 판정 함수(주입).
+// evidenceRoot(HYK-474 조각 B): undefined = 조각 A 거동 그대로 · null 또는 문자열 =
+// strict(위 «근거 뿌리» 절). 운영 호출자(admission-cli · concurrency-cap-check)는
+// 항상 null 또는 값을 넘긴다 -- 뿌리 없이 이 함수를 직접 부르는 운영 경로 0.
 export function resolveEffectiveCap(args) {
   if (
     !isPlainObject(args) ||
@@ -508,7 +786,13 @@ export function resolveEffectiveCap(args) {
     ceiling: view.ceiling,
     maxHours: view.maxHours,
   };
-  const judged = judgeOverrideDoc(parsed.doc, policy, nowMs, refExists);
+  const judged = judgeOverrideDoc(
+    parsed.doc,
+    policy,
+    nowMs,
+    refExists,
+    normaliseEvidenceRoot(args.evidenceRoot),
+  );
   view.status = judged.status;
   view.detail = judged.detail;
   if (judged.status === CAP_OVERRIDE_STATUS.APPLIED) {
