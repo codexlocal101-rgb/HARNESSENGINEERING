@@ -612,10 +612,13 @@ function refuseUnknownLocation(role, filePath, cause, ms) {
 
 // The refusal of rule A: the ordinary role sentence, then which repo path this
 // spelling really is (`why` = inside | member:<file>) and how to get through.
-function refuseRepoAlias(worst, filePath, ms) {
+// `via` (2a-2 only) is the one added word: the spelling was read after its `..`
+// had erased the prefix head.
+function refuseRepoAlias(worst, filePath, ms, via = "") {
+  const shown = via === "" ? worst.entry.why : `${worst.entry.why}, ${via}`;
   return {
     ok: false,
-    reason: `${worst.d.reason} — HYK-512 2a: '${filePath}' is another spelling of the repo path '${worst.entry.relative}' (${worst.entry.why}); ${ENFORCE_HINT}`,
+    reason: `${worst.d.reason} — HYK-512 2a: '${filePath}' is another spelling of the repo path '${worst.entry.relative}' (${shown}); ${ENFORCE_HINT}`,
     enforce: { rule: "A", cause: worst.entry.why, ms },
   };
 }
@@ -671,20 +674,164 @@ function decideOutsideRepo(args) {
   // as allowed; the worker seats are HYK-513's), so nothing is resolved for it.
   if (role === "CODER") return notRegulated;
   // rule B is for the four regulated roles only (null = keep the old verdict)
-  const refuse = (cause, ms) =>
-    ENFORCED_ROLES.includes(role)
-      ? refuseUnknownLocation(role, filePath, cause, ms)
-      : null;
+  const refuse = refuserFor(role, filePath);
   const found = resolveOutside(args);
-  if (found === null) return refuse("module-unavailable", 0) ?? notRegulated;
-  if (found.timedOut) return refuse("timeout", found.ms) ?? notRegulated;
+  const early = verdictWithoutJudging(found, refuse, notRegulated);
+  if (early !== null) return early;
   const worst = strictestRuleA(role, found);
   if (worst !== null && !worst.d.ok) {
     return refuseRepoAlias(worst, filePath, found.ms);
   }
   const unlocal = unlocalCause(found);
   const refused = unlocal === null ? null : refuse(unlocal, found.ms);
-  return refused ?? worst?.d ?? notRegulated;
+  return dotDotRecheck(
+    args,
+    refused ?? worst?.d ?? notRegulated,
+    notRegulated,
+    found.ms,
+  );
+}
+
+// rule B's refusal for the four regulated roles; null (keep the old verdict) for
+// the others.
+function refuserFor(role, filePath) {
+  return (cause, ms) =>
+    ENFORCED_ROLES.includes(role)
+      ? refuseUnknownLocation(role, filePath, cause, ms)
+      : null;
+}
+
+// What the answer already says before any candidate is judged: no answer (module
+// unavailable) or the budget ran out. null = judge the candidates.
+function verdictWithoutJudging(found, refuse, notRegulated) {
+  if (found === null) return refuse("module-unavailable", 0) ?? notRegulated;
+  if (found.timedOut) return refuse("timeout", found.ms) ?? notRegulated;
+  return null;
+}
+
+// 2a-2: only a spelling that 2a still reads as plainly outside (the one verdict
+// that can hide a repo write) is looked at once more, and only for the four
+// regulated roles; the second reading itself only acts on a `..` after a prefix.
+function dotDotRecheck(args, verdict, notRegulated, spentMs) {
+  if (verdict !== notRegulated || !ENFORCED_ROLES.includes(args.role)) {
+    return verdict;
+  }
+  return decideDotDotFold(args, spentMs) ?? verdict;
+}
+
+// HYK-512 slice 2a-2 (owner ruling 1120 section 3-2; merge notice 1426 section 3).
+// path-identity folds a `..` only against the segments AFTER the prefix head
+// (`\\.\UNC\127.0.0.1\C$\..\..\localhost\C$\<repo>`: host and share stay in place), but
+// the writer (Node, which folds the whole text before it opens a file) lets the
+// `..` erase the head and lands back in the repo. For ORCH, REVIEW, VERIFY and PM
+// such a spelling is therefore read a second time: the text is folded by Node's
+// own path.win32.resolve (the function the writer's open applies; no fold rule of
+// ours), and the folded text goes through the same resolver as every other
+// spelling (resolveForEnforce: stat + realpath of the deepest existing ancestor,
+// a not-yet-existing tail appended, a remote host never asked). The stricter of
+// the two readings wins, so this can only turn an allow into a refusal.
+//   * a fold that is not fixed by the text (`\??\` is no prefix to Node: its fold
+//     depends on the working directory) or a resolver that is unavailable / over
+//     budget / has no local identity for the folded text = rule B, as in 2a.
+//   * windows only (elsewhere these are ordinary file names); the budget is the
+//     same one 2a has, shared by the reads.
+const DOT_DOT_PREFIX_HEAD = /^(?:\/\/|\/\?\?\/)/;
+
+// null = no such spelling. Otherwise { texts, undeterminable }: the Node-folded
+// spellings (one per candidate text: as received and trimmed) and whether a
+// candidate has a fold the text alone does not fix.
+function dotDotFolds(filePath, platform) {
+  if (platform !== "win32") return null;
+  const texts = [];
+  let undeterminable = false;
+  for (const candidate of new Set([filePath, filePath.trim()])) {
+    if (!hasDotDotAfterPrefix(candidate)) continue;
+    const folded = nodeFold(candidate);
+    if (folded !== null && /^\\\\[^\\]/.test(folded)) texts.push(folded);
+    else undeterminable = true;
+  }
+  return texts.length === 0 && !undeterminable
+    ? null
+    : { texts, undeterminable };
+}
+
+// A prefix (`\\?\`, `\\.\`, `\??\`, a UNC head) and a `..` segment somewhere.
+function hasDotDotAfterPrefix(candidate) {
+  const shape = candidate.replace(/\\/g, "/");
+  return DOT_DOT_PREFIX_HEAD.test(shape) && shape.split("/").includes("..");
+}
+
+// What Node's own fold makes of the text (null = it throws).
+function nodeFold(candidate) {
+  try {
+    return win32Path.resolve(candidate);
+  } catch {
+    return null;
+  }
+}
+
+// The second reading uses the budget 2a has, shared with the first one.
+function foldBudget(identityOptions) {
+  return identityOptions?.budgetMs ?? identityModule?.SHADOW_BUDGET_MS ?? 200;
+}
+
+// The refusals of the second reading: 2a's own words for a time-out and for a
+// module that is not there, `dot-dot:<cause>` for the rest.
+function foldRefuserFor(role, filePath) {
+  return (cause, ms) =>
+    refuseUnknownLocation(
+      role,
+      filePath,
+      cause === "timeout" || cause === "module-unavailable"
+        ? cause
+        : `dot-dot:${cause}`,
+      ms,
+    );
+}
+
+// One folded text through the resolver -> { refusal } | { spent, allowed } (the
+// ms used so far, the ordinary role verdict of a candidate that is a repo file).
+function readFolded(args, text, spent, refuse) {
+  const { role, filePath, identityOptions } = args;
+  const found = resolveOutside({
+    ...args,
+    filePath: text,
+    identityOptions: {
+      ...identityOptions,
+      budgetMs: Math.max(0, foldBudget(identityOptions) - spent),
+    },
+  });
+  if (found === null) return { refusal: refuse("module-unavailable", spent) };
+  const used = spent + (Number(found.ms) || 0);
+  if (found.timedOut) return { refusal: refuse("timeout", used) };
+  const worst = strictestRuleA(role, found);
+  if (worst !== null && !worst.d.ok) {
+    return { refusal: refuseRepoAlias(worst, filePath, used, "dot-dot") };
+  }
+  const unlocal = unlocalCause(found);
+  if (unlocal !== null) return { refusal: refuse(unlocal, used) };
+  return { spent: used, allowed: worst === null ? null : worst.d };
+}
+
+function decideDotDotFold(args, spentMs) {
+  const { role, filePath, identityOptions } = args;
+  const platform = identityOptions?.platform ?? process.platform;
+  const folds = dotDotFolds(filePath, platform);
+  if (folds === null) return null;
+  const refuse = foldRefuserFor(role, filePath);
+  if (folds.undeterminable) return refuse("fold-unknown", spentMs);
+  let spent = spentMs;
+  let allowed = null;
+  for (const text of folds.texts) {
+    const read = readFolded(args, text, spent, refuse);
+    if (read.refusal) return read.refusal;
+    spent = read.spent;
+    if (read.allowed === null) continue;
+    if (allowed === null || verdictRank(read.allowed) > verdictRank(allowed)) {
+      allowed = read.allowed;
+    }
+  }
+  return allowed;
 }
 
 // Owner ruling 0620 section 1-4 (2): a refusal caused by the time budget is

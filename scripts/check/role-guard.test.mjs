@@ -3435,24 +3435,25 @@ const R4_NINE = [
 test("(80) HYK-512 slice 0 r4: the nine spellings of the round 3 review (`..` erases the drive / volume / this-PC host segment, so Node opens a remote UNC path) are denied outright for an unset / empty / unknown role -- nothing stat'ed -- for three hosts; known roles are unchanged", () => {
   withStatRoot((dir, capPath) => {
     let checked = 0;
-    // HYK-512 2a, ORCH on Windows, hand-written from the measured resolution
-    // (index in R4_NINE -> refused?). KNOWN GAP, not a design: path-identity folds
-    // `..` after a device prefix / UNC root differently from Node for the five
-    // spellings marked false (0 1 2 3 8: it reads them as a LOCAL path outside the
-    // repo, Node opens a remote / device name), so the old "not regulated" stays
-    // for them; the four marked true have no local identity (volume GUID that
-    // does not exist, remote host) and are refused. Nothing here turns a refusal
-    // into an allow. If path-identity's fold is ever aligned this cell flips.
+    // HYK-512 2a + 2a-2, ORCH on Windows, hand-written from the measured
+    // resolution (index in R4_NINE -> refused?). 2a left the five spellings 0 1 2
+    // 3 8 allowed (KNOWN GAP: path-identity folds `..` after a device prefix / UNC
+    // root differently from Node, so it read them as a LOCAL path outside the repo
+    // while Node opens a remote / device name); 2a-2 (ruling 1120 section 3-2)
+    // folds them with Node's own path.win32.resolve and reads the result once
+    // more, which has no local identity (remote host) -> refused. The four marked
+    // true before (4 5 6 7: volume GUID that does not exist, remote host) were
+    // already refused. Flipped by 2a-2: 0 1 2 3 8 (false -> true).
     const ORCH_REFUSED_BY_INDEX = [
-      false,
-      false,
-      false,
-      false,
       true,
       true,
       true,
       true,
-      false,
+      true,
+      true,
+      true,
+      true,
+      true,
     ];
     for (const host of [R4_HOST, ...REMOTE_UNC_HOSTS]) {
       for (const [index, [build]] of R4_NINE.entries()) {
@@ -4917,7 +4918,7 @@ test("(2a-15) the stricter candidate wins and 'no local candidate at all' is a r
   }
 });
 
-test("(2a-14) KNOWN GAP (pinned, not a design): a `..` after a device prefix / UNC root that comes back to THIS PC's repo is read by path-identity as a local path outside the repo, so ORCH is still allowed for these four spellings (the old verdict was allow too) -- measured on the real machine: Node opens the real repo file. A follow-up that closes it must flip this cell", () => {
+test("(2a-14) FLIPPED by 2a-2 (HYK-512-enforce-2a2-1, ruling 1120 section 3-2): a `..` after a device prefix / UNC root that comes back to THIS PC's repo is still read by the letters (and by path-identity's own fold) as outside the repo, but ORCH is now REFUSED for these four spellings -- the text is folded by Node's own path.win32.resolve and judged once more (the old cell pinned 'allowed' here)", () => {
   const rest = String.raw`Users\Administrator\Documents\HARNESSENGINEERING\scripts\check\x.mjs`;
   const gap = [
     `\\\\.\\UNC\\127.0.0.1\\C$\\..\\..\\localhost\\C$\\${rest}`,
@@ -4928,7 +4929,9 @@ test("(2a-14) KNOWN GAP (pinned, not a design): a `..` after a device prefix / U
   for (const raw of gap) {
     assert.equal(normalizeToRepoRelative(raw, E_ROOT).insideRepo, false, raw);
     const r = run2a("ORCH", raw);
-    assert.equal(r.ok, true, `${raw} -> ${r.reason}`);
+    assert.equal(r.ok, false, `${raw} -> ${r.reason}`);
+    assert.equal(r.enforce.rule, "A", raw);
+    assert.ok(r.reason.includes("(inside, dot-dot)"), r.reason);
   }
   // the neighbouring spelling WITH a colon is closed (rule B, non-canonical)
   const closed = run2a("ORCH", `\\\\.\\C:\\..\\C:\\${rest}`);
@@ -4973,4 +4976,401 @@ test("(2a-13) the refusal hint is the one the owner asked for (ruling 0620 secti
   assert.equal(alias.enforce.rule, "A");
   assert.ok(alias.reason.includes("끝 공백"), alias.reason);
   assert.ok(alias.reason.includes("trailing space"), alias.reason);
+});
+
+// ===========================================================================
+// HYK-512 slice 2a-2 (owner ruling 1120 section 3-2; merge notice 1426 section 3)
+// -- the four spellings that erase the prefix head with `..` and come back to the
+// repo. For ORCH REVIEW VERIFY PM the text is folded by Node's own
+// path.win32.resolve and read a second time (same resolver, same budget); the
+// stricter reading wins. Everything runs over the same fake Windows volume as the
+// 2a cells (platform injected = win32 on every OS). Every expected value is
+// written by hand; the folded text is NOT produced by the code under test.
+// ===========================================================================
+import { resolveForEnforce as pathIdentityResolve } from "./path-identity.mjs";
+
+const D2_TAIL = String.raw`Users\Administrator\Documents\HARNESSENGINEERING`;
+// [name, builder(rest) -> spelling, builder(rest) -> what Node folds it to]
+const FORMS_2A2 = [
+  [
+    "\\\\.\\UNC\\127.0.0.1\\C$\\..\\..\\localhost\\C$\\",
+    (r) =>
+      "\\\\.\\UNC\\127.0.0.1\\C$\\..\\..\\localhost\\C$\\" + D2_TAIL + "\\" + r,
+    (r) => "\\\\.\\UNC\\localhost\\C$\\" + D2_TAIL + "\\" + r,
+  ],
+  [
+    "\\\\.\\UNC\\localhost\\C$\\..\\..\\localhost\\C$\\",
+    (r) =>
+      "\\\\.\\UNC\\localhost\\C$\\..\\..\\localhost\\C$\\" + D2_TAIL + "\\" + r,
+    (r) => "\\\\.\\UNC\\localhost\\C$\\" + D2_TAIL + "\\" + r,
+  ],
+  [
+    "\\\\?\\C:\\..\\UNC\\localhost\\C$\\",
+    (r) => "\\\\?\\C:\\..\\UNC\\localhost\\C$\\" + D2_TAIL + "\\" + r,
+    (r) => "\\\\?\\UNC\\localhost\\C$\\" + D2_TAIL + "\\" + r,
+  ],
+  [
+    "\\\\.\\C:\\..\\UNC\\localhost\\C$\\",
+    (r) => "\\\\.\\C:\\..\\UNC\\localhost\\C$\\" + D2_TAIL + "\\" + r,
+    (r) => "\\\\.\\UNC\\localhost\\C$\\" + D2_TAIL + "\\" + r,
+  ],
+];
+// [name, rest, verdicts of ORCH REVIEW VERIFY PM CODER now]; the 2ce3f75 verdict
+// of every one of these cells was "aaaaa" (the letters say outside, path-identity
+// reads a local path outside the repo).
+const TARGETS_2A2 = [
+  ["existing source file", "scripts\\check\\role-guard.mjs", "dddda"],
+  ["new file in an existing folder", "scripts\\check\\zz-2a2-new.mjs", "dddda"],
+  [
+    "new file in a new folder",
+    "scripts\\zz-2a2-newdir\\deeper\\a.mjs",
+    "dddda",
+  ],
+  ["ORCH task file (a member)", ".harness\\coder-task.md", "addda"],
+  ["REVIEW file (a member)", ".harness\\review.md", "dadda"],
+  ["VERIFY file (a member)", ".harness\\verify.md", "ddada"],
+];
+
+// A resolver that counts its calls and answers like the real module.
+function counting2a2() {
+  const seen = [];
+  return {
+    seen,
+    identity: {
+      resolveForEnforce: (raw, o) => {
+        seen.push(raw);
+        return pathIdentityResolve(raw, o);
+      },
+    },
+  };
+}
+
+function runDd(role, raw, { vol = volume2a(), identity, extra = {} } = {}) {
+  return checkRoleWrite({
+    role,
+    filePath: raw,
+    repoRoot: E_ROOT,
+    toolInput: { content: "x" },
+    identity,
+    identityOptions: { ...opts2a(vol), ...extra },
+  });
+}
+
+for (const [formName, spell] of FORMS_2A2) {
+  for (const [targetName, rest, want] of TARGETS_2A2) {
+    test(`(2a2-1) four forms x targets x roles: ${formName} + ${targetName} -> ${want} (ORCH REVIEW VERIFY PM CODER; the 2ce3f75 verdict was aaaaa)`, () => {
+      const raw = spell(rest);
+      assert.equal(
+        normalizeToRepoRelative(raw, E_ROOT).insideRepo,
+        false,
+        "the letters say outside (the old verdict was allow)",
+      );
+      const got = ROLES_2A.map((role) => verdict2a(runDd(role, raw))).join("");
+      assert.equal(got, want, raw);
+      // a refusal says it is rule A (the real path is in the repo) and names the
+      // added word; CODER keeps the old verdict and is not even resolved
+      for (const role of ["REVIEW", "PM"]) {
+        const r = runDd(role, raw);
+        if (r.ok) continue;
+        assert.equal(r.enforce.rule, "A", `${role} ${raw}`);
+        assert.ok(r.reason.includes(", dot-dot)"), r.reason);
+        assert.ok(r.reason.includes(ENFORCE_HINT), r.reason);
+      }
+    });
+  }
+}
+
+test("(2a2-2) the table: 4 forms x 6 targets x 5 roles = 120 cells, old refuse -> new allow = 0 (every old verdict was allow, so no cell can be an old refusal turned into an allow)", () => {
+  assert.equal(FORMS_2A2.length, 4);
+  assert.equal(TARGETS_2A2.length, 6);
+  assert.equal(FORMS_2A2.length * TARGETS_2A2.length * ROLES_2A.length, 120);
+  // and the 2a table above is still the one it was
+  assert.equal(TABLE_2A.length, 41);
+});
+
+test("(2a2-3) the fold is Node's own, written by hand here: each of the four spellings is read a SECOND time as exactly this folded text (and the first reading is unchanged); a spelling WITHOUT a `..` after a prefix is read once", () => {
+  for (const [formName, spell, folded] of FORMS_2A2) {
+    const c = counting2a2();
+    const raw = spell("scripts\\check\\x.mjs");
+    runDd("ORCH", raw, { identity: c.identity });
+    assert.deepEqual(c.seen, [raw, folded("scripts\\check\\x.mjs")], formName);
+  }
+  const plain = [
+    `\\\\?\\${longRepoFile(CHECK_X)}`,
+    String.raw`\\localhost\C$\Users\Administrator\Documents\HARNESSENGINEERING\scripts\check\x.mjs`,
+    longRepoFile(CHECK_X),
+    `${E_SCRATCH}\\note.md`,
+    String.raw`D:\문서관리\하네스-관제실\.tmp\probe.md`,
+  ];
+  for (const raw of plain) {
+    const c = counting2a2();
+    runDd("ORCH", raw, { identity: c.identity });
+    assert.equal(c.seen.length <= 1, true, `${raw} -> ${c.seen.length} reads`);
+  }
+});
+
+test("(2a2-4) ORCH's own legitimate writes are NOT refused and the second reading is never even asked for them: task files (long / 8.3 names), scratch (existing and new, long / 8.3), control room and inbox (new files) -- the largest risk of this slice, with the 'new file' cells the re-obtain failure branch would hit", () => {
+  const legit = [
+    ["task file, long names", longRepoFile(".harness\\review-task.md")],
+    [
+      "task file, 8.3 user + repo folder",
+      String.raw`C:\Users\ADMINI~1\Documents\HARNES~1\.harness\verify-task.md`,
+    ],
+    [
+      "task file, \\\\?\\ prefix",
+      `\\\\?\\${longRepoFile(".harness\\coder-task.md")}`,
+    ],
+    ["scratch, existing file", `${E_SCRATCH}\\note.md`],
+    ["scratch, new file", `${E_SCRATCH}\\zz-brand-new.md`],
+    ["scratch, new file in a new folder", `${E_SCRATCH}\\newdir\\a.md`],
+    [
+      "scratch, 8.3 names, existing file",
+      String.raw`C:\Users\ADMINI~1\AppData\Local\Temp\claude\sp2a\note.md`,
+    ],
+    [
+      "scratch, 8.3 names, new file",
+      String.raw`C:\Users\ADMINI~1\AppData\Local\Temp\claude\sp2a\zz-new.md`,
+    ],
+    [
+      "control room, new file",
+      String.raw`D:\문서관리\하네스-관제실\zz-new-status.md`,
+    ],
+    [
+      "interpreter inbox, new file",
+      String.raw`D:\문서관리\통역\받는함\2026-12-14-zz-new.md`,
+    ],
+    ["scratch through \\\\?\\", `\\\\?\\${E_SCRATCH}\\zz-brand-new.md`],
+  ];
+  for (const [name, raw] of legit) {
+    const c = counting2a2();
+    const r = runDd("ORCH", raw, { identity: c.identity });
+    assert.equal(r.ok, true, `${name}: ${raw} -> ${r.reason}`);
+    assert.ok(c.seen.length <= 1, `${name}: one reading only`);
+  }
+});
+
+test("(2a2-5) three cells for the allow branch (a `..` after a prefix that really leads OUTSIDE the repo): the legitimate one allowed for ORCH REVIEW VERIFY PM CODER; the same shape that comes back into the repo refused (2a2-1); the boundary: a NEW file, a folder that does not exist, the control room", () => {
+  const legit = [
+    // allow: the fold lands on the scratch folder / the control room
+    `\\\\?\\${E_SCRATCH}\\sub\\..\\note.md`,
+    String.raw`\\.\UNC\localhost\C$\..\..\localhost\C$\Users\Administrator\AppData\Local\Temp\claude\sp2a\note.md`,
+    `\\\\.\\${E_SCRATCH}\\sub\\..\\note.md`,
+    String.raw`\\?\D:\문서관리\하네스-관제실\x\..\.tmp\probe.md`,
+    // boundary: new file, new folder
+    `\\\\?\\${E_SCRATCH}\\sub\\..\\zz-brand-new.md`,
+    `\\\\?\\${E_SCRATCH}\\a\\b\\..\\..\\zz-new-dir\\n.md`,
+    String.raw`\\?\D:\문서관리\통역\받는함\x\..\2026-12-14-zz-new.md`,
+  ];
+  for (const raw of legit) {
+    const c = counting2a2();
+    const got = ROLES_2A.map((role) =>
+      verdict2a(runDd(role, raw, { identity: c.identity })),
+    ).join("");
+    assert.equal(got, "aaaaa", raw);
+    assert.ok(c.seen.length >= 2, `${raw}: the second reading happened`);
+  }
+});
+
+test("(2a2-6) the fold leads off this PC or nowhere known -> rule B for the four roles (CODER and an unset role keep the old verdict): another PC (never stat'ed or opened), a drive that is not there, a `\\??\\` spelling (its fold depends on the working directory)", () => {
+  const rest = String.raw`Users\Administrator\Documents\HARNESSENGINEERING\x.mjs`;
+  const rows = [
+    [
+      "another PC",
+      String.raw`\\.\UNC\localhost\C$\..\..\fileserver\share\x.mjs`,
+      "(dot-dot:remote:unc-remote)",
+    ],
+    [
+      "a drive that is not there",
+      String.raw`\\.\UNC\localhost\C$\..\..\localhost\Q$\data\y.txt`,
+      "(dot-dot:unresolvable:ENOENT)",
+    ],
+    [
+      "\\??\\ prefix",
+      "\\??\\C:\\..\\UNC\\localhost\\C$\\" + rest,
+      "(dot-dot:fold-unknown)",
+    ],
+  ];
+  for (const [name, raw, cause] of rows) {
+    for (const role of ["ORCH", "REVIEW", "VERIFY", "PM"]) {
+      const vol = volume2a();
+      const r = runDd(role, raw, { vol });
+      assert.equal(r.ok, false, `${name} ${role}: ${r.reason}`);
+      assert.equal(r.enforce.rule, "B", `${name} ${role}`);
+      assert.ok(r.reason.includes(cause), `${name} ${role}: ${r.reason}`);
+      assert.ok(r.reason.includes(ENFORCE_HINT), r.reason);
+      assert.ok(
+        vol.calls.every((c) => !/[\\/]{2}fileserver/i.test(c)),
+        `${name}: a remote host is never asked: ${vol.calls.join(" | ")}`,
+      );
+    }
+    assert.equal(runDd("CODER", raw).ok, true, `${name} CODER`);
+  }
+});
+
+test("(2a2-7) only ORCH REVIEW VERIFY PM, only on Windows: CODER is not resolved at all, an unset role is read once (as before), and a non-Windows platform is read once whatever the text", () => {
+  const raw = String.raw`\\.\UNC\localhost\C$\..\..\localhost\C$\Users\Administrator\Documents\HARNESSENGINEERING\scripts\check\x.mjs`;
+  const coder = counting2a2();
+  assert.equal(runDd("CODER", raw, { identity: coder.identity }).ok, true);
+  assert.equal(coder.seen.length, 0);
+  const unset = counting2a2();
+  runDd(undefined, raw, { identity: unset.identity });
+  assert.ok(unset.seen.length <= 1, `unset role reads: ${unset.seen.length}`);
+  const linux = counting2a2();
+  const l = runDd("ORCH", raw, {
+    identity: linux.identity,
+    extra: { platform: "linux" },
+  });
+  assert.equal(linux.seen.length <= 1, true);
+  assert.ok(!String(l.reason).includes("dot-dot"), l.reason);
+});
+
+test("(2a2-8) the second reading failing or running out of time: refused (rule B), with the SAME words as 2a -- 'module-unavailable' / 'timeout' (the timeout one is counted by the same recorder) -- and the second read gets the budget that is LEFT (200 minus what the first used)", () => {
+  const raw = String.raw`\\.\UNC\localhost\C$\..\..\localhost\C$\Users\Administrator\Documents\HARNESSENGINEERING\scripts\check\x.mjs`;
+  const outsideAnswer = (ms) => ({
+    inside: [],
+    anyLocal: true,
+    unlocal: null,
+    timedOut: false,
+    ms,
+  });
+  // the second read throws
+  for (const role of ["ORCH", "REVIEW", "VERIFY", "PM"]) {
+    let n = 0;
+    const r = runDd(role, raw, {
+      identity: {
+        resolveForEnforce: () => {
+          n += 1;
+          if (n === 1) return outsideAnswer(5);
+          throw new Error("boom");
+        },
+      },
+    });
+    assert.equal(r.ok, false, role);
+    assert.ok(r.reason.includes("(module-unavailable)"), r.reason);
+    assert.equal(r.enforce.rule, "B");
+  }
+  // the second read runs out of time; it was handed 200 - 150 = 50 ms
+  const budgets = [];
+  let n = 0;
+  const t = runDd("ORCH", raw, {
+    identity: {
+      resolveForEnforce: (_raw, o) => {
+        n += 1;
+        budgets.push(o.budgetMs);
+        return n === 1
+          ? outsideAnswer(150)
+          : {
+              inside: [],
+              anyLocal: false,
+              unlocal: null,
+              timedOut: true,
+              ms: 60,
+            };
+      },
+    },
+  });
+  assert.equal(t.ok, false);
+  assert.ok(t.reason.includes("(timeout)"), t.reason);
+  assert.equal(t.enforce.cause, "timeout");
+  assert.equal(t.enforce.ms, 210);
+  assert.deepEqual(budgets, [undefined, 50]);
+  const lines = [];
+  const rec = recordEnforceTimeout({
+    result: t,
+    role: "ORCH",
+    tool: "Write",
+    rawPath: raw,
+    env: { HARNESS_PATH_SHADOW_LOG: "s.jsonl" },
+    now: () => new Date(Date.UTC(2026, 11, 14, 0, 0, 0)),
+    appendFn: (f, text) => lines.push([f, text]),
+    statFn: () => {
+      throw err2a("ENOENT");
+    },
+  });
+  assert.equal(rec.reason, "enforce-timeout-deny");
+  assert.equal(rec.ms, 210);
+  assert.equal(lines.length, 1);
+  // CODER / unset keep the old verdict and ask nothing
+  assert.equal(
+    runDd("CODER", raw, {
+      identity: {
+        resolveForEnforce: () => {
+          throw new Error("must not be asked");
+        },
+      },
+    }).ok,
+    true,
+  );
+});
+
+test("(2a2-9) a refusal that 2a already gave stays exactly that (no second reading, same words): remote, colon, trailing dot; and a spelling that is plainly inside keeps the 2a rule A sentence", () => {
+  const stays = [
+    String.raw`\\.\C:\..\C:\Users\Administrator\Documents\HARNESSENGINEERING\x.mjs`,
+    String.raw`\\.\UNC\fileserver\share\..\x.mjs`,
+    `\\\\?\\${E_REPO}.\\sub\\..\\${CHECK_X}`,
+  ];
+  for (const raw of stays) {
+    const c = counting2a2();
+    const r = runDd("ORCH", raw, { identity: c.identity });
+    assert.equal(r.ok, false, raw);
+    assert.equal(c.seen.length, 1, `${raw}: read once`);
+    assert.ok(!r.reason.includes("dot-dot"), r.reason);
+  }
+});
+
+test("(2a2-10) CLI, real files: the four spellings of a file in a synthetic repo are refused for ORCH REVIEW VERIFY PM (exit 2) and not for CODER (exit 0); ORCH may still drop its task file through the same shape (Windows); elsewhere the two Windows-only readings are not made", () => {
+  withSyntheticRepo((dir) => {
+    mkdirSync(join(dir, ".harness"), { recursive: true });
+    mkdirSync(join(dir, "scripts", "check"), { recursive: true });
+    writeFileSync(join(dir, "scripts", "check", "exists.mjs"), "x");
+    writeFileSync(join(dir, ".harness", "coder-task.md"), "x");
+    const drive = dir.slice(0, 1);
+    const tail = dir.slice(3);
+    const heads = [
+      (r) =>
+        `\\\\.\\UNC\\127.0.0.1\\${drive}$\\..\\..\\localhost\\${drive}$\\${tail}\\${r}`,
+      (r) =>
+        `\\\\.\\UNC\\localhost\\${drive}$\\..\\..\\localhost\\${drive}$\\${tail}\\${r}`,
+      (r) => `\\\\?\\${drive}:\\..\\UNC\\localhost\\${drive}$\\${tail}\\${r}`,
+      (r) => `\\\\.\\${drive}:\\..\\UNC\\localhost\\${drive}$\\${tail}\\${r}`,
+    ];
+    for (const head of heads) {
+      for (const rest of [
+        "scripts\\check\\exists.mjs",
+        "scripts\\check\\zz-new.mjs",
+      ]) {
+        const raw = head(rest);
+        for (const role of ["ORCH", "REVIEW", "VERIFY", "PM", "CODER"]) {
+          const r = runHookCli({
+            dir,
+            role,
+            toolName: "Write",
+            toolInput: { file_path: raw, content: "x" },
+          });
+          if (!IS_WIN32) {
+            assert.ok(!String(r.stderr).includes("dot-dot"), r.stderr);
+            continue;
+          }
+          const want = role === "CODER" ? 0 : 2;
+          assert.equal(r.status, want, `${role} ${raw} -> ${r.stderr}`);
+          if (want === 2) {
+            assert.ok(r.stderr.includes("dot-dot"), r.stderr);
+            assert.ok(r.stderr.includes("긴 정식 경로"), r.stderr);
+          }
+        }
+      }
+      if (IS_WIN32) {
+        const task = runHookCli({
+          dir,
+          role: "ORCH",
+          toolName: "Write",
+          toolInput: {
+            file_path: head(".harness\\coder-task.md"),
+            content: "x",
+          },
+        });
+        assert.equal(task.status, 0, task.stderr);
+      }
+    }
+  });
 });
