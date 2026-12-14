@@ -22,7 +22,13 @@
 // this change is where that would show.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync, readFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  writeFileSync,
+  readFileSync,
+} from "node:fs";
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -1466,7 +1472,119 @@ test("정적 대조 판정기(합성 소스): 시험 이름 자리의 리터럴�
   );
 });
 
-test("실제 등록부(합성 아님) 정적 대조: 등록된 `name` 마다 그 `file` 안에 리터럴 시험 이름으로 있고, 다른 시험 파일에는 시험 이름으로 없다", () => {
+// HYK-368-skip-exact-2: how the static registry cell picks SOURCE-REPO mode
+// (judge every registered entry) or INSTALLED-COPY mode (judge only the files
+// an installed copy holds). `inSourceRepo` is decided ONLY by whether the
+// installer source is tracked -- so if that one file stops being tracked, the
+// real harness repo silently falls into the weak installed mode. `sourceSignal`
+// is a SECOND, independent sign of the source repo: tracked
+// templates/harness-init/*.test.mjs. The installer copies exactly one file
+// into an installed target's templates/harness-init/ (project-context.
+// template.md, install.mjs "copyRawFile" call) and never those *.test.mjs, so
+// an installed copy has no such tracked file.
+function detectRepoMode(repoRoot) {
+  const env = { ...process.env };
+  for (const k of ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"]) delete env[k];
+  const lsFiles = (...pathspecs) => {
+    const r = spawnSync("git", ["ls-files", "-z", "--", ...pathspecs], {
+      cwd: repoRoot,
+      encoding: "utf8",
+      env,
+    });
+    assert.equal(r.status, 0, `git ls-files failed: ${r.error ?? r.stderr}`);
+    return r.stdout.split("\0").filter(Boolean);
+  };
+  const installerLs = lsFiles("templates/harness-init/install.mjs");
+  const inSourceRepo = installerLs.includes(
+    "templates/harness-init/install.mjs",
+  );
+  const sourceSignalFiles = lsFiles("templates/harness-init/*.test.mjs");
+  return {
+    inSourceRepo,
+    sourceSignal: sourceSignalFiles.length > 0,
+    sourceSignalFiles,
+  };
+}
+// The wrong state: the source repo is recognisable by the independent signal
+// but the mode choice said "installed copy".
+function weakModeInSourceRepo(mode) {
+  return mode.sourceSignal && !mode.inSourceRepo;
+}
+
+test("정적 등록부 칸의 모드 선택: 소스 저장소 신호(templates/harness-init/*.test.mjs 추적)가 있는데 inSourceRepo 가 거짓이면(설치기 파일 추적이 빠져 약한 모드로 떨어짐) 빨강, 설치본(신호 없음)에서는 조용히 통과", () => {
+  const mode = detectRepoMode(REPO_ROOT);
+  assert.equal(
+    weakModeInSourceRepo(mode),
+    false,
+    `source repo signal present (${mode.sourceSignalFiles.length} tracked templates/harness-init/*.test.mjs) but inSourceRepo=${mode.inSourceRepo}: templates/harness-init/install.mjs is not tracked, so the static registry cell fell into the weak installed-copy mode and no longer reports a registered file that is missing`,
+  );
+});
+
+test("정적 등록부 칸의 모드 선택(합성 저장소): 소스꼴 · 설치본꼴 · 설치기 파일만 빠진 소스꼴 · 신호만 빠진 꼴 네 가지를 각각 가른다", () => {
+  const cases = [
+    {
+      label: "source-like (installer + *.test.mjs tracked)",
+      files: [
+        "templates/harness-init/install.mjs",
+        "templates/harness-init/install-net-closure.test.mjs",
+      ],
+      expect: { inSourceRepo: true, sourceSignal: true, weak: false },
+    },
+    {
+      label:
+        "installed-copy-like (only project-context.template.md under templates/harness-init)",
+      files: [
+        "templates/harness-init/project-context.template.md",
+        "scripts/check/ci-skip-observe.test.mjs",
+      ],
+      expect: { inSourceRepo: false, sourceSignal: false, weak: false },
+    },
+    {
+      label: "source repo whose installer file is no longer tracked",
+      files: [
+        "templates/harness-init/project-context.template.md",
+        "templates/harness-init/install-net-closure.test.mjs",
+      ],
+      expect: { inSourceRepo: false, sourceSignal: true, weak: true },
+    },
+    {
+      label: "installer tracked but no *.test.mjs under templates/harness-init",
+      files: ["templates/harness-init/install.mjs"],
+      expect: { inSourceRepo: true, sourceSignal: false, weak: false },
+    },
+  ];
+  for (const c of cases) {
+    const dir = mkdtempSync(join(tmpdir(), "hyk368se2-"));
+    try {
+      const env = { ...process.env };
+      for (const k of ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"]) {
+        delete env[k];
+      }
+      const git = (...args) =>
+        spawnSync("git", args, { cwd: dir, encoding: "utf8", env });
+      assert.equal(git("init", "-q").status, 0, `${c.label}: git init`);
+      for (const f of c.files) {
+        mkdirSync(join(dir, f, ".."), { recursive: true });
+        writeFileSync(join(dir, f), "// synthetic\n");
+      }
+      assert.equal(git("add", "-A").status, 0, `${c.label}: git add`);
+      const mode = detectRepoMode(dir);
+      assert.deepEqual(
+        {
+          inSourceRepo: mode.inSourceRepo,
+          sourceSignal: mode.sourceSignal,
+          weak: weakModeInSourceRepo(mode),
+        },
+        c.expect,
+        c.label,
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test("실제 등록부(합성 아님) 정적 대조: 등록된 `name` 마다 그 `file` 안에 리터럴 시험 이름으로 있고, 다른 시험 파일에는 시험 이름으로 없다", (t) => {
   const reg = loadRegistry(REAL_REGISTRY_PATH);
   assert.equal(reg.ok, true, `registry error: ${reg.error}`);
   const ls = spawnSync("git", ["ls-files", "-z", "--", "*.test.mjs"], {
@@ -1488,20 +1606,14 @@ test("실제 등록부(합성 아님) 정적 대조: 등록된 `name` 마다 그
   // subset of the test files). The installer source is tracked only in the real
   // harness repo: there EVERY entry is judged and a missing registered file is
   // red; in an installed copy only the entries whose file was installed are
-  // judged (the rest cannot be looked at from there).
-  const installerLs = spawnSync(
-    "git",
-    ["ls-files", "-z", "--", "templates/harness-init/install.mjs"],
-    { cwd: REPO_ROOT, encoding: "utf8" },
-  );
-  assert.equal(
-    installerLs.status,
-    0,
-    `git ls-files failed: ${installerLs.error ?? installerLs.stderr}`,
-  );
-  const inSourceRepo = installerLs.stdout
-    .split("\0")
-    .includes("templates/harness-init/install.mjs");
+  // judged (the rest cannot be looked at from there). The mode choice lives in
+  // detectRepoMode() so the guard cell below reads the SAME computation.
+  const { inSourceRepo } = detectRepoMode(REPO_ROOT);
+  if (!inSourceRepo) {
+    t.diagnostic(
+      "static registry cell ran in INSTALLED-COPY (weak) mode: only registered entries whose file is installed here were judged",
+    );
+  }
   const problems = [];
   for (const e of reg.entries) {
     if (!sources.has(e.file)) {
