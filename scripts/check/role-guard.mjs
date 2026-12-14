@@ -1,4 +1,4 @@
-import { readFileSync, realpathSync, statSync } from "node:fs";
+import { appendFileSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { hostname, networkInterfaces } from "node:os";
 import { execSync } from "node:child_process";
 import { win32 as win32Path } from "node:path";
@@ -14,6 +14,17 @@ const TASK_FILE_RE = /^\.harness\/[^/]+-task\.md$/i;
 const TASK_FILENAME_RE = /-task\.md$/i;
 const PACKET_LINE_RE = /^packet:\s*(\S+)/m;
 const CAP_FILE_RELATIVE = "scripts/supervisor/concurrency-cap.json";
+
+// HYK-512 slice 2a: the shared location + identity module. Loaded once, here, so
+// that checkRoleWrite stays a synchronous function. A module that cannot be
+// loaded (missing sibling, syntax error, throw at load) is not an error of the
+// hook: it is "no identity", which refuses the four regulated roles (rule B).
+let identityModule = null;
+try {
+  identityModule = await import("./path-identity.mjs");
+} catch {
+  identityModule = null;
+}
 
 function repoRoot() {
   try {
@@ -504,7 +515,17 @@ function decideWithoutKnownRole(role, relative) {
   };
 }
 
-export function checkRoleWrite({ role, filePath, repoRoot: root, toolInput }) {
+// `identity` / `identityOptions` are test seams of the HYK-512 2a rules (a stand-in
+// for the path-identity module / injected clock, stat, platform): the hook CLI
+// passes neither, and there is no environment switch for them.
+export function checkRoleWrite({
+  role,
+  filePath,
+  repoRoot: root,
+  toolInput,
+  identity,
+  identityOptions,
+}) {
   if (typeof filePath !== "string" || filePath.length === 0) {
     return { ok: false, reason: "role-guard: no file path provided" };
   }
@@ -530,16 +551,198 @@ export function checkRoleWrite({ role, filePath, repoRoot: root, toolInput }) {
 
   const { relative, insideRepo } = normalizeToRepoRelative(filePath, root);
   if (!insideRepo) {
-    return {
-      ok: true,
-      reason: `role-guard: '${filePath}' is outside the repo root; not regulated`,
-    };
+    return decideOutsideRepo({
+      role,
+      filePath,
+      root,
+      identity,
+      identityOptions,
+    });
   }
 
   if (!role || !KNOWN_ROLES.includes(role)) {
     return decideWithoutKnownRole(role, relative);
   }
   return decideForKnownRole(role, relative);
+}
+
+// HYK-512 slice 2a (ENFORCE; owner ruling 0620 section 1): the letters say
+// "outside the repo, not regulated" -- that is the ONLY verdict this changes, and
+// only towards "more refused" (an old refusal never reaches here). The real
+// location is resolved ONCE by path-identity (resolveForEnforce) and judged
+// without looking at the letters again:
+//   rule A: a candidate that really is inside the repo, or really is a protected
+//     file (same dev+ino), is judged by the ordinary role rule on its REAL
+//     relative path (the stricter of several candidates wins);
+//   rule B: a candidate has no local identity (remote, unresolvable,
+//     non-canonical), or the time budget ran out, or the module is unavailable
+//     -> ORCH, REVIEW, VERIFY, PM are refused; CODER and an unset / unknown role
+//     keep the old verdict ("not regulated"; rule A, for the unset role only,
+//     turns "not regulated" into the ordinary warn-and-allow on the real path).
+//     "A candidate has none" = the union of the spellings the writer might read
+//     (raw, trimmed, `~` expanded, stream stripped): the most restrictive wins,
+//     as in the shadow judgement (a write is not let through because ONE reading
+//     of the text looks local).
+// A resolver that cannot be loaded or that throws is the same as "no identity":
+// the four roles are refused (no fail-open). An old refusal never gets here, and
+// nothing here turns a refusal into an allow.
+const ENFORCED_ROLES = ["ORCH", "REVIEW", "VERIFY", "PM"];
+export const ENFORCE_TIMEOUT_REASON = "enforce-timeout-deny";
+// Owner ruling 0620 section 1-4 (1): the refusal says how to get through.
+// 판정 1120 §3-1: and to drop a trailing dot / space / colon in a name.
+export const ENFORCE_HINT =
+  "긴 정식 경로(드라이브 문자부터 쓴 전체 이름 · 짧은 이름 · 접두 · 정션 · 심볼릭 링크 없이)로 다시 쓰고 이름의 끝 점 · 끝 공백 · 쌍점(:)도 빼라 / rewrite the write with the long canonical path (drive letter + full names, no 8.3 short names, no \\\\?\\ prefix, no junction or symlink) and drop a trailing dot, a trailing space or a colon in a name";
+
+const verdictRank = (r) => (!r.ok ? 2 : r.warn ? 1 : 0);
+
+function ruleADecision(role, relative) {
+  return KNOWN_ROLES.includes(role)
+    ? decideForKnownRole(role, relative)
+    : decideWithoutKnownRole(role, relative);
+}
+
+// The refusal of rule B (no known location). `cause` is the word a person reads.
+function refuseUnknownLocation(role, filePath, cause, ms) {
+  return {
+    ok: false,
+    reason: `role-guard: ${role} write to '${filePath}' is refused: it is spelled as outside the repo, but its real location is not known to be outside (${cause}); ${ENFORCE_HINT} (HYK-512 2a · 판정 0620 §1)`,
+    enforce: { rule: "B", cause, ms },
+  };
+}
+
+// The refusal of rule A: the ordinary role sentence, then which repo path this
+// spelling really is (`why` = inside | member:<file>) and how to get through.
+function refuseRepoAlias(worst, filePath, ms) {
+  return {
+    ok: false,
+    reason: `${worst.d.reason} — HYK-512 2a: '${filePath}' is another spelling of the repo path '${worst.entry.relative}' (${worst.entry.why}); ${ENFORCE_HINT}`,
+    enforce: { rule: "A", cause: worst.entry.why, ms },
+  };
+}
+
+// The answer of path-identity for one spelling, or null = "no identity": the
+// module could not be loaded, has no resolveForEnforce, threw, or answered
+// something that is not an object.
+function resolveOutside({ filePath, root, identity, identityOptions }) {
+  const api = identity === undefined ? identityModule : identity;
+  if (!api || typeof api.resolveForEnforce !== "function") return null;
+  try {
+    const found = api.resolveForEnforce(filePath, { ...identityOptions, root });
+    return found && typeof found === "object" ? found : null;
+  } catch {
+    return null;
+  }
+}
+
+// rule A: every candidate that really is inside the repo (or really is a
+// protected file) is judged by the role rule on its real relative path; the
+// strictest of them wins. null = no such candidate.
+function strictestRuleA(role, found) {
+  let worst = null;
+  for (const entry of Array.isArray(found.inside) ? found.inside : []) {
+    const d = ruleADecision(role, entry.relative);
+    if (worst === null || verdictRank(d) > verdictRank(worst.d)) {
+      worst = { d, entry };
+    }
+  }
+  return worst;
+}
+
+// rule B: the first candidate without a local identity (remote, unresolvable,
+// non-canonical), or "unresolvable" when there is no local candidate at all;
+// null = every candidate has one. It counts even when another candidate looks
+// local -- the writer's own reading of the spelling is not known ("most
+// restrictive candidate wins", the same union the shadow judges).
+function unlocalCause(found) {
+  if (typeof found.unlocal === "string" && found.unlocal !== "") {
+    return found.unlocal;
+  }
+  return found.anyLocal ? null : "unresolvable";
+}
+
+function decideOutsideRepo(args) {
+  const { role, filePath } = args;
+  const notRegulated = {
+    ok: true,
+    reason: `role-guard: '${filePath}' is outside the repo root; not regulated`,
+  };
+  // CODER keeps the old verdict under BOTH rules (design 0526 section 2: "2a
+  // changes nothing for CODER"; the shadow cells S1/S4/S5 pin a CODER alias write
+  // as allowed; the worker seats are HYK-513's), so nothing is resolved for it.
+  if (role === "CODER") return notRegulated;
+  // rule B is for the four regulated roles only (null = keep the old verdict)
+  const refuse = (cause, ms) =>
+    ENFORCED_ROLES.includes(role)
+      ? refuseUnknownLocation(role, filePath, cause, ms)
+      : null;
+  const found = resolveOutside(args);
+  if (found === null) return refuse("module-unavailable", 0) ?? notRegulated;
+  if (found.timedOut) return refuse("timeout", found.ms) ?? notRegulated;
+  const worst = strictestRuleA(role, found);
+  if (worst !== null && !worst.d.ok) {
+    return refuseRepoAlias(worst, filePath, found.ms);
+  }
+  const unlocal = unlocalCause(found);
+  const refused = unlocal === null ? null : refuse(unlocal, found.ms);
+  return refused ?? worst?.d ?? notRegulated;
+}
+
+// Owner ruling 0620 section 1-4 (2): a refusal caused by the time budget is
+// counted in the shadow log file (only when HARNESS_PATH_SHADOW_LOG is set; no
+// env = no record), so that the cost of the budget under load can be read later
+// as a value. A failed record never reaches the verdict. Never throws.
+const SHADOW_LOG_ENV_NAME = "HARNESS_PATH_SHADOW_LOG";
+const SHADOW_LOG_CAP_BYTES = 5 * 1024 * 1024;
+
+// The log file this refusal is to be counted in, or null (not a time-out
+// refusal, or the environment names no file).
+function enforceLogTarget(result, env) {
+  if (result?.enforce?.cause !== "timeout") return null;
+  const log = env[SHADOW_LOG_ENV_NAME];
+  return typeof log === "string" && log !== "" ? log : null;
+}
+
+function enforceTimeoutLine({ result, role, tool, rawPath, now }) {
+  const kst = new Date(now().getTime() + 9 * 3600 * 1000);
+  return {
+    ts: `${kst.toISOString().slice(0, 19).replace("T", " ")} KST`,
+    guard: "role",
+    role: role ?? "",
+    tool: tool ?? "",
+    reason: ENFORCE_TIMEOUT_REASON,
+    ms: result.enforce.ms,
+    path: rawPath,
+  };
+}
+
+function logSizeOf(log, statFn) {
+  try {
+    return Number(statFn(log).size);
+  } catch {
+    return 0;
+  }
+}
+
+export function recordEnforceTimeout({
+  result,
+  role,
+  tool,
+  rawPath,
+  env = process.env,
+  now = () => new Date(),
+  appendFn = appendFileSync,
+  statFn = statSync,
+}) {
+  try {
+    const log = enforceLogTarget(result, env);
+    if (log === null) return null;
+    if (logSizeOf(log, statFn) >= SHADOW_LOG_CAP_BYTES) return null;
+    const line = enforceTimeoutLine({ result, role, tool, rawPath, now });
+    appendFn(log, `${JSON.stringify(line)}\n`, "utf8");
+    return line;
+  } catch {
+    return null;
+  }
 }
 
 function decideForKnownRole(role, relative) {
@@ -637,6 +840,15 @@ if (invokedDirectly) {
     filePath,
     repoRoot: root,
     toolInput,
+  });
+  // HYK-512 slice 2a: a refusal caused by the time budget leaves one line in the
+  // log file (only when HARNESS_PATH_SHADOW_LOG is set; a failed record never
+  // reaches the verdict).
+  recordEnforceTimeout({
+    result,
+    role: process.env.HARNESS_ROLE,
+    tool: toolName,
+    rawPath: filePath,
   });
   // HYK-512 slice 1 (shadow): the verdict above is final and untouched. The
   // new location+identity judgement is only computed and, when
