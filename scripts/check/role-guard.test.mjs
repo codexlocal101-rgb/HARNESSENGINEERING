@@ -4939,4 +4939,36 @@ test("(2a-13) the refusal hint is the one the owner asked for (ruling 0620 secti
   assert.ok(ENFORCE_HINT.includes("드라이브 문자"));
   assert.ok(ENFORCE_HINT.includes("long canonical path"));
   assert.ok(ENFORCE_HINT.includes("drive letter"));
+  // ruling 1120 section 3-1 (2a review round 1 P2-1): a write that is ALREADY a
+  // long path but has a trailing dot / trailing space / colon in a name is
+  // refused again if the hint only says "write the long path" -- say it.
+  assert.ok(ENFORCE_HINT.includes("끝 점"));
+  assert.ok(ENFORCE_HINT.includes("끝 공백"));
+  assert.ok(ENFORCE_HINT.includes("쌍점"));
+  assert.ok(ENFORCE_HINT.includes("trailing dot"));
+  assert.ok(ENFORCE_HINT.includes("trailing space"));
+  assert.ok(ENFORCE_HINT.includes("colon"));
+  // the sampled real case: an inbox file name with a colon, spelled with the
+  // drive letter and full names already (rule B, noncanonical:colon): the
+  // refusal sentence itself carries the colon advice, in both languages.
+  const colonRaw = String.raw`D:\문서관리\통역\받는함\a 23:20 b.md`;
+  const colon = run2a("ORCH", colonRaw);
+  assert.equal(colon.ok, false);
+  assert.equal(colon.enforce.rule, "B");
+  assert.ok(colon.reason.includes("(noncanonical:colon)"), colon.reason);
+  assert.ok(colon.reason.includes("쌍점"), colon.reason);
+  assert.ok(colon.reason.includes("a colon"), colon.reason);
+  // the other refusal sentences carry the same hint: rule B with a trailing-dot
+  // spelling, and rule A (a short-name alias of a repo path)
+  const dot = run2a("PM", `${E_REPO}.\\${CHECK_X}`);
+  assert.equal(dot.enforce.rule, "B");
+  assert.ok(dot.reason.includes("끝 공백"), dot.reason);
+  assert.ok(dot.reason.includes("trailing space"), dot.reason);
+  const alias = run2a(
+    "REVIEW",
+    String.raw`C:\Users\ADMINI~1\Documents\HARNESSENGINEERING\scripts\check\x.mjs`,
+  );
+  assert.equal(alias.enforce.rule, "A");
+  assert.ok(alias.reason.includes("끝 공백"), alias.reason);
+  assert.ok(alias.reason.includes("trailing space"), alias.reason);
 });

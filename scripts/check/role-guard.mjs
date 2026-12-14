@@ -589,8 +589,9 @@ export function checkRoleWrite({
 const ENFORCED_ROLES = ["ORCH", "REVIEW", "VERIFY", "PM"];
 export const ENFORCE_TIMEOUT_REASON = "enforce-timeout-deny";
 // Owner ruling 0620 section 1-4 (1): the refusal says how to get through.
+// 판정 1120 §3-1: and to drop a trailing dot / space / colon in a name.
 export const ENFORCE_HINT =
-  "긴 정식 경로(드라이브 문자부터 쓴 전체 이름 · 짧은 이름 · 접두 · 정션 · 심볼릭 링크 없이)로 다시 써라 / rewrite the write with the long canonical path (drive letter + full names, no 8.3 short names, no \\\\?\\ prefix, no junction or symlink)";
+  "긴 정식 경로(드라이브 문자부터 쓴 전체 이름 · 짧은 이름 · 접두 · 정션 · 심볼릭 링크 없이)로 다시 쓰고 이름의 끝 점 · 끝 공백 · 쌍점(:)도 빼라 / rewrite the write with the long canonical path (drive letter + full names, no 8.3 short names, no \\\\?\\ prefix, no junction or symlink) and drop a trailing dot, a trailing space or a colon in a name";
 
 const verdictRank = (r) => (!r.ok ? 2 : r.warn ? 1 : 0);
 
