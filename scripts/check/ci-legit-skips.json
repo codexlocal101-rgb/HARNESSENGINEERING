@@ -175,7 +175,7 @@
     },
     {
       "id": "role-guard-win-only-59",
-      "name": "(59) CLI + identity: every spelling the review 1R reproduced (and its 'another file' look-alikes) -> blocked / not blocked as the OS says, for unset / unknown roles; ORCH unchanged",
+      "name": "(59) CLI + identity: every spelling the review 1R reproduced (and its 'another file' look-alikes) -> blocked / not blocked as the OS says, for unset / unknown roles; ORCH refused for every row (2a)",
       "file": "scripts/check/role-guard.test.mjs",
       "reason": "Cell body starts with `if (skipOffWindows(t)) return;`; reviewRows() returns empty row lists off Windows (r1 has 12 rows only on Windows).",
       "basis": "Source :1833-:1834, :1463-:1465 (reviewRows returns [] lists when !IS_WIN), :1837 (r1.length is IS_WIN ? 12 : 0); the rows need a Windows volume GUID (mountvol, :1393-:1401) and 8.3 short names (cmd `%~sI`, :914-:921). Seen by name in the CI notice of PR 410 (name cut at 100 chars); reproduced locally with ROLE_GUARD_TEST_FORCE_NON_WIN=1.",
@@ -184,7 +184,7 @@
     },
     {
       "id": "role-guard-win-only-60",
-      "name": "(60) CLI + identity: every spelling the review 2R table reproduced (N1..N14, L8, C0) -> blocked for unset / unknown roles; ORCH unchanged",
+      "name": "(60) CLI + identity: every spelling the review 2R table reproduced (N1..N14, L8, C0) -> blocked for unset / unknown roles; ORCH refused for every row (2a)",
       "file": "scripts/check/role-guard.test.mjs",
       "reason": "Cell body starts with `if (skipOffWindows(t)) return;`; reviewRows() returns empty row lists off Windows (r2cap has 15 rows only on Windows).",
       "basis": "Source :1842-:1843, :1463-:1465, :1846 (r2cap.length is IS_WIN ? 15 : 0). Seen by name in the CI notice of PR 410 (name cut at 100 chars); reproduced locally with ROLE_GUARD_TEST_FORCE_NON_WIN=1.",
@@ -193,7 +193,7 @@
     },
     {
       "id": "role-guard-win-only-61",
-      "name": "(61) CLI + identity: the review-2R reject — device prefix + trailing dot / space / '..' and the Volume{GUID} forms reach the REAL cap file and are blocked for unset / unknown roles; ORCH unchanged",
+      "name": "(61) CLI + identity: the review-2R reject — device prefix + trailing dot / space / '..' and the Volume{GUID} forms reach the REAL cap file and are blocked for unset / unknown roles; ORCH refused for every row (2a)",
       "file": "scripts/check/role-guard.test.mjs",
       "reason": "Cell body starts with `if (skipOffWindows(t)) return;`; reviewRows() returns empty row lists off Windows (r2dev has 12 rows only on Windows: device prefix + trailing dot / space / '..' and Volume{GUID} forms).",
       "basis": "Source :1851-:1852, :1463-:1465, :1855 (r2dev.length is IS_WIN ? 12 : 0). Seen by name in the CI notice of PR 410 (name cut at 100 chars); reproduced locally with ROLE_GUARD_TEST_FORCE_NON_WIN=1.",
@@ -202,7 +202,7 @@
     },
     {
       "id": "role-guard-win-only-62",
-      "name": "(62) CLI + identity: what the review called 'another file' (trailing dot under \\\\?\\ or UNC, a non-existent folder) is not the cap file and stays allowed; the cap content is untouched by this check",
+      "name": "(62) CLI + identity: what the review called 'another file' (trailing dot under \\\\?\\ or UNC, a non-existent folder) is not the cap file and stays allowed for unset / unknown roles (ORCH: refused by 2a -- a non-canonical or repo-inside spelling); the cap content is untouched by this check",
       "file": "scripts/check/role-guard.test.mjs",
       "reason": "Cell body starts with `if (skipOffWindows(t)) return;`; reviewRows() returns empty row lists off Windows (r2ctl has 4 control rows only on Windows: the look-alikes that must stay allowed).",
       "basis": "Source :1860-:1861, :1463-:1465, :1864 (r2ctl.length is IS_WIN ? 4 : 0). Seen by name in the CI notice of PR 410 (name cut at 100 chars); reproduced locally with ROLE_GUARD_TEST_FORCE_NON_WIN=1.",

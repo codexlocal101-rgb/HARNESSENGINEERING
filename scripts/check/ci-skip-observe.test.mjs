@@ -1009,19 +1009,19 @@ const CI_CELLS_NEW_10 = [
     ROLE_GUARD_WIN_ONLY_REASON,
   ],
   [
-    "(59) CLI + identity: every spelling the review 1R reproduced (and its 'another file' look-alikes) -> blocked / not blocked as the OS says, for unset / unknown roles; ORCH unchanged",
+    "(59) CLI + identity: every spelling the review 1R reproduced (and its 'another file' look-alikes) -> blocked / not blocked as the OS says, for unset / unknown roles; ORCH refused for every row (2a)",
     ROLE_GUARD_WIN_ONLY_REASON,
   ],
   [
-    "(60) CLI + identity: every spelling the review 2R table reproduced (N1..N14, L8, C0) -> blocked for unset / unknown roles; ORCH unchanged",
+    "(60) CLI + identity: every spelling the review 2R table reproduced (N1..N14, L8, C0) -> blocked for unset / unknown roles; ORCH refused for every row (2a)",
     ROLE_GUARD_WIN_ONLY_REASON,
   ],
   [
-    "(61) CLI + identity: the review-2R reject — device prefix + trailing dot / space / '..' and the Volume{GUID} forms reach the REAL cap file and are blocked for unset / unknown roles; ORCH unchanged",
+    "(61) CLI + identity: the review-2R reject — device prefix + trailing dot / space / '..' and the Volume{GUID} forms reach the REAL cap file and are blocked for unset / unknown roles; ORCH refused for every row (2a)",
     ROLE_GUARD_WIN_ONLY_REASON,
   ],
   [
-    "(62) CLI + identity: what the review called 'another file' (trailing dot under \\\\?\\ or UNC, a non-existent folder) is not the cap file and stays allowed; the cap content is untouched by this check",
+    "(62) CLI + identity: what the review called 'another file' (trailing dot under \\\\?\\ or UNC, a non-existent folder) is not the cap file and stays allowed for unset / unknown roles (ORCH: refused by 2a -- a non-canonical or repo-inside spelling); the cap content is untouched by this check",
     ROLE_GUARD_WIN_ONLY_REASON,
   ],
   [
@@ -1584,6 +1584,42 @@ test("정적 등록부 칸의 모드 선택(합성 저장소): 소스꼴 · 설�
   }
 });
 
+// Message helper for the static registry cell below (wording only; it never
+// decides red/green). When a registered name no longer matches a literal test
+// name, the red must say WHAT to change: which entry, which file, the nearest
+// CURRENT test name(s) in that file (same leading "(NN)" token) and where in the
+// registry to set it. Names are read back from the source with the escapes
+// undone, i.e. in the same form the registry stores them.
+function nearestDeclaredNames(source, name) {
+  const lead = /^\([^)]*\)|^[^\s:]+/.exec(name)?.[0] ?? "";
+  if (lead === "") return { lead, names: [] };
+  const re = new RegExp(
+    DECL_HEAD_SOURCE +
+      "([\"'`])(" +
+      escapeRegExp(lead) +
+      "(?:\\\\.|(?!\\1)[^\\\\\\n])*)\\1",
+    "g",
+  );
+  const names = [];
+  for (const m of source.matchAll(re)) {
+    names.push(m[2].replace(/\\(.)/g, "$1"));
+  }
+  return { lead, names: [...new Set(names)] };
+}
+function staleNameMessage(e, source) {
+  const { lead, names } = nearestDeclaredNames(source, e.name);
+  const nearest =
+    names.length > 0
+      ? `nearest current test name(s) in ${e.file} starting with ${JSON.stringify(lead)}: ${names.map((n) => JSON.stringify(n)).join(" | ")}`
+      : `no test in ${e.file} starts with ${JSON.stringify(lead)} -- if that test was removed, delete this entry from the registry`;
+  return [
+    `${e.id}: name is not a literal test name in its file ${e.file}: ${JSON.stringify(e.name)}`,
+    `  ${nearest}`,
+    `  fix: in scripts/check/ci-legit-skips.json set "name" of the entry whose "id" is ${JSON.stringify(e.id)} to the current test name, character for character`,
+    "  also: if this name is copied in this file's synthetic skip log table (scripts/check/ci-skip-observe.test.mjs), change that copy too",
+  ].join("\n");
+}
+
 test("실제 등록부(합성 아님) 정적 대조: 등록된 `name` 마다 그 `file` 안에 리터럴 시험 이름으로 있고, 다른 시험 파일에는 시험 이름으로 없다", (t) => {
   const reg = loadRegistry(REAL_REGISTRY_PATH);
   assert.equal(reg.ok, true, `registry error: ${reg.error}`);
@@ -1623,9 +1659,7 @@ test("실제 등록부(합성 아님) 정적 대조: 등록된 `name` 마다 그
       continue;
     }
     if (!declaresTestName(sources.get(e.file), e.name)) {
-      problems.push(
-        `${e.id}: name is not a literal test name in its file ${e.file}: ${JSON.stringify(e.name)}`,
-      );
+      problems.push(staleNameMessage(e, sources.get(e.file)));
     }
     const others = testFiles.filter(
       (f) => f !== e.file && declaresTestName(sources.get(f), e.name),
