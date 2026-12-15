@@ -3609,6 +3609,14 @@ export function forwardArgvToPartialCountStep({
 const SWEEP_SKIP_REASON_CONFIGURED_WITHOUT_LOCK =
   "SWEEP_CONFIGURED_WITHOUT_LOCK";
 
+// HYK-482 (HYK-481 검토 P2) -- 위 코드의 거울 짝: "lock은 있는데 ledger가
+// 없다". 이름이 `..._WITHOUT_LEDGER`인 까닭 = 위 `..._WITHOUT_LOCK`과 같은
+// 꼴로 "무엇이 빠졌는가"를 이름에 그대로 쓴다(두 코드가 서로의 거울임이
+// 한눈에 보이게). 두 코드는 값이 서로 달라야 한다 -- 같으면 "ledger만"과
+// "lock만"이 다시 같은 글자가 되어 어느 플래그를 빠뜨렸는지 못 가린다.
+const SWEEP_SKIP_REASON_CONFIGURED_WITHOUT_LEDGER =
+  "SWEEP_CONFIGURED_WITHOUT_LEDGER";
+
 // runSweepStep -- admission sweep 트리거 단계(coder-task §2 항1). 이
 // 단계 자신의 실패가 이 러너의 계약(로그 한 줄 + 생존 기록)을 깨서는
 // 안 된다(runReachStep/computeCapResult와 동일 원칙 -- v1은 로그만).
@@ -3623,8 +3631,23 @@ const SWEEP_SKIP_REASON_CONFIGURED_WITHOUT_LOCK =
 // sweepLogSegment/sweepRecordField가 "미설정"과 다른 문장을 남기게
 // 한다(2026-08-12~09-16 사고: 예약 작업이 lock 플래그를 빠뜨려도
 // `ran:false`가 "정상 미설정"과 똑같아 보여 한 달 넘게 아무도 못 봤다).
+//
+// HYK-482 -- 위 조합의 거울: `lockPath`만 있고 `ledgerPath`가 없는 조합은
+// 이제 CLI 조립부가 null로 접지 않고 `{ledgerPath: null, lockPath}`로 넘긴다.
+// 이 단계는 그 조합에 `SWEEP_CONFIGURED_WITHOUT_LEDGER`를 실어 돌려준다
+// (sweep 트리거는 여전히 안 돈다 -- 막는 동작 0). 네 갈래(미설정 · ledger만 ·
+// lock만 · 둘 다) 중 값이 `{notRun:true}` 단독인 것은 "미설정"뿐이다.
 function runSweepStep({ admissionSweep, sweepExecFn, now }) {
-  if (!admissionSweep || !admissionSweep.ledgerPath) {
+  if (!admissionSweep) {
+    return { notRun: true };
+  }
+  if (!admissionSweep.ledgerPath) {
+    if (admissionSweep.lockPath) {
+      return {
+        notRun: true,
+        skipReason: SWEEP_SKIP_REASON_CONFIGURED_WITHOUT_LEDGER,
+      };
+    }
     return { notRun: true };
   }
   if (!admissionSweep.lockPath) {
@@ -6393,6 +6416,9 @@ function resourceResidueLogSegment(result) {
 // (skipReason 있음)은 새 세그먼트를 한 줄 더한다 -- sweep이 실제로
 // 돈 케이스와 같은 `sweep_status=`/`sweep_reason=` 접두를 쓰되 값은
 // `NOT_RUN`/명시 사유 코드로 값 자체가 구별되게 한다.
+// HYK-482 -- "lock만 주고 ledger 없음"도 같은 경로(skipReason 있음)로 같은
+// 세그먼트 모양을 쓰되 사유 코드(`SWEEP_CONFIGURED_WITHOUT_LEDGER`)가 다르다.
+// 이 함수는 사유 코드를 해석하지 않고 그대로 옮기므로 코드는 안 바뀐다.
 function sweepLogSegment(sweepResult) {
   if (!sweepResult) return null;
   if (sweepResult.notRun) {
@@ -6430,6 +6456,8 @@ function sweepLogSegment(sweepResult) {
 // skipReason이 있을 때만 `reasonCode`를 얹는다 -- `ran`은 그대로 `false`로
 // 둔다(judgeAdmissionSweepFreshness는 `sweep.ran !== true`면 무조건
 // ALIVE 패스스루라 이 추가 필드는 그 판정에 영향 0, §7-A 회귀 0).
+// HYK-482 -- "lock만 주고 ledger 없음"의 `SWEEP_CONFIGURED_WITHOUT_LEDGER`도
+// 같은 칸(`reasonCode`)으로 흐른다(이 함수는 코드를 해석하지 않는다).
 function sweepRecordField(sweepResult) {
   if (!sweepResult || sweepResult.notRun) {
     if (sweepResult && sweepResult.skipReason) {
@@ -7471,9 +7499,22 @@ if (invokedDirectly) {
   // 이제 이 조합에 `skipReason`을 실어 로그/last-run.json 양쪽에서
   // "미설정"과 다른 문장으로 남긴다(sweepLogSegment/sweepRecordField
   // 참조).
-  const admissionSweep = admissionSweepLedger
-    ? { ledgerPath: admissionSweepLedger, lockPath: admissionSweepLock }
-    : null;
+  //
+  // HYK-482 (HYK-481 검토 P2): 위 조합의 거울 -- `--admission-sweep-lock`만
+  // 주고 ledger를 빠뜨린 경우도 예전에는 여기서 null("미설정")로 접혀 로그와
+  // last-run.json이 "아무것도 설정 안 함"과 똑같았다. 이제 둘 중 하나라도
+  // 있으면 객체를 만들고(빠진 쪽은 null) runSweepStep이 빠진 쪽에 맞는 사유
+  // 코드를 남긴다. 다른 읽는 자리(computeWakeActiveRoundCount ·
+  // 영수증 ledgerPath 칸)는 `ledgerPath`가 falsy면 지금과 똑같이 null/꺼짐으로
+  // 접으므로 "lock만"에서 동작이 바뀌지 않는다. ⚠️플래그가 세 개 이상으로
+  // 늘면 이 조립부는 "어느 것이 빠졌는가"를 모른다(지금은 두 개뿐).
+  const admissionSweep =
+    admissionSweepLedger || admissionSweepLock
+      ? {
+          ledgerPath: admissionSweepLedger || null,
+          lockPath: admissionSweepLock || null,
+        }
+      : null;
   // §1-B(wake-wire.mjs 원문 그대로 상속): 영수증이 "운영"과 "시험"을
   // 구별할 수 있게, 가짜 exec을 썼는지를 execMode에 싣는다(fakeExecLog
   // 유무가 유일한 판정 기준). live가 아니면 항상 null(비-live).
