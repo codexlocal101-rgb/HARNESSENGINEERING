@@ -84,6 +84,14 @@ const SEAT_ORIGIN_REGISTRY_PATH = join(HERE, "seat-origin-registry.mjs");
 // above (this file predates DISPATCH_GATE_DECISION_SIBLINGS and still
 // hand-maintains its own staged-file list).
 const DIRECTIVE_LINT_PATH = join(HERE, "directive-lint.mjs");
+// HYK-419-refused-door-shadow-1: dispatch-gate-decision.mjs now also
+// statically imports scripts/check/retirement-refused-door-core.mjs (the R형
+// 문 그림자 판정 코어) -- same MODULE_NOT_FOUND reasoning as every other
+// *_PATH addition above (list line only; no expectation in this file changed).
+const RETIREMENT_REFUSED_DOOR_CORE_PATH = join(
+  HERE,
+  "retirement-refused-door-core.mjs",
+);
 
 function assertExactlyOneMatch(src, target, label) {
   const count = src.split(target).length - 1;
@@ -138,6 +146,10 @@ function stageScriptsCheckDir(rootDir, overrides) {
     "seat-origin-warn.mjs": readFileSync(SEAT_ORIGIN_WARN_PATH, "utf8"),
     "seat-origin-registry.mjs": readFileSync(SEAT_ORIGIN_REGISTRY_PATH, "utf8"),
     "directive-lint.mjs": readFileSync(DIRECTIVE_LINT_PATH, "utf8"),
+    "retirement-refused-door-core.mjs": readFileSync(
+      RETIREMENT_REFUSED_DOOR_CORE_PATH,
+      "utf8",
+    ),
     ...overrides,
   };
   for (const [name, content] of Object.entries(files)) {
