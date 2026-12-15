@@ -24,7 +24,25 @@ const CLI_PATH = join(
   dirname(fileURLToPath(import.meta.url)),
   "done-line-write-guard.mjs",
 );
+// A Windows spelling of a repo root. The cells below that use it are decided by the
+// letters alone on every OS (the path is a result file, or the text carries no DONE
+// line), so no location is asked. A cell whose verdict reaches the 2b location
+// judgement (a DONE line written to a path that is NOT a result file) must not use
+// it: Windows finds the drive `C:\` (location known -> allowed) while Linux reads
+// `C:/...` as a relative text with a colon (location unknown -> rule B refuses --
+// the red of PR #430's first Linux CI run). Those cells take withLocatableRoot().
 const FAKE_ROOT = "C:/fake-repo-root-hyk186";
+
+// A root whose location is known on every OS: a real, empty temp folder of the machine
+// the test runs on (forward slashes; nothing is created inside it).
+function withLocatableRoot(fn) {
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), "done-guard-root-")));
+  try {
+    return fn(dir.replace(/\\/g, "/"));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
 
 // The CLI resolves its own repoRoot() via `git rev-parse --show-toplevel`
 // on its actual cwd (it takes no injectable root, unlike checkDoneLineWrite
@@ -110,21 +128,29 @@ test("checkDoneLineWrite: MultiEdit with a DONE line in one of several edits -> 
 });
 
 test("checkDoneLineWrite: task file (.harness/coder-task.md) is untouched by this guard (role-guard.mjs's job, not this one)", () => {
-  const result = checkDoneLineWrite({
-    filePath: `${FAKE_ROOT}/.harness/coder-task.md`,
-    toolInput: { content: ">>> DONE: CODER @ 2026-08-10 00:00 KST\n" },
-    repoRoot: FAKE_ROOT,
+  withLocatableRoot((root) => {
+    const result = checkDoneLineWrite({
+      filePath: `${root}/.harness/coder-task.md`,
+      toolInput: { content: ">>> DONE: CODER @ 2026-08-10 00:00 KST\n" },
+      repoRoot: root,
+    });
+    assert.equal(
+      result.ok,
+      true,
+      "task files are not RESULT_FILE_RE-regulated",
+    );
   });
-  assert.equal(result.ok, true, "task files are not RESULT_FILE_RE-regulated");
 });
 
 test("checkDoneLineWrite: unrelated file (source code) -> allowed", () => {
-  const result = checkDoneLineWrite({
-    filePath: `${FAKE_ROOT}/scripts/check/whatever.mjs`,
-    toolInput: { content: ">>> DONE: this is just a code comment @ x\n" },
-    repoRoot: FAKE_ROOT,
+  withLocatableRoot((root) => {
+    const result = checkDoneLineWrite({
+      filePath: `${root}/scripts/check/whatever.mjs`,
+      toolInput: { content: ">>> DONE: this is just a code comment @ x\n" },
+      repoRoot: root,
+    });
+    assert.equal(result.ok, true);
   });
-  assert.equal(result.ok, true);
 });
 
 test("checkDoneLineWrite: mid-line/malformed DONE-shaped text (not column-0) -> allowed (mirrors relay-handshake's own DONE_RE anchoring, not a looser/stricter match)", () => {
@@ -864,6 +890,169 @@ cell(
       [],
     );
     assert.deepEqual(run2b(check, remote, PLAIN_TEXT_2B).vol.calls, []);
+  },
+);
+
+// -- HYK-512 2b-fix: the ROOT decides whether the location is known ---------------
+// PR #430's first Linux CI run turned two old cells red because their root
+// `C:/fake-repo-root-hyk186` is a Windows spelling: Linux cannot locate it, so a DONE
+// line to a task file / a source file under it meets rule B. The two cells now use a
+// real temp folder (withLocatableRoot, top of the file). The cells below pin both
+// sides on every OS through the hook's own seams (platform, stat, realpath): a root
+// that is located -> allowed; a root that is not located + a DONE line -> refused as
+// rule B; the same roots without a DONE line -> allowed and nothing is asked.
+// Hand-written expectations; the inputs are the two repaired cells' (a DONE line to a
+// task file, a DONE-shaped code comment to a source file).
+const ROOT_INPUTS_2B = [
+  [
+    "task file",
+    ".harness/coder-task.md",
+    ">>> DONE: CODER @ 2026-08-10 00:00 KST\n",
+  ],
+  [
+    "source file",
+    "scripts/check/whatever.mjs",
+    ">>> DONE: this is just a code comment @ x\n",
+  ],
+];
+
+// A tiny fake POSIX volume: only the listed folders exist, everything else is ENOENT.
+function posixVolume2b(dirs) {
+  const calls = [];
+  const known = new Set(dirs);
+  const inos = new Map();
+  const ino = (p) => {
+    if (!known.has(p)) throw err2b("ENOENT");
+    if (!inos.has(p)) inos.set(p, BigInt(5000 + inos.size));
+    return inos.get(p);
+  };
+  return {
+    calls,
+    statFn(p) {
+      calls.push(`stat:${p}`);
+      return { dev: 1n, ino: ino(p) };
+    },
+    realpathFn(p) {
+      calls.push(`real:${p}`);
+      ino(p);
+      return p;
+    },
+  };
+}
+
+function seamsOf2b(vol, platform) {
+  return {
+    vol,
+    identityOptions: {
+      platform,
+      statFn: vol.statFn,
+      realpathFn: vol.realpathFn,
+      hostNames: E_HOSTS,
+      home: platform === "win32" ? String.raw`C:\Users\hyk512` : "/home/hyk512",
+    },
+  };
+}
+
+const LINUX_ROOT_2B = "/tmp/hyk512-linux-shape-root";
+const LOCATED_ROOT_2B = {
+  label: "a Linux-shaped root (/tmp/..., the folder exists)",
+  root: LINUX_ROOT_2B,
+  make: () => seamsOf2b(posixVolume2b(["/", "/tmp", LINUX_ROOT_2B]), "linux"),
+};
+// roots whose location no OS can know; the cause is the resolver's own word.
+const UNKNOWN_ROOTS_2B = [
+  {
+    label: "the old Windows fake root read as Linux text",
+    root: FAKE_ROOT,
+    make: () => seamsOf2b(posixVolume2b(["/", "/tmp"]), "linux"),
+    cause: "unresolvable:relative-base",
+  },
+  {
+    label: "a drive letter that does not exist (a Windows volume without it)",
+    root: "Q:/no-such-drive-hyk512",
+    make: () => seamsOf2b(posixVolume2b([]), "win32"),
+    cause: "unresolvable:ENOENT",
+  },
+  {
+    label:
+      "a NUL byte in the root (refused before any file system call; the real resolver of this OS)",
+    root: "/tmp/hyk512-nul\u0000root",
+    make: () => ({ vol: null, identityOptions: undefined }),
+    cause: "unresolvable:nul",
+  },
+];
+
+cell(
+  "(2b-ROOT) a Linux-shaped root that exists (in-memory /tmp) + a DONE line to a task file / a source file -> allowed (not a result file, location known); the result file itself under it is still refused by the letters",
+  (check) => {
+    for (const [what, rel, content] of ROOT_INPUTS_2B) {
+      const { vol, identityOptions } = LOCATED_ROOT_2B.make();
+      const r = check({
+        filePath: `${LINUX_ROOT_2B}/${rel}`,
+        toolInput: { content },
+        repoRoot: LINUX_ROOT_2B,
+        identityOptions,
+      });
+      assert.equal(r.ok, true, `${what}: ${r.reason}`);
+      assert.equal(r.enforce, undefined, what);
+      assert.match(r.reason, /is not a regulated result file$/, what);
+      assert.ok(vol.calls.length > 0, `${what}: a DONE line asks the location`);
+    }
+    const { identityOptions } = LOCATED_ROOT_2B.make();
+    const own = check({
+      filePath: `${LINUX_ROOT_2B}/.harness/coder.md`,
+      toolInput: { content: ROOT_INPUTS_2B[0][2] },
+      repoRoot: LINUX_ROOT_2B,
+      identityOptions,
+    });
+    assert.equal(own.ok, false);
+    assert.equal(own.enforce, undefined);
+    assert.match(own.reason, /finalize-done\.mjs coder \.harness/);
+  },
+);
+
+cell(
+  "(2b-ROOT) a root whose location is not known + a DONE line (task file, source file) -> refused as rule B with the resolver's word, on every OS",
+  (check) => {
+    for (const row of UNKNOWN_ROOTS_2B) {
+      for (const [what, rel, content] of ROOT_INPUTS_2B) {
+        const { identityOptions } = row.make();
+        const r = check({
+          filePath: `${row.root}/${rel}`,
+          toolInput: { content },
+          repoRoot: row.root,
+          identityOptions,
+        });
+        const label = `${row.label} / ${what}`;
+        assert.equal(r.ok, false, label);
+        assert.equal(r.enforce?.rule, "B", label);
+        assert.equal(r.enforce?.cause, row.cause, label);
+        assert.ok(r.reason.includes(`(${row.cause})`), `${label}: ${r.reason}`);
+        assert.match(r.reason, /finalize-done\.mjs <role> \.harness/, label);
+      }
+    }
+  },
+);
+
+cell(
+  "(2b-ROOT) the same roots without a DONE line -> allowed with the old words and no location is asked, on every OS",
+  (check) => {
+    for (const row of [LOCATED_ROOT_2B, ...UNKNOWN_ROOTS_2B]) {
+      for (const [what, rel] of ROOT_INPUTS_2B) {
+        const { vol, identityOptions } = row.make();
+        const r = check({
+          filePath: `${row.root}/${rel}`,
+          toolInput: { content: PLAIN_TEXT_2B },
+          repoRoot: row.root,
+          identityOptions,
+        });
+        const label = `${row.label} / ${what}`;
+        assert.equal(r.ok, true, `${label}: ${r.reason}`);
+        assert.match(r.reason, OLD_WORDS_2B, label);
+        assert.equal(r.enforce, undefined, label);
+        if (vol !== null) assert.deepEqual(vol.calls, [], label);
+      }
+    }
   },
 );
 
