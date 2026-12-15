@@ -92,6 +92,18 @@ const RETIREMENT_REFUSED_DOOR_CORE_PATH = join(
   HERE,
   "retirement-refused-door-core.mjs",
 );
+// HYK-419-gate-author-1 (S3): dispatch-gate-decision.mjs now also statically
+// imports scripts/check/retirement-gate-author.mjs, which imports
+// retirement-record-writer.mjs and pm-guard.mjs (-> path-normalize.mjs) --
+// same MODULE_NOT_FOUND reasoning as every other *_PATH addition above (list
+// lines only; no expectation in this file changed).
+const RETIREMENT_GATE_AUTHOR_PATH = join(HERE, "retirement-gate-author.mjs");
+const RETIREMENT_RECORD_WRITER_PATH = join(
+  HERE,
+  "retirement-record-writer.mjs",
+);
+const PM_GUARD_PATH = join(HERE, "pm-guard.mjs");
+const PATH_NORMALIZE_PATH = join(HERE, "path-normalize.mjs");
 
 function assertExactlyOneMatch(src, target, label) {
   const count = src.split(target).length - 1;
@@ -150,6 +162,16 @@ function stageScriptsCheckDir(rootDir, overrides) {
       RETIREMENT_REFUSED_DOOR_CORE_PATH,
       "utf8",
     ),
+    "retirement-gate-author.mjs": readFileSync(
+      RETIREMENT_GATE_AUTHOR_PATH,
+      "utf8",
+    ),
+    "retirement-record-writer.mjs": readFileSync(
+      RETIREMENT_RECORD_WRITER_PATH,
+      "utf8",
+    ),
+    "pm-guard.mjs": readFileSync(PM_GUARD_PATH, "utf8"),
+    "path-normalize.mjs": readFileSync(PATH_NORMALIZE_PATH, "utf8"),
     ...overrides,
   };
   for (const [name, content] of Object.entries(files)) {

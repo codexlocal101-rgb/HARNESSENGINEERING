@@ -116,6 +116,20 @@ import {
   REFUSED_STATE_EXPECTED_REASON,
   REFUSED_DOOR_CODE,
 } from "./retirement-refused-door-core.mjs";
+// HYK-419-gate-author-1 (S3 · 판정 1320): 은퇴 기록이 없는 거부형(R형) 라운드를 표지
+// (retire-author-write.flag)가 켜졌을 때만 «한 번» 쓰는 작성 판단 모듈. 표지가 없으면
+// 이 import 의 모든 함수는 아무것도 하지 않는다(게이트 바이트 무변). ⛔이 새 import 도
+// 격리 clone 시험들의 고정 목록(dispatch-gate-decision-deps.mjs
+// DISPATCH_GATE_DECISION_SIBLINGS)에 그 정적 import 닫힘(작성기 · pm-guard ·
+// path-normalize)과 함께 넣었다.
+import {
+  authorRetirementRecordAtGate,
+  compareSuccessorLabels,
+  GATE_AUTHOR_CALL_SITE,
+  GATE_AUTHOR_OUTCOME,
+  GATE_AUTHOR_RECORD_SOURCE,
+  isGateAuthorFlagOn,
+} from "./retirement-gate-author.mjs";
 // HYK-307-order-1 §1: the delivery-time round-task snapshot (§ bestEffortSnapshotRoundTaskFile
 // below) reuses this existing, already-tested preservation primitive
 // (envelope-archive.mjs, HYK-204/HYK-241) rather than inventing a second
@@ -2519,6 +2533,10 @@ function evaluateRetirementDecision({
   harnessTaskLabel,
   droppedAt,
   admissionLedgerPath,
+  // HYK-419-gate-author-1 (S3): 나머지 인자(taskPath · env · authorReentry)는 «표지가
+  // 켜졌을 때만» 쓰인다(applyGateAuthorStep). 표지가 없으면 이 함수의 결정 · 화면 ·
+  // 디스크 접근은 이 인자들이 없던 판과 같다.
+  ...gateAuthor
 }) {
   const records = readRetirementRecordFiles(harnessDir, role);
   const liveFingerprint = computeConsumptionResultFingerprint(resultText);
@@ -2582,8 +2600,309 @@ function evaluateRetirementDecision({
       admissionLedgerPath,
     });
   }
+  // HYK-419-gate-author-1 (S3): 표지가 켜졌을 때만 움직이는 한 단계 -- 후속 이름표 대조
+  // 그림자 줄(Q3) · «은퇴 기록이 아직 없는 R형 라운드»의 기록 작성 + 디스크 재평가 · 자기
+  // 기록의 반납 예약. true = «방금 쓴 기록을 기존 소비자가 받았다»(= 허용). 표지가 없으면
+  // 표지 확인 한 번(파일 존재)만 하고 false 로 돌아온다. 아래 두 줄은 이 단계 전과 같다.
+  if (
+    applyGateAuthorStep({
+      verdict,
+      candidates,
+      role,
+      harnessDir,
+      resultText,
+      harnessTaskLabel,
+      droppedAt,
+      admissionLedgerPath,
+      ...gateAuthor,
+    })
+  ) {
+    return null;
+  }
   if (verdict.state === RETIREMENT_RECORD_STATE.RETIRED) return null;
   return { state: verdict.state, allow: false, reason: verdict.reason };
+}
+
+function applyGateAuthorStep({
+  verdict,
+  candidates,
+  role,
+  harnessDir,
+  resultText,
+  harnessTaskLabel,
+  droppedAt,
+  admissionLedgerPath,
+  taskPath,
+  env = process.env,
+  authorReentry = false,
+}) {
+  if (candidates.length > 0) {
+    emitSuccessorCompareShadowLine({
+      candidates,
+      role,
+      harnessTaskLabel,
+      taskPath,
+      env,
+    });
+  }
+  if (verdict.state === RETIREMENT_RECORD_STATE.RETIRED) {
+    noteGateAuthoredReleaseIfApplicable({
+      candidates,
+      role,
+      harnessDir,
+      harnessTaskLabel,
+      admissionLedgerPath,
+      env,
+    });
+    return false;
+  }
+  if (verdict.state !== RETIREMENT_RECORD_STATE.NO_RECORD || authorReentry) {
+    return false;
+  }
+  return tryAuthorRetirementRecordAtGate({
+    role,
+    harnessDir,
+    resultText,
+    harnessTaskLabel,
+    droppedAt,
+    admissionLedgerPath,
+    taskPath,
+    env,
+  });
+}
+
+// ===========================================================================
+// HYK-419-gate-author-1 (S3 · 판정 1320) -- 다음 배달 게이트의 «기록 작성 + 반납» 결선.
+//
+// 순서가 계약이다(표지가 꺼져 있으면 ①에서 끝난다):
+//   ① 표지 확인 -- 없으면 아무것도 하지 않는다(작성 모듈이 첫 줄에서 돌려보낸다).
+//   ② 게이트 시점 R형 문(OPEN_R) + 사유 «정확히 1개 참» + 후속 이름표 -> 기록 1개(한 번만).
+//   ③ 방금 쓴 기록을 «디스크에서 다시 읽어» 기존 게이트 은퇴 축이 평가한다
+//      (evaluateRetirementDecision 재호출 · authorReentry) -- 쓴 쪽의 주장이 아니라
+//      소비자의 판정이 결과다. RETIRED 가 아니면 «쓰기 전과 같은 결정»으로 돌아간다.
+//   ④ 반납은 «최종 ALLOW 뒤 · dropped_at 스탬프 뒤»에 한 번(runDispatchGateDecision).
+//      기존 소비자(admission-completion-adapter RETIREMENT_RELEASED)가 증거를 독립 재확인하고
+//      거부하면 예약은 그대로 남는다(반납 실패는 배달 결정을 바꾸지 않는다).
+// 이 결선이 화면에 내는 줄은 전부 stderr «그림자 줄»(닫힌 낱말만 · 자유 글 복사 0)이다.
+// ===========================================================================
+
+const GATE_AUTHOR_SHADOW_PREFIX =
+  "dispatch-gate-decision (shadow -- 아무것도 막지 않음)";
+const GATE_AUTHOR_RELEASE_TIMEOUT_MS = 20000;
+
+// 이번 게이트 실행에서 «반납을 걸 자기 기록»들(표지 켜짐 · 최종 ALLOW 때만 쓰인다).
+const pendingGateAuthoredReleases = [];
+
+// 지금 배달하려는 task 파일의 task_id(후속 이름표). 못 읽거나 모호하면 null.
+function readNextDeliveryLabel(taskPath) {
+  try {
+    if (!isNonEmptyString(taskPath)) return null;
+    const resolved = resolveHeaderTaskId(readFileSync(taskPath, "utf8"));
+    return resolved.ok ? resolved.id : null;
+  } catch {
+    return null;
+  }
+}
+
+function resolveDroppedAtFromArchivedRound(ctx) {
+  return findArchivedRoundMeta(ctx.harnessDir, ctx.role, ctx.harnessTaskLabel)
+    ?.droppedAt;
+}
+
+// Q3 -- 기록의 후속 이름표 vs 지금 배달 라벨. 그림자 줄 1개(MATCH · MISMATCH · NONE) ·
+// 결정 · 종료 코드 무변 · 사람이 쓴 기록에도 막지 않는다. 표지가 꺼져 있으면 줄 없음.
+function emitSuccessorCompareShadowLine({
+  candidates,
+  role,
+  harnessTaskLabel,
+  taskPath,
+  env,
+}) {
+  try {
+    if (!isGateAuthorFlagOn(env)) return;
+    const roleUpper = String(role).toUpperCase();
+    const matched = candidates.filter(
+      (candidate) =>
+        candidate?.record?.role === roleUpper &&
+        candidate?.record?.harnessTaskLabel === harnessTaskLabel,
+    );
+    if (matched.length !== 1) return;
+    const word = compareSuccessorLabels(
+      matched[0].record.successorLabel,
+      readNextDeliveryLabel(taskPath),
+    );
+    console.error(
+      `${GATE_AUTHOR_SHADOW_PREFIX} successor-compare=${word} label=${harnessTaskLabel}`,
+    );
+  } catch {
+    // 그림자 실패는 게이트를 건드리지 않는다.
+  }
+}
+
+// 기록 작성 시도 + 디스크 재평가. true = «방금 쓴 기록을 기존 소비자가 받았다»(RETIRED).
+// 어떤 실패도 던지지 않고 false -- 호출자는 «쓰기 전과 같은 결정»을 그대로 낸다.
+function tryAuthorRetirementRecordAtGate(context) {
+  const {
+    role,
+    harnessDir,
+    resultText,
+    harnessTaskLabel,
+    admissionLedgerPath,
+    taskPath,
+    env,
+  } = context;
+  let authored;
+  try {
+    authored = authorRetirementRecordAtGate({
+      env,
+      callSite: GATE_AUTHOR_CALL_SITE.DELIVERY_GATE,
+      role,
+      harnessDir,
+      harnessTaskLabel,
+      liveFingerprint: computeConsumptionResultFingerprint(resultText),
+      judgeRefusedDoorFn: () =>
+        judgeRefusedDoorFromDisk({
+          role,
+          harnessDir,
+          resultText,
+          harnessTaskLabel,
+          admissionLedgerPath,
+        }),
+      recheckFn: () =>
+        recheckBlockReasonForAutoAuthorShadow({
+          role,
+          harnessTaskLabel,
+          harnessDir,
+          ledgerPath: admissionLedgerPath,
+          droppedAtResolver: resolveDroppedAtFromArchivedRound,
+        }),
+      successorFn: () => readNextDeliveryLabel(taskPath),
+    });
+  } catch {
+    return false;
+  }
+  if (authored?.attempted !== true) return false;
+  try {
+    const door = authored.door === undefined ? "" : ` door=${authored.door}`;
+    console.error(
+      `${GATE_AUTHOR_SHADOW_PREFIX} retire-gate-author=${authored.outcome}${door} label=${harnessTaskLabel}`,
+    );
+  } catch {
+    // 화면 줄 실패는 게이트를 건드리지 않는다.
+  }
+  if (authored.outcome !== GATE_AUTHOR_OUTCOME.WROTE) return false;
+  try {
+    const again = evaluateRetirementDecision({
+      role,
+      harnessDir,
+      resultText,
+      harnessTaskLabel,
+      droppedAt: context.droppedAt,
+      admissionLedgerPath,
+      taskPath,
+      env,
+      authorReentry: true,
+    });
+    return again === null;
+  } catch {
+    return false;
+  }
+}
+
+// RETIRED 로 받아들여진 기록이 «이 모듈이 쓴 기록»이면 최종 ALLOW 뒤에 반납을 걸어 둔다.
+// 사람이 쓴 기록에는 반납을 걸지 않는다(그건 지금까지처럼 사람 · 소비 길의 몫).
+function noteGateAuthoredReleaseIfApplicable({
+  candidates,
+  role,
+  harnessDir,
+  harnessTaskLabel,
+  admissionLedgerPath,
+  env,
+}) {
+  try {
+    if (!isGateAuthorFlagOn(env)) return;
+    const roleUpper = String(role).toUpperCase();
+    const matched = candidates.filter(
+      (candidate) =>
+        candidate?.record?.role === roleUpper &&
+        candidate?.record?.harnessTaskLabel === harnessTaskLabel,
+    );
+    if (
+      matched.length !== 1 ||
+      matched[0].record?.evidence?.source !== GATE_AUTHOR_RECORD_SOURCE
+    ) {
+      return;
+    }
+    if (
+      pendingGateAuthoredReleases.some(
+        (pending) => pending.harnessTaskLabel === harnessTaskLabel,
+      )
+    ) {
+      return;
+    }
+    pendingGateAuthoredReleases.push({
+      role,
+      harnessDir,
+      harnessTaskLabel,
+      admissionLedgerPath,
+      env,
+    });
+  } catch {
+    // 반납 예약 실패는 게이트를 건드리지 않는다.
+  }
+}
+
+// 기존 소비자(admission-completion-adapter.mjs)를 relay-handshake.mjs 와 같은 방식(별도
+// 프로세스 스폰 · 정적 import 아님)으로 부른다. 어댑터가 증거를 «독립적으로 다시» 확인하고
+// 거부하면 스폰이 실패로 끝난다 -> FAILED. 이 함수는 던지지 않는다.
+function spawnGateAuthoredRetirementRelease(pending) {
+  try {
+    const adapterPath = join(
+      dirname(fileURLToPath(new URL(import.meta.url))),
+      "admission-completion-adapter.mjs",
+    );
+    // 원장 경로는 «게이트가 은퇴 축 재확인에 쓴 바로 그 경로»(인자 우선 · 환경 대체 --
+    // resolveAdmissionLedgerPathForAbort)를 어댑터에도 그대로 준다: 환경에 다른 값이 이미
+    // 있어도 덮어써서 «게이트가 본 원장 ≠ 반납이 닿는 원장» 이 되지 않게 한다.
+    const childEnv = { ...pending.env };
+    if (isNonEmptyString(pending.admissionLedgerPath)) {
+      childEnv.ADMISSION_LEDGER_PATH = pending.admissionLedgerPath;
+    }
+    const out = execFileSync(
+      process.execPath,
+      [
+        adapterPath,
+        pending.harnessTaskLabel,
+        pending.harnessDir,
+        "RETIREMENT_RELEASED",
+        String(pending.role).toUpperCase(),
+      ],
+      {
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "pipe"],
+        env: childEnv,
+        timeout: GATE_AUTHOR_RELEASE_TIMEOUT_MS,
+      },
+    );
+    return /not attempted/.test(out) ? "NOT_ATTEMPTED" : "RELEASED";
+  } catch {
+    return "FAILED";
+  }
+}
+
+// 최종 ALLOW 뒤(dropped_at 스탬프 뒤)에 한 번. 줄 하나(닫힌 낱말)만 남기고 결정은 바꾸지 않는다.
+function runPendingGateAuthoredReleases() {
+  while (pendingGateAuthoredReleases.length > 0) {
+    const pending = pendingGateAuthoredReleases.shift();
+    const word = spawnGateAuthoredRetirementRelease(pending);
+    try {
+      console.error(
+        `${GATE_AUTHOR_SHADOW_PREFIX} retire-gate-release=${word} label=${pending.harnessTaskLabel}`,
+      );
+    } catch {
+      // 화면 줄 실패는 게이트를 건드리지 않는다.
+    }
+  }
 }
 
 // resolveAbortRecordOutcome과 동일한 구조: null=ALLOW, NO_RECORD가 아닌
@@ -2598,6 +2917,8 @@ function resolveRetirementOutcome({
   harnessTaskLabel,
   droppedAt,
   admissionLedgerPath,
+  taskPath,
+  env,
 }) {
   const retirementDecision = evaluateRetirementDecision({
     role,
@@ -2606,6 +2927,8 @@ function resolveRetirementOutcome({
     harnessTaskLabel,
     droppedAt,
     admissionLedgerPath,
+    taskPath,
+    env,
   });
   if (retirementDecision === null) return { done: true, result: null };
   if (retirementDecision.state !== RETIREMENT_RECORD_STATE.NO_RECORD) {
@@ -2625,6 +2948,8 @@ function maybeResolveRetirementForValidLabel({
   harnessTaskLabel,
   droppedAt,
   admissionLedgerPath,
+  taskPath,
+  env,
 }) {
   if (labelInfo.kind !== "VALID") return { done: false };
   return resolveRetirementOutcome({
@@ -2634,6 +2959,8 @@ function maybeResolveRetirementForValidLabel({
     harnessTaskLabel,
     droppedAt,
     admissionLedgerPath,
+    taskPath,
+    env,
   });
 }
 
@@ -3364,6 +3691,10 @@ function evaluateConsumptionDecision(taskPath, args, env = process.env) {
     // 이미 쓰는 같은 arg-with-env-fallback 리졸버를 그대로 재사용한다
     // (새 CLI 플래그·새 env 축을 만들지 않는다).
     admissionLedgerPath: resolveAdmissionLedgerPathForAbort(args, env),
+    // HYK-419-gate-author-1 (S3): 표지가 켜졌을 때만 쓰이는 두 값(후속 이름표 출처 ·
+    // 표지 환경). 표지가 없으면 판정에 아무 영향이 없다.
+    taskPath,
+    env,
   });
   if (retirementOutcome.done) return retirementOutcome.result;
 
@@ -4118,6 +4449,7 @@ export function runDispatchGateDecision(argv) {
     };
   }
   const decisions = [];
+  pendingGateAuthoredReleases.length = 0;
   if (!existsSync(taskPath)) {
     // Routed through the SAME decideFromGateExit the spawned gates use
     // (exitCode:1, matching reject-streak.mjs's own "task file not found"
@@ -4236,6 +4568,11 @@ export function runDispatchGateDecision(argv) {
   // (throw하지 않고, 이 CLI의 exit code에 영향을 주지 않는다).
   if (combined.allow) {
     bestEffortStampDroppedAt(taskPath, args);
+    // HYK-419-gate-author-1 (S3): 이 게이트가 쓴 은퇴 기록을 기존 소비자가 받아 ALLOW 가
+    // 났을 때만, 스탬프 «뒤»에 반납을 한 번 건다(표지가 꺼져 있으면 대기열이 비어 있다).
+    runPendingGateAuthoredReleases();
+  } else {
+    pendingGateAuthoredReleases.length = 0;
   }
 
   return {
