@@ -34,6 +34,11 @@ import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
 import { execFileSync, spawnSync } from "node:child_process";
 import { isolatedChildEnv } from "./admission-ledger-env-isolation.mjs";
+import {
+  computeRecord,
+  applyOutcome,
+  formatLanesReport,
+} from "./reject-streak.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const RELAY_HANDSHAKE_PATH = join(HERE, "relay-handshake.mjs");
@@ -426,4 +431,557 @@ test("ⓓ(정직 한계 고정 -- 고치지 않는다) 같은 task_id(for:)로 �
     1,
     "열리는 쪽 한계: 같은 task_id 재배달의 둘째 반려는 계수에 안 오른다",
   );
+});
+
+// ═══════════════════════════════════════════════════════════════════════════
+// 수리 2R (판정 2020 · 범위 A): 같은 검토 라운드가 «정지로 한 번 · 완료로 한 번»
+// 소비돼도 계수는 한 번만 오른다. 계수 항목에 선택 칸 둘(review_task_id ·
+// review_dropped_at -- 검토 라운드 자신의 task_id 와 그 task 파일의 dropped_at)
+// 이 «값이 있을 때만» 적히고, 직전 항목과 새 항목이 둘 다 그 칸을 가졌을 때만
+// 그 칸으로 «같은 라운드» 를 판정한다. 칸이 없는 항목은 옛 규칙 그대로다.
+// ⛔기대값은 전부 손으로 적은 값이다. 아래 시험은 실제 소비 CLI 자식
+// (`node relay-handshake.mjs <role> <harnessDir>`)을 합성 저장소에서 구동한다.
+// ═══════════════════════════════════════════════════════════════════════════
+
+// 실행 시점 시계 기준 `minAgo` 분 전의 KST 문면. 초 단위(DONE 줄) 또는 분 단위
+// (dropped_at 줄)로 -- 자식이 읽는 실제 시계와 어긋나 날짜가 지나며 빨개지지 않는다.
+function kstAgo(minAgo, { seconds }) {
+  const iso = new Date(
+    Date.now() + 9 * 3600 * 1000 - minAgo * 60000,
+  ).toISOString();
+  return `${iso.slice(0, 10)} ${iso.slice(11, seconds ? 19 : 16)} KST`;
+}
+
+// 한 단계 = 한 번의 소비. state 가 DONE 이면 완료 표지 + 점검에 필요한 줄을 쓴다.
+function stepFiles(harnessDir, step) {
+  const {
+    state,
+    verdicts,
+    roundId = ROUND_ID,
+    forId = FOR_ID,
+    droppedMinAgo = 120,
+    doneMinAgo = 60,
+  } = step;
+  mkdirSync(harnessDir, { recursive: true });
+  const head = git(harnessDir, ["rev-parse", "HEAD"]);
+  writeFileSync(
+    join(harnessDir, "review-task.md"),
+    `task_id: ${roundId}\ndropped_at: ${kstAgo(droppedMinAgo, { seconds: false })}\nhead_commit: ${head}\n`,
+    "utf8",
+  );
+  const verdictLines = verdicts.map((v) => `verdict: ${v}\n`).join("");
+  const tail =
+    state === "DONE"
+      ? `>>> DONE: REVIEW @ ${kstAgo(doneMinAgo, { seconds: true })}\ndone_stamped_by: finalize-done\n`
+      : `>>> ${state}: 합성 사유\n`;
+  writeFileSync(
+    join(harnessDir, "review.md"),
+    `task_id: ${roundId}\nfor: ${forId}\n${verdictLines}role: REVIEW\nhead_commit: ${head}\n\n${tail}`,
+    "utf8",
+  );
+}
+
+// 합성 «본체 + 링크드 워크트리» 에서 단계들을 차례로 소비한다. cwd 는 `cwdRepo`
+// (기본 = 본체) 로 둔다. 단계마다 종료 코드 · stdout · 원장 텍스트를 모은다.
+function runSteps({ steps, seedLedgerText = null, cwdRepo = null }) {
+  const mainDir = initMainRepo();
+  const linkedDir = addLinkedWorktree(mainDir);
+  const otherDir = cwdRepo ? initMainRepo() : null;
+  try {
+    if (seedLedgerText !== null) {
+      writeFileSync(ledgerPathOf(mainDir), seedLedgerText, "utf8");
+    }
+    const harnessDir = join(linkedDir, ".harness");
+    const dirs = [linkedDir, mainDir, ...(otherDir ? [otherDir] : [])];
+    const out = [];
+    for (const step of steps) {
+      stepFiles(harnessDir, step);
+      const res = consume({
+        roleFile: "review",
+        harnessDir,
+        cwd: otherDir ?? mainDir,
+        dirsToNormalize: dirs,
+      });
+      out.push({
+        ...res,
+        ledgerText: readLedgerText(mainDir),
+        otherLedgerText: otherDir ? readLedgerText(otherDir) : null,
+      });
+    }
+    return out;
+  } finally {
+    rmSync(linkedDir, { recursive: true, force: true });
+    rmSync(mainDir, { recursive: true, force: true });
+    if (otherDir) rmSync(otherDir, { recursive: true, force: true });
+  }
+}
+
+function historyOf(ledgerText) {
+  return JSON.parse(ledgerText).issues[ISSUE].history;
+}
+
+const DUP_LINE = `reject-streak auto-record: DUPLICATE -- ${ISSUE} <- ${FOR_ID} verdict=rejected already last-recorded (streak=1 unchanged), ledger not rewritten`;
+
+// ── 2R ⓐ 이중 계수 닫기(판정 2020 (가)) ───────────────────────────────────
+for (const stop of ["BLOCKED", "NEEDS_INPUT"]) {
+  test(`2R ⓐ ${stop}+rejected 로 한 번 · 같은 결과 파일이 DONE+rejected 로 한 번 소비 -> 계수는 1 (옛 판 2), 둘째는 DUPLICATE 한 줄 · 원장 바이트 무변`, () => {
+    const [first, second] = runSteps({
+      steps: [
+        { state: stop, verdicts: ["rejected"] },
+        { state: "DONE", verdicts: ["rejected"] },
+      ],
+    });
+    assert.equal(streakOf(first.ledgerText), 1);
+    assert.equal(
+      streakOf(second.ledgerText),
+      1,
+      "같은 라운드 이중 소비는 +1 한 번",
+    );
+    assert.equal(
+      second.ledgerText,
+      first.ledgerText,
+      "중복이면 원장을 다시 쓰지 않는다",
+    );
+    assert.ok(
+      second.stdout.includes(DUP_LINE),
+      `DUPLICATE 한 줄이 찍혀야 한다: ${second.stdout}`,
+    );
+    const history = historyOf(first.ledgerText);
+    assert.equal(history.length, 1);
+    assert.equal(history[0].review_task_id, ROUND_ID);
+    assert.match(
+      history[0].review_dropped_at,
+      /^\d{4}-\d\d-\d\d \d\d:\d\d KST$/,
+    );
+  });
+}
+
+test("2R ⓐ 반대 순서(DONE+rejected 먼저 · 같은 라운드 BLOCKED+rejected 나중) -> 계수 1", () => {
+  const [first, second] = runSteps({
+    steps: [
+      { state: "DONE", verdicts: ["rejected"] },
+      { state: "BLOCKED", verdicts: ["rejected"] },
+    ],
+  });
+  assert.equal(streakOf(first.ledgerText), 1);
+  assert.equal(streakOf(second.ledgerText), 1);
+  assert.equal(second.ledgerText, first.ledgerText);
+});
+
+test("2R ⓐ BLOCKED+rejected 뒤 같은 라운드 DONE+approved -> 계수 0 으로 되돌아가고 history 2건 (옛 판과 같은 값)", () => {
+  const [first, second] = runSteps({
+    steps: [
+      { state: "BLOCKED", verdicts: ["rejected"] },
+      { state: "DONE", verdicts: ["approved"] },
+    ],
+  });
+  assert.equal(streakOf(first.ledgerText), 1);
+  assert.equal(streakOf(second.ledgerText), 0);
+  assert.equal(historyOf(second.ledgerText).length, 2);
+});
+
+test("2R ⓐ 같은 결과 파일을 세 번(BLOCKED · DONE · DONE) 소비해도 계수 1 · history 1건", () => {
+  const out = runSteps({
+    steps: [
+      { state: "BLOCKED", verdicts: ["rejected"] },
+      { state: "DONE", verdicts: ["rejected"], doneMinAgo: 60 },
+      { state: "DONE", verdicts: ["rejected"], doneMinAgo: 59 },
+    ],
+  });
+  assert.equal(streakOf(out[2].ledgerText), 1);
+  assert.equal(historyOf(out[2].ledgerText).length, 1);
+});
+
+test("2R ⓐ(옛 판보다 덜 세는 «같은 라운드 재소비» 칸 · 진짜 반려 아님) DONE 재발행(같은 라운드 · done_at 만 다름) -> 계수 1 (옛 판 2)", () => {
+  const out = runSteps({
+    steps: [
+      { state: "DONE", verdicts: ["rejected"], doneMinAgo: 60 },
+      { state: "DONE", verdicts: ["rejected"], doneMinAgo: 50 },
+    ],
+  });
+  assert.equal(streakOf(out[0].ledgerText), 1);
+  assert.equal(streakOf(out[1].ledgerText), 1);
+  assert.equal(historyOf(out[1].ledgerText).length, 1);
+});
+
+// ── 2R ⓒ 덜 세는 칸 0: 서로 다른 라운드의 진짜 반려는 옛 판처럼 다 센다 ─────
+test("2R ⓒ 서로 다른 검토 라운드 둘(task_id 다름 · dropped_at 다름 · 같은 for:)이 DONE+rejected -> 계수 2 (옛 판 2 · 덜 세는 칸 0)", () => {
+  const out = runSteps({
+    steps: [
+      {
+        state: "DONE",
+        verdicts: ["rejected"],
+        roundId: "HYK-9514-review-1",
+        droppedMinAgo: 150,
+        doneMinAgo: 100,
+      },
+      {
+        state: "DONE",
+        verdicts: ["rejected"],
+        roundId: "HYK-9514-review-2",
+        droppedMinAgo: 90,
+        doneMinAgo: 40,
+      },
+    ],
+  });
+  assert.equal(streakOf(out[1].ledgerText), 2);
+  const history = historyOf(out[1].ledgerText);
+  assert.deepEqual(
+    history.map((h) => h.review_task_id),
+    ["HYK-9514-review-1", "HYK-9514-review-2"],
+  );
+});
+
+test("2R ⓒ 같은 task_id 재배달(dropped_at 다름) 둘이 DONE+rejected -> 계수 2 (dropped_at 이 열쇠에 들어 있다)", () => {
+  const out = runSteps({
+    steps: [
+      {
+        state: "DONE",
+        verdicts: ["rejected"],
+        droppedMinAgo: 150,
+        doneMinAgo: 100,
+      },
+      {
+        state: "DONE",
+        verdicts: ["rejected"],
+        droppedMinAgo: 90,
+        doneMinAgo: 40,
+      },
+    ],
+  });
+  assert.equal(streakOf(out[1].ledgerText), 2);
+  const history = historyOf(out[1].ledgerText);
+  assert.notEqual(history[0].review_dropped_at, history[1].review_dropped_at);
+});
+
+// ── 2R ⓑ 옛 원장 줄 호환(판정 2020 (가)) ──────────────────────────────────
+const LEGACY_AT = "2026-12-01 10:00:00";
+const LEGACY_DONE = "2026-12-01 10:00:00 KST";
+function legacyLedgerText() {
+  return (
+    JSON.stringify(
+      {
+        schema_version: 1,
+        issues: {
+          [ISSUE]: {
+            streak: 1,
+            history: [
+              {
+                task_id: FOR_ID,
+                verdict: "rejected",
+                at: LEGACY_AT,
+                done_at: LEGACY_DONE,
+              },
+            ],
+          },
+        },
+      },
+      null,
+      2,
+    ) + "\n"
+  );
+}
+
+test("2R ⓑ 새 칸 없는 옛 항목 뒤에 새 칸 있는 소비가 와도 옛 규칙대로 센다 -> 계수 2 · 옛 항목 바이트 그대로 · 새 항목만 칸 둘을 가진다", () => {
+  const out = runSteps({
+    steps: [{ state: "DONE", verdicts: ["rejected"] }],
+    seedLedgerText: legacyLedgerText(),
+  });
+  assert.equal(streakOf(out[0].ledgerText), 2);
+  const history = historyOf(out[0].ledgerText);
+  assert.deepEqual(history[0], {
+    task_id: FOR_ID,
+    verdict: "rejected",
+    at: LEGACY_AT,
+    done_at: LEGACY_DONE,
+  });
+  assert.equal(history[1].review_task_id, ROUND_ID);
+});
+
+test("2R ⓑ 새 칸 없는 옛 항목 뒤에 «같은 task_id · verdict · done_at» 소비 -> 옛 규칙대로 중복(계수 1 그대로 · 원장 바이트 무변)", () => {
+  // 옛 판이 중복으로 보던 꼴은 새 칸이 한쪽에만 있어도 그대로 중복이다.
+  const dir = mkdtempSync(join(tmpdir(), "hyk514-legacy-"));
+  try {
+    const ledgerPath = join(dir, "reject-streak.json");
+    writeFileSync(ledgerPath, legacyLedgerText(), "utf8");
+    const reviewPath = join(dir, "review.md");
+    writeFileSync(
+      reviewPath,
+      `task_id: ${FOR_ID}\nfor: ${FOR_ID}\nverdict: rejected\n\n>>> DONE: REVIEW @ ${LEGACY_DONE}\n`,
+      "utf8",
+    );
+    const res = spawnSync(
+      process.execPath,
+      [
+        join(HERE, "reject-streak.mjs"),
+        "record",
+        "--review",
+        reviewPath,
+        "--ledger",
+        ledgerPath,
+      ],
+      { encoding: "utf8", env: isolatedChildEnv() },
+    );
+    assert.equal(res.status, 0, res.stderr);
+    assert.match(res.stdout, /DUPLICATE/);
+    assert.equal(readFileSync(ledgerPath, "utf8"), legacyLedgerText());
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("2R ⓑ 새 칸 있는 항목 뒤에 새 칸 없는 소비(수동 record CLI)가 오면 옛 규칙 -> done_at 이 다르면 +1 · 새 항목에는 새 칸이 «없다»", () => {
+  const dir = mkdtempSync(join(tmpdir(), "hyk514-legacy2-"));
+  try {
+    const ledgerPath = join(dir, "reject-streak.json");
+    const seeded = {
+      schema_version: 1,
+      issues: {
+        [ISSUE]: {
+          streak: 1,
+          history: [
+            {
+              task_id: FOR_ID,
+              verdict: "rejected",
+              at: LEGACY_AT,
+              done_at: LEGACY_DONE,
+              review_task_id: ROUND_ID,
+              review_dropped_at: "2026-12-01 09:00 KST",
+            },
+          ],
+        },
+      },
+    };
+    writeFileSync(ledgerPath, JSON.stringify(seeded, null, 2) + "\n", "utf8");
+    const reviewPath = join(dir, "review.md");
+    writeFileSync(
+      reviewPath,
+      `task_id: ${FOR_ID}\nfor: ${FOR_ID}\nverdict: rejected\n\n>>> DONE: REVIEW @ 2026-12-01 11:00:00 KST\n`,
+      "utf8",
+    );
+    const res = spawnSync(
+      process.execPath,
+      [
+        join(HERE, "reject-streak.mjs"),
+        "record",
+        "--review",
+        reviewPath,
+        "--ledger",
+        ledgerPath,
+      ],
+      { encoding: "utf8", env: isolatedChildEnv() },
+    );
+    assert.equal(res.status, 0, res.stderr);
+    const ledger = JSON.parse(readFileSync(ledgerPath, "utf8"));
+    assert.equal(ledger.issues[ISSUE].streak, 2);
+    assert.deepEqual(Object.keys(ledger.issues[ISSUE].history[1]), [
+      "task_id",
+      "verdict",
+      "at",
+      "done_at",
+    ]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+// 순수 판정표: 마지막 항목(L) · 새 소비(N) -> 중복 여부. 기대값은 손으로 적었다.
+const R1 = "HYK-9514-review-1";
+const R2 = "HYK-9514-review-2";
+const D1 = "2026-12-15 09:00 KST";
+const D2 = "2026-12-15 10:00 KST";
+function reviewText({ doneAt, verdict = "rejected", forId = FOR_ID }) {
+  const done = doneAt
+    ? `\n>>> DONE: REVIEW @ ${doneAt}\n`
+    : "\n>>> BLOCKED: 합성\n";
+  return `task_id: ${R1}\nfor: ${forId}\nverdict: ${verdict}\n${done}`;
+}
+function lastEntry(fields) {
+  return { task_id: FOR_ID, verdict: "rejected", at: "t", ...fields };
+}
+function ledgerWith(entry) {
+  return {
+    schema_version: 1,
+    issues: { [ISSUE]: { streak: 1, history: [entry] } },
+  };
+}
+const X = "2026-12-15 09:30:00 KST";
+const Y = "2026-12-15 10:30:00 KST";
+const DUP_TABLE = [
+  [
+    "L 칸없음(done null) · N 칸있음(done null) -> 옛 규칙 중복",
+    lastEntry({ done_at: null }),
+    { doneAt: null, rt: R1, rd: D1 },
+    true,
+  ],
+  [
+    "L 칸없음(done X) · N 칸있음(done Y) -> 옛 규칙 새 항목",
+    lastEntry({ done_at: X }),
+    { doneAt: Y, rt: R1, rd: D1 },
+    false,
+  ],
+  [
+    "L 칸있음(done null) · N 칸있음 같은 라운드(done X) -> 새 규칙 중복",
+    lastEntry({ done_at: null, review_task_id: R1, review_dropped_at: D1 }),
+    { doneAt: X, rt: R1, rd: D1 },
+    true,
+  ],
+  [
+    "L 칸있음(done X) · N 칸있음 같은 라운드(done Y) -> 새 규칙 중복",
+    lastEntry({ done_at: X, review_task_id: R1, review_dropped_at: D1 }),
+    { doneAt: Y, rt: R1, rd: D1 },
+    true,
+  ],
+  [
+    "L 칸있음 · N dropped_at 다름(done 다름) -> 새 항목",
+    lastEntry({ done_at: X, review_task_id: R1, review_dropped_at: D1 }),
+    { doneAt: Y, rt: R1, rd: D2 },
+    false,
+  ],
+  [
+    "L 칸있음 · N review task_id 다름(done 다름) -> 새 항목",
+    lastEntry({ done_at: X, review_task_id: R1, review_dropped_at: D1 }),
+    { doneAt: Y, rt: R2, rd: D1 },
+    false,
+  ],
+  [
+    "L 칸있음(done X) · N 칸없음(done Y) -> 옛 규칙 새 항목",
+    lastEntry({ done_at: X, review_task_id: R1, review_dropped_at: D1 }),
+    { doneAt: Y },
+    false,
+  ],
+  [
+    "L 칸있음(done X) · N 칸없음(done X) -> 옛 규칙 중복",
+    lastEntry({ done_at: X, review_task_id: R1, review_dropped_at: D1 }),
+    { doneAt: X },
+    true,
+  ],
+  [
+    "L 칸있음 · N 칸 반쪽(review task_id 만) -> 칸 없음으로 보고 옛 규칙(done 다름 -> 새 항목)",
+    lastEntry({ done_at: X, review_task_id: R1, review_dropped_at: D1 }),
+    { doneAt: Y, rt: R1 },
+    false,
+  ],
+  [
+    "같은 라운드여도 verdict 가 다르면(approved) 새 항목",
+    lastEntry({ done_at: null, review_task_id: R1, review_dropped_at: D1 }),
+    { doneAt: X, rt: R1, rd: D1, verdict: "approved" },
+    false,
+  ],
+  [
+    "같은 라운드여도 for: 값이 다르면 새 항목",
+    lastEntry({ done_at: null, review_task_id: R1, review_dropped_at: D1 }),
+    { doneAt: X, rt: R1, rd: D1, forId: "HYK-9514-coder-2" },
+    false,
+  ],
+];
+for (const [name, last, n, expectDup] of DUP_TABLE) {
+  test(`2R ⓑ 판정표: ${name}`, () => {
+    const result = computeRecord({
+      reviewText: reviewText(n),
+      ledger: ledgerWith(last),
+      at: "t2",
+      reviewTaskId: n.rt,
+      reviewDroppedAt: n.rd,
+    });
+    assert.equal(result.ok, true);
+    assert.equal(result.duplicate, expectDup);
+  });
+}
+
+test("2R ⓑ 항목 모양: 칸 둘은 «값이 있을 때만» 적힌다(없으면 옛 모양 그대로 · 순서 task_id verdict at done_at review_task_id review_dropped_at)", () => {
+  const base = { issueId: ISSUE, taskId: FOR_ID, verdict: "rejected", at: "t" };
+  const keys = (ledger) => Object.keys(ledger.issues[ISSUE].history[0]);
+  assert.deepEqual(keys(applyOutcome({}, base)), ["task_id", "verdict", "at"]);
+  assert.deepEqual(keys(applyOutcome({}, { ...base, doneAt: X })), [
+    "task_id",
+    "verdict",
+    "at",
+    "done_at",
+  ]);
+  assert.deepEqual(
+    keys(
+      applyOutcome(
+        {},
+        {
+          ...base,
+          doneAt: null,
+          reviewTaskId: undefined,
+          reviewDroppedAt: null,
+        },
+      ),
+    ),
+    ["task_id", "verdict", "at", "done_at"],
+  );
+  assert.deepEqual(
+    applyOutcome(
+      {},
+      { ...base, doneAt: X, reviewTaskId: R1, reviewDroppedAt: D1 },
+    ).issues[ISSUE].history[0],
+    {
+      task_id: FOR_ID,
+      verdict: "rejected",
+      at: "t",
+      done_at: X,
+      review_task_id: R1,
+      review_dropped_at: D1,
+    },
+  );
+});
+
+test("2R ⓑ lanes 보고는 새 칸이 있어도 없어도 바이트 같다(칸은 계수 읽기에 쓰이지 않는다)", () => {
+  const plain = [
+    { task_id: "HYK-9514-coder-1", verdict: "rejected", at: "a", done_at: X },
+    { task_id: "HYK-9514-coder-1", verdict: "rejected", at: "b", done_at: Y },
+  ];
+  const withCells = plain.map((h) => ({
+    ...h,
+    review_task_id: R1,
+    review_dropped_at: D1,
+  }));
+  const report = (history) =>
+    formatLanesReport({
+      ledger: {
+        schema_version: 1,
+        issues: { [ISSUE]: { streak: 2, history } },
+      },
+      issueId: ISSUE,
+    });
+  assert.deepEqual(report(withCells), report(plain));
+});
+
+// ── 2R ⓔ 핀 둘(판정 2020 (다)) ────────────────────────────────────────────
+test("2R ⓔ⑴ 원장 경로 핀: 프로세스 cwd 가 harnessDir 본체와 «다른» 저장소여도 정지 종결의 계수 기록은 harnessDir 쪽 본체 원장에만 생기고 무관 cwd 저장소엔 0", () => {
+  const [res] = runSteps({
+    steps: [{ state: "BLOCKED", verdicts: ["rejected"] }],
+    cwdRepo: true,
+  });
+  assert.equal(res.exit, 1);
+  assert.equal(streakOf(res.ledgerText), 1, "harnessDir 쪽 본체 원장에 +1");
+  assert.equal(
+    res.otherLedgerText,
+    null,
+    "무관 cwd 저장소에는 원장이 생기지 않는다",
+  );
+});
+
+test("2R ⓔ⑵ 호출 위치 핀: 정지 종결의 계수 기록 줄은 다른 부작용 줄(그림자 · 봉투 보관 · task 보관 · 중단 기록) «뒤» 맨 마지막에 찍힌다", () => {
+  const [res] = runSteps({
+    steps: [{ state: "BLOCKED", verdicts: ["rejected"] }],
+  });
+  const lines = res.stdout.split("\n").filter((l) => l.length > 0);
+  const at = (needle) => lines.findIndex((l) => l.includes(needle));
+  const record = at("reject-streak auto-record:");
+  assert.ok(record >= 0, `기록 줄이 있어야 한다: ${res.stdout}`);
+  for (const needle of [
+    "retire-author-shadow:",
+    "envelope-archive: review round preserved",
+    "envelope-archive: review round TASK file preserved",
+    "abort-record-writer:",
+  ]) {
+    const idx = at(needle);
+    assert.ok(idx >= 0, `부작용 줄이 있어야 한다: ${needle}`);
+    assert.ok(idx < record, `${needle} 줄이 계수 기록 줄보다 먼저여야 한다`);
+  }
+  assert.equal(record, lines.length - 1, "기록 줄이 마지막");
 });
