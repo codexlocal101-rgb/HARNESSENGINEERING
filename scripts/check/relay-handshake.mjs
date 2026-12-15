@@ -6,6 +6,9 @@ import {
   mkdirSync,
   writeFileSync,
   appendFileSync,
+  openSync,
+  readSync,
+  closeSync,
 } from "node:fs";
 import { join, dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -4450,6 +4453,30 @@ function hasArchivedRoundCopyForTaskId(harnessDir, role, taskId) {
   return false;
 }
 
+// HYK-419 S1 (판정 0320 §1 ⓐ ⓒ · PM 설계 1R §Q-D): 지금까지 그림자 호출이 0
+// 이던 «소비 거부 길» -- 은퇴 축이 보는 두 거부 상태(위
+// RETIREMENT_SIDE_EFFECT_STATES: STALE · 러너 계약 거부)에서만 `REFUSED`
+// 관측 지점으로 그림자를 한 번 부른다. ★아래 은퇴 부수효과(봉투 보관 ·
+// 반납 시도)보다 «먼저» 부른다(BLOCKED_TERMINATION 선례와 같은 이유 -- 그
+// 효과가 끝나면 문이 구조적으로 닫힌다). 이 호출은 거부 verdict 를 조금도
+// 바꾸지 않는다(관측만 · 자체 try/catch · 반환값 void).
+function runRefusedShadowObservationIfApplicable({
+  state,
+  role,
+  harnessDir,
+  taskId,
+  now,
+}) {
+  if (!RETIREMENT_SIDE_EFFECT_STATES.has(state)) return;
+  runRetireAuthorShadowObservation({
+    role,
+    harnessDir,
+    taskId,
+    doneAt: formatKstLike(new Date(now).getTime(), "00:00:00"),
+    observationPoint: "REFUSED",
+  });
+}
+
 function runRetirementSideEffectsIfApplicable({
   state,
   role,
@@ -4516,7 +4543,15 @@ function returnRewriteOrStaleVerdict({
   taskId,
   taskContent,
   resultContent,
+  now,
 }) {
+  runRefusedShadowObservationIfApplicable({
+    state: rewriteOrStaleVerdict.state,
+    role,
+    harnessDir,
+    taskId,
+    now,
+  });
   runRetirementSideEffectsIfApplicable({
     state: rewriteOrStaleVerdict.state,
     role,
@@ -4544,7 +4579,15 @@ function returnRunnerContractVerdict({
   taskId,
   taskContent,
   resultContent,
+  now,
 }) {
+  runRefusedShadowObservationIfApplicable({
+    state: runnerContractVerdict.state,
+    role,
+    harnessDir,
+    taskId,
+    now,
+  });
   runRetirementSideEffectsIfApplicable({
     state: runnerContractVerdict.state,
     role,
@@ -4729,6 +4772,177 @@ function shadowLine(state, reason, taskId) {
   return `retire-author-shadow: ${state} reason=${toOneLine(reason)} label=${taskId} (shadow -- 아무것도 차단하지 않음)`;
 }
 
+// HYK-419 S1 (책임자 판정 2026-12-15 0320 §1 ⓐ ⓑ · PM 설계 1R §Q-D D1) --
+// 그림자 판정 «기록». 화면에 한 줄만 찍히던 그림자 판정을 봉투 폴더
+// (harnessDir) 안 `retire-author-shadow/shadow.jsonl` 에 JSON 한 줄로도
+// 남긴다(셀 수 있게). ★기록만이다 -- 판정 · 반환값 · 종료 코드 · 화면 줄은
+// 조금도 바뀌지 않는다.
+//
+// ★글자 0 원칙(판정 0320 §1 ⓑ): 기록 줄에는 결과 파일 · 지시서 · 봉투의
+// «본문 글자»를 싣지 않는다 -- 화면 줄 원문(PM 규격의 `line` 칸)도 싣지
+// 않는다. 칸은 그림자 줄에서 «기계 값 모양(허용 문자 목록)»에 맞는 것만
+// 뽑고, 맞지 않으면(자유 문장 · 자식 stderr 등) `null` 이다.
+const RETIRE_AUTHOR_SHADOW_RECORD_DIR = "retire-author-shadow";
+const RETIRE_AUTHOR_SHADOW_RECORD_FILE = "shadow.jsonl";
+// path-identity.mjs SHADOW_LOG_MAX_BYTES 선례 -- 이 크기 이상이면 덧붙이지
+// 않는다(조용히).
+const RETIRE_AUTHOR_SHADOW_RECORD_MAX_BYTES = 5 * 1024 * 1024;
+// HYK-419 S1 3R (판정 2026-12-15 0620 §6-2 · 검토 1R P2-2): 덧붙이기 직전
+// «바로 직전 줄» 하나만 보려고 파일 끝에서 읽는 크기. 줄 하나는 수백 바이트라
+// 64KiB 면 충분하고, 5MB 근처 파일에서도 매 시도 같은 비용이다(전체 읽기 0).
+const RETIRE_AUTHOR_SHADOW_RECORD_TAIL_BYTES = 64 * 1024;
+
+const SHADOW_RECORD_LINE_RE =
+  /^retire-author-shadow: ([A-Z][A-Z_]{0,39}) reason=(.*?) label=.*? \(shadow -- 아무것도 차단하지 않음\)(.*)$/;
+const SHADOW_RECORD_CODE_RE = /^[A-Za-z][A-Za-z0-9_]{0,63}$/;
+const SHADOW_RECORD_WOULD_AUTHOR_RE =
+  / would-author reason=([A-Za-z][A-Za-z0-9_]{0,63}) confirmed=(true|false) via=([A-Za-z][A-Za-z0-9_.:-]{0,63})/;
+const SHADOW_RECORD_WROTE_RE = / wrote=([A-Za-z0-9._/-]{1,200})(?= |$)/;
+const SHADOW_RECORD_WRITE_FAILED_RE = / write=FAILED\(/;
+const SHADOW_RECORD_POINT_TAIL_RE =
+  / at=[A-Z][A-Z_]{0,39} gate=([A-Za-z][A-Za-z0-9_.-]{0,63}|n\/a) successor=(given|none\(unknown-at-consume\))$/;
+const SHADOW_RECORD_POINT_RE = /^[A-Z][A-Z_]{0,39}$/;
+
+function parseRetireAuthorShadowLine(line) {
+  const m = SHADOW_RECORD_LINE_RE.exec(String(line ?? ""));
+  if (!m) {
+    return {
+      state: null,
+      reason: null,
+      gate: null,
+      successor: null,
+      would_author: null,
+      wrote: null,
+    };
+  }
+  const [, state, reasonRaw, tail] = m;
+  const wouldAuthor = SHADOW_RECORD_WOULD_AUTHOR_RE.exec(tail);
+  const wroteMatch = SHADOW_RECORD_WROTE_RE.exec(tail);
+  const pointTail = SHADOW_RECORD_POINT_TAIL_RE.exec(tail);
+  let wrote = null;
+  if (wroteMatch) wrote = wroteMatch[1];
+  else if (SHADOW_RECORD_WRITE_FAILED_RE.test(tail)) wrote = "FAILED";
+  return {
+    state,
+    reason: SHADOW_RECORD_CODE_RE.test(reasonRaw) ? reasonRaw : null,
+    gate: pointTail ? pointTail[1] : null,
+    successor: pointTail ? pointTail[2] : null,
+    would_author: wouldAuthor
+      ? {
+          reason: wouldAuthor[1],
+          confirmed: wouldAuthor[2] === "true",
+          via: wouldAuthor[3],
+        }
+      : null,
+    wrote,
+  };
+}
+
+// HYK-419 S1 3R: 파일 끝 RETIRE_AUTHOR_SHADOW_RECORD_TAIL_BYTES 안에서 «마지막
+// 완전한 줄» 한 개의 글자를 돌려준다. 읽을 수 없으면 null(빈 파일 · 끝이
+// 줄바꿈이 아님 · 읽기 실패 · 줄이 읽기 크기보다 길어 잘림).
+function readLastShadowRecordLine(file, size) {
+  if (size <= 0) return null;
+  let fd = null;
+  try {
+    const start = Math.max(0, size - RETIRE_AUTHOR_SHADOW_RECORD_TAIL_BYTES);
+    const buf = Buffer.alloc(size - start);
+    fd = openSync(file, "r");
+    const got = readSync(fd, buf, 0, buf.length, start);
+    if (got !== buf.length || buf[buf.length - 1] !== 0x0a) return null;
+    const end = buf.length - 1;
+    if (end === 0) return null;
+    const nl = buf.lastIndexOf(0x0a, end - 1);
+    // 앞쪽에 줄바꿈이 없는데 읽기 시작점이 파일 처음이 아니면 줄이 잘렸다.
+    if (nl < 0 && start > 0) return null;
+    return buf.subarray(nl + 1, end).toString("utf8");
+  } catch {
+    return null;
+  } finally {
+    if (fd !== null) {
+      try {
+        closeSync(fd);
+      } catch {
+        // 닫기 실패도 소비를 막지 않는다.
+      }
+    }
+  }
+}
+
+// HYK-419 S1 3R: «바로 직전 줄» 이 새로 쓸 줄과 `recorded_at` 만 다르고 나머지
+// 칸이 모두 같으면 true(= 같은 판정의 되풀이 · 쓰지 않는다). 대조할 수 없는
+// 모든 경우(직전 줄을 못 읽음 · JSON 아님 · 객체 아님 · 칸 모양이 다름)는
+// false -- 기록이 사라지는 쪽으로 기울지 않는다.
+function isRepeatOfLastShadowRecordLine(file, size, row) {
+  const text = readLastShadowRecordLine(file, size);
+  if (text === null) return false;
+  let prev;
+  try {
+    prev = JSON.parse(text);
+  } catch {
+    return false;
+  }
+  if (prev === null || typeof prev !== "object" || Array.isArray(prev)) {
+    return false;
+  }
+  if (typeof prev.recorded_at !== "string") return false;
+  if (Object.keys(prev).join(",") !== Object.keys(row).join(",")) return false;
+  const strip = (r) => {
+    const copy = { ...r };
+    delete copy.recorded_at;
+    return JSON.stringify(copy);
+  };
+  return strip(prev) === strip(row);
+}
+
+// 그림자 판정 한 건 = 줄 한 개. ★조용히 건너뜀 -- 폴더 만들기 · 덧붙이기
+// 실패, 5MB 이상, harnessDir 없음 어느 것도 화면 · 반환값 · 종료 코드에
+// 닿지 않는다(그래서 try/catch 가 이 함수 «안»에 있다 · 호출자는 이 함수가
+// 던지지 않는다고 믿고 부른다).
+function recordRetireAuthorShadowLine({
+  harnessDir,
+  role,
+  taskId,
+  observationPoint,
+  line,
+}) {
+  if (typeof harnessDir !== "string" || harnessDir.length === 0) return;
+  try {
+    const dir = join(harnessDir, RETIRE_AUTHOR_SHADOW_RECORD_DIR);
+    const file = join(dir, RETIRE_AUTHOR_SHADOW_RECORD_FILE);
+    // ★recursive 로 만들지 않는다: harnessDir 자체가 없으면(합성 · 상대 경로
+    // 인자) 그 폴더를 새로 «만들어 내면» 안 된다 -- ENOENT 로 조용히 건너뛴다.
+    // 자리에 «파일» 이 있으면 existsSync 가 참이라 만들기를 건너뛰고, 아래
+    // 덧붙이기가 실패해 조용히 건너뛴다.
+    if (!existsSync(dir)) mkdirSync(dir);
+    let size = 0;
+    try {
+      size = statSync(file).size;
+    } catch {
+      size = 0;
+    }
+    if (size >= RETIRE_AUTHOR_SHADOW_RECORD_MAX_BYTES) return;
+    const row = {
+      v: 1,
+      recorded_at: new Date().toISOString(),
+      label: typeof taskId === "string" ? taskId.slice(0, 200) : null,
+      role: typeof role === "string" ? role.slice(0, 32) : null,
+      point: observationPoint
+        ? SHADOW_RECORD_POINT_RE.test(observationPoint)
+          ? observationPoint
+          : null
+        : "DONE",
+      ...parseRetireAuthorShadowLine(line),
+    };
+    // 같은 판정의 되풀이(예: 거부된 라운드를 폴링)는 파일을 채우지 않는다 --
+    // 화면 줄 · 반환값 · 종료 코드는 호출자 몫이라 여기서 건드리지 않는다.
+    if (isRepeatOfLastShadowRecordLine(file, size, row)) return;
+    appendFileSync(file, `${JSON.stringify(row)}\n`, "utf8");
+  } catch {
+    // 기록 실패는 소비를 막지 않는다(판정 0320 §1 ⓑ) -- 조용히 건너뜀.
+  }
+}
+
 // HYK-430 5R (§0 재설계 -- 폴백을 «더 잘 만들기»가 아니라 폴백이 필요한
 // 상황 자체를 제거한다): 1R(복제) -> 2R(동적 import + 조용한 폴백) ->
 // 4R(폴백을 모듈-부재 판별식으로 좁힘)까지 세 라운드가 이 자리에서
@@ -4858,7 +5072,17 @@ export function runRetireAuthorShadowObservation({
         }),
       isTimeoutError,
     );
-    logFn(normalizeChildStdout(out, taskId));
+    const shadowOutLine = normalizeChildStdout(out, taskId);
+    // HYK-419 S1: 화면 줄과 «같은» 한 줄을 봉투 폴더에도 JSON 으로 남긴다
+    // (기록 함수가 자체 try/catch 로 모든 실패를 삼킨다 -- 화면 줄 앞이다).
+    recordRetireAuthorShadowLine({
+      harnessDir,
+      role,
+      taskId,
+      observationPoint,
+      line: shadowOutLine,
+    });
+    logFn(shadowOutLine);
   } catch (err) {
     // Missing CLI file (isolated test fixture), non-zero exit, timeout
     // (killed by the timeout option above), or any other spawn failure --
@@ -4868,7 +5092,15 @@ export function runRetireAuthorShadowObservation({
     const reason = isTimeoutError(err)
       ? `spawn exceeded ${timeoutMs}ms, child killed`
       : String(err.stderr ?? err.message ?? "unknown spawn failure");
-    logFn(shadowLine(state, reason, taskId));
+    const shadowErrLine = shadowLine(state, reason, taskId);
+    recordRetireAuthorShadowLine({
+      harnessDir,
+      role,
+      taskId,
+      observationPoint,
+      line: shadowErrLine,
+    });
+    logFn(shadowErrLine);
   }
 }
 
@@ -5224,6 +5456,10 @@ function resolveHandshakeCore({ role, harnessDir, now, dispatchId }) {
     doneMatch,
     observation,
     judgedRegion,
+    // HYK-419 S1: 소비 거부 길의 그림자 관측(REFUSED)이 같은 «주입된 now»
+    // 를 쓰게 core 에 싣는다(checkRelayHandshake 의 줄 수 상한 때문에 인자
+    // 하나를 더 나르는 대신 이미 나르는 core 에 얹었다).
+    now,
   };
 }
 
@@ -5312,6 +5548,7 @@ function resolveRunnerContractVerdictReturn({
     taskId: core.taskId,
     taskContent,
     resultContent,
+    now: core.now,
   });
 }
 
@@ -5364,6 +5601,7 @@ export function checkRelayHandshake({
       taskId: core.taskId,
       taskContent,
       resultContent,
+      now,
     });
   }
 
