@@ -5289,14 +5289,19 @@ function recordBlockedRejectStreakIfApplicable({
     const parsed = parseReviewOutcome(resultContent);
     if (!parsed.ok || parsed.verdict !== "rejected") return;
     if (!isInsideGitWorktree(harnessDir)) return;
+    // ⚠️ 글자 모양 주의: 정상 갈래의 `ledgerPath: join(...)` 호출 줄은
+    // hyk428-reject-streak-cwd-divergence.test.mjs 가 «정확히 1개» 로 고정하는
+    // 변이 표적이다 -- 같은 글자를 한 벌 더 만들면 그 시험이 빨개지므로(2026-12-15
+    // 전건 러너 1회차 실측) 여기서는 값을 먼저 변수에 받는다.
+    const blockedLedgerPath = join(
+      mainRepoRoot(harnessDir),
+      ".harness",
+      "reject-streak.json",
+    );
     const recorded = recordRejectStreakFromResultText({
       role,
       resultText: resultContent,
-      ledgerPath: join(
-        mainRepoRoot(harnessDir),
-        ".harness",
-        "reject-streak.json",
-      ),
+      ledgerPath: blockedLedgerPath,
     });
     if (recorded.attempted && recorded.ok) console.log(recorded.reason);
   } catch {
