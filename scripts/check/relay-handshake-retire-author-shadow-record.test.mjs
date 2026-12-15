@@ -329,6 +329,19 @@ function shadowLogLines(logs) {
   return logs.filter((l) => l.startsWith("retire-author-shadow: "));
 }
 
+// HYK-419-refused-door-shadow-2 (S1+S2 합본 검토 1R P1-1): 화면 줄의 R형 문
+// 꼬리 ` rdoor=<코드>` 한 조각만 뗀다. 첫 거부 시도는 봉투 보관 «전» 이라 R형
+// 문이 NOT_REFUSED_TYPE, 둘째부터는 보관 «뒤» 라 OPEN_R 이다 -- 시도마다 줄이
+// 다를 수 있는 것은 그 조각 하나뿐이다.
+function stripRdoorPiece(line) {
+  return line.replace(/ rdoor=[A-Z_]+/, "");
+}
+
+function rdoorOf(line) {
+  const m = / rdoor=([A-Z_]+)/.exec(line);
+  return m ? m[1] : null;
+}
+
 // 화면 줄 · 반환값에서 임시 폴더 경로 이름만 지워 «두 시나리오가 같은지»
 // 비교한다(합성 폴더 이름은 실행마다 다르다).
 function normalizeForCompare(value, harnessDir) {
@@ -460,10 +473,12 @@ test("(1-REFUSED-POLL) 같은 거부 라운드를 3회 소비 시도(반복 폴�
       assert.deepEqual(a.value, attempts[0].value, "반환 판정 3회 모두 같다");
       // 첫 시도만 봉투 보관 줄(envelope-archive:)을 더 찍는다 -- 이 변경과
       // 무관한 기존 동작이라 «그림자 줄» 만 대조한다.
+      // rdoor 조각만 떼고 대조한다(그 조각은 시도마다 다를 수 있다 -- 아래
+      // (5-RDOOR-FIRST) 가 시도별 값을 따로 고정한다).
       assert.deepEqual(
-        shadowLogLines(a.logs),
-        shadowLogLines(attempts[0].logs),
-        "그림자 화면 줄 3회 모두 같다",
+        shadowLogLines(a.logs).map(stripRdoorPiece),
+        shadowLogLines(attempts[0].logs).map(stripRdoorPiece),
+        "그림자 화면 줄 3회 모두 같다(rdoor 조각 제외)",
       );
     }
   } finally {
@@ -1212,5 +1227,214 @@ test("(4-ERRLINE) 자식 오류 줄(OBSERVATION_ERROR · TIMEOUT)의 되풀이�
     assert.equal(rows[1].state, "JUDGED");
   } finally {
     rmSync(harnessDir, { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// (5) HYK-419-refused-door-shadow-2 -- S1(기록) + S2(R형 문 꼬리 ` rdoor=`) 합본
+//     (검토 1R 합본 8013cb3 반려 P1 둘). 줄 모양은 «실제 CLI 줄» 이다: 실제 거부
+//     길(checkRelayHandshake -> 실제 그림자 자식 CLI)에서 얻은 화면 줄을 그대로
+//     쓰고, 칸 하나만 바꾼 변형은 그 줄의 문자열 치환으로 만든다.
+//       P1-1  첫 REFUSED 시도의 R형 문 꼬리는 봉투 보관 «전» 값이라 둘째부터와
+//             다르다 -> 화면 줄 대조에서 그 조각만 뗀다(위 1-REFUSED-POLL) +
+//             시도별 값을 여기서 고정한다.
+//       P1-2  rdoor 꼬리가 지점 꼬리 «앞» 이라 기록 파서가 gate · successor 를
+//             읽는다 -> gate 만 바뀐 거부 시도도 새 줄로 남는다.
+// ---------------------------------------------------------------------------
+
+// 실제 거부 길로 같은 STALE 라운드를 n 번 소비 시도한다(합성 봉투 폴더 ·
+// 격리 원장). 시도마다 화면 그림자 줄과 반환 판정을 돌려준다.
+function runRealRefusedAttempts(n, taskId) {
+  const harnessDir = tmpDir("hyk419fix1-real-harness-");
+  const sideDir = tmpDir("hyk419fix1-real-side-");
+  try {
+    const { ledger, lock } = makeIsolatedLedger(sideDir, taskId);
+    writeStaleFixture(harnessDir, taskId);
+    const attempts = [];
+    for (let i = 0; i < n; i += 1) {
+      const cap = captureConsole(() =>
+        withEnv(isolatedEnv(ledger, lock, sideDir), () =>
+          checkRelayHandshake({
+            role: "coder",
+            harnessDir,
+            now: NOW_STALE_MS,
+          }),
+        ),
+      );
+      assert.equal(cap.value.state, "STALE_DONE_PREDATES_DROP");
+      const lines = shadowLogLines(cap.logs);
+      assert.equal(lines.length, 1, `시도 ${i}: 그림자 화면 줄 1줄`);
+      attempts.push({ screen: lines[0], value: cap.value });
+    }
+    return { harnessDir, sideDir, attempts, ...readRecordRows(harnessDir) };
+  } catch (err) {
+    rmSync(harnessDir, { recursive: true, force: true });
+    rmSync(sideDir, { recursive: true, force: true });
+    throw err;
+  }
+}
+
+function cleanupReal(real) {
+  rmSync(real.harnessDir, { recursive: true, force: true });
+  rmSync(real.sideDir, { recursive: true, force: true });
+}
+
+// 화면 줄에서 gate · successor 를 «지점 꼬리 정규식과 같은 모양» 으로 읽는다.
+function pointTailOf(line) {
+  const m =
+    / at=([A-Z][A-Z_]{0,39}) gate=([A-Za-z][A-Za-z0-9_.-]{0,63}|n\/a) successor=(given|none\(unknown-at-consume\))$/.exec(
+      line,
+    );
+  return m ? { at: m[1], gate: m[2], successor: m[3] } : null;
+}
+
+// 실제 CLI 줄 한 개를 «그대로» 자식 stdout 으로 돌려주는 관측 1회 -- 기록 함수는
+// 실제 것이다(줄 모양만 주입).
+function observeLine(harnessDir, line, taskId) {
+  runRetireAuthorShadowObservation({
+    role: "coder",
+    harnessDir,
+    taskId,
+    doneAt: "2026-08-08 21:30:00 KST",
+    observationPoint: "REFUSED",
+    execFileFn: () => `${line}\n`,
+    logFn: () => {},
+  });
+}
+
+test("(5-RDOOR-FIRST) 실제 거부 길 3회 시도: R형 문 꼬리는 첫 시도 NOT_REFUSED_TYPE(봉투 보관 전) · 둘째부터 OPEN_R · 기록은 1줄이고 gate · successor 가 null 이 아니다", () => {
+  const taskId = "HYK-419-FIX1-FIRST-1";
+  const real = runRealRefusedAttempts(3, taskId);
+  try {
+    assert.deepEqual(
+      real.attempts.map((a) => rdoorOf(a.screen)),
+      ["NOT_REFUSED_TYPE", "OPEN_R", "OPEN_R"],
+      "시도별 R형 문 꼬리 -- 첫 시도 = 봉투 보관 전 값(정직 한계 · S3 첫 질문)",
+    );
+    // rdoor 조각만 떼면 3줄이 같다(판정 무변 · 지점 꼬리가 줄 끝).
+    const stripped = real.attempts.map((a) => stripRdoorPiece(a.screen));
+    assert.equal(stripped[1], stripped[0]);
+    assert.equal(stripped[2], stripped[0]);
+    for (const a of real.attempts) {
+      const tail = pointTailOf(a.screen);
+      assert.notEqual(tail, null, `줄 끝이 지점 꼬리: ${a.screen}`);
+      assert.equal(tail.at, "REFUSED");
+      assert.ok(
+        a.screen.indexOf(" rdoor=") < a.screen.indexOf(" at=REFUSED"),
+        "rdoor 꼬리가 지점 꼬리 앞",
+      );
+    }
+    // 기록: 3회 시도 = 1줄(rdoor 가 달라도 되풀이로 본다) · gate · successor = 화면 줄 값.
+    assert.equal(real.rawLines.length, 1, JSON.stringify(real.rawLines));
+    assertRowShape(real.rows[0]);
+    const tail0 = pointTailOf(real.attempts[0].screen);
+    assert.notEqual(real.rows[0].gate, null);
+    assert.notEqual(real.rows[0].successor, null);
+    assert.equal(real.rows[0].gate, tail0.gate);
+    assert.equal(real.rows[0].successor, tail0.successor);
+    assert.equal(
+      real.rawLines[0].includes("rdoor"),
+      false,
+      "rdoor 는 기록에 안 실린다",
+    );
+  } finally {
+    cleanupReal(real);
+  }
+});
+
+test("(5-GATEONLY) 실제 CLI 줄 모양으로 gate 만 다른 두 거부 시도 = 기록 2줄(gate · successor 가 null 이 아니고 바뀐 칸은 gate 뿐)", () => {
+  const taskId = "HYK-419-FIX1-GATE-1";
+  const real = runRealRefusedAttempts(1, taskId);
+  const harnessDir = tmpDir("hyk419fix1-gate-");
+  try {
+    const lineA = real.attempts[0].screen;
+    const lineB = lineA.replace(
+      / gate=\S+ successor=/,
+      " gate=GATE_SYNTH_B successor=",
+    );
+    assert.notEqual(lineB, lineA, "합성 전제: gate 가 바뀐 줄");
+    observeLine(harnessDir, lineA, taskId);
+    observeLine(harnessDir, lineB, taskId);
+    const { rawLines, rows } = readRecordRows(harnessDir);
+    assert.equal(
+      rawLines.length,
+      2,
+      `gate 만 다른 두 시도 = 2줄: ${JSON.stringify(rawLines)}`,
+    );
+    for (const row of rows) {
+      assertRowShape(row);
+      assert.notEqual(row.gate, null);
+      assert.notEqual(row.successor, null);
+    }
+    assert.equal(rows[0].gate, pointTailOf(lineA).gate);
+    assert.equal(rows[1].gate, "GATE_SYNTH_B");
+    for (const key of EXPECTED_KEYS) {
+      if (key === "recorded_at" || key === "gate") continue;
+      assert.deepEqual(rows[1][key], rows[0][key], `${key} 무변`);
+    }
+  } finally {
+    rmSync(harnessDir, { recursive: true, force: true });
+    cleanupReal(real);
+  }
+});
+
+test("(5-ABA) 실제 CLI 줄 모양으로 A · B · A = 기록 3줄 · 이어서 같은 A 가 또 오면 억제(gate · successor 가 null 이 아니다)", () => {
+  const taskId = "HYK-419-FIX1-ABA-1";
+  const real = runRealRefusedAttempts(1, taskId);
+  const harnessDir = tmpDir("hyk419fix1-aba-");
+  try {
+    const lineA = real.attempts[0].screen;
+    const lineB = lineA.replace(
+      / gate=\S+ successor=/,
+      " gate=GATE_SYNTH_B successor=",
+    );
+    assert.notEqual(lineB, lineA);
+    observeLine(harnessDir, lineA, taskId);
+    observeLine(harnessDir, lineB, taskId);
+    observeLine(harnessDir, lineA, taskId);
+    const { rawLines, rows } = readRecordRows(harnessDir);
+    assert.equal(
+      rawLines.length,
+      3,
+      `A · B · A = 3줄: ${JSON.stringify(rawLines)}`,
+    );
+    assert.equal(rows[0].gate, rows[2].gate);
+    assert.notEqual(rows[0].gate, rows[1].gate);
+    for (const row of rows) {
+      assert.notEqual(row.gate, null);
+      assert.notEqual(row.successor, null);
+    }
+    observeLine(harnessDir, lineA, taskId);
+    assert.equal(
+      readRecordRows(harnessDir).rawLines.length,
+      3,
+      "같은 A 의 되풀이는 억제",
+    );
+  } finally {
+    rmSync(harnessDir, { recursive: true, force: true });
+    cleanupReal(real);
+  }
+});
+
+test("(5-RDOOR-ONLY) 실제 CLI 줄 모양으로 rdoor 값만 다른 두 거부 시도 = 기록 1줄(rdoor 는 기록 칸이 아니다 -- 정직 한계)", () => {
+  const taskId = "HYK-419-FIX1-RDOOR-1";
+  const real = runRealRefusedAttempts(1, taskId);
+  const harnessDir = tmpDir("hyk419fix1-rdoor-");
+  try {
+    const lineA = real.attempts[0].screen;
+    assert.equal(rdoorOf(lineA), "NOT_REFUSED_TYPE", "전제: 첫 시도 줄");
+    const lineOpenR = lineA.replace(" rdoor=NOT_REFUSED_TYPE", " rdoor=OPEN_R");
+    assert.notEqual(lineOpenR, lineA);
+    observeLine(harnessDir, lineA, taskId);
+    observeLine(harnessDir, lineOpenR, taskId);
+    const { rawLines, rows } = readRecordRows(harnessDir);
+    assert.equal(rawLines.length, 1, JSON.stringify(rawLines));
+    assertRowShape(rows[0]);
+    assert.notEqual(rows[0].gate, null);
+    assert.notEqual(rows[0].successor, null);
+    assert.equal(rawLines[0].includes("rdoor"), false);
+  } finally {
+    rmSync(harnessDir, { recursive: true, force: true });
+    cleanupReal(real);
   }
 });

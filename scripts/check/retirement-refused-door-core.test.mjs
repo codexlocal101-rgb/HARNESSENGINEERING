@@ -713,13 +713,15 @@ function cliArgs(world, extra = {}) {
   };
 }
 
-test("§C-1 R형 입력(--at=REFUSED): 줄 «맨 끝» 에 ` rdoor=<코드>` 꼬리가 붙고 앞부분은 같은 호출의 꼬리 없는 줄과 바이트가 같다", () => {
+test("§C-1 R형 입력(--at=REFUSED): 지점 꼬리 «앞» 에 ` rdoor=<코드>` 꼬리가 붙고 그 꼬리만 떼면 같은 호출의 다른 꼬리 줄과 바이트가 같다", () => {
   withFixtureDir((dir) => {
     const world = buildWorld(dir, { kind: "STALE" });
     const withTail = buildShadowLine(
       cliArgs(world, { observationPoint: "REFUSED" }),
     );
-    assert.match(withTail, / at=REFUSED gate=\S+ successor=\S+ rdoor=OPEN_R$/);
+    // HYK-419-refused-door-shadow-2: rdoor 는 지점 꼬리 앞 · 줄 맨 끝은 지점 꼬리다
+    // (S1 기록 파서가 지점 꼬리를 줄 끝에 고정해 읽는다).
+    assert.match(withTail, / rdoor=OPEN_R at=REFUSED gate=\S+ successor=\S+$/);
     const injected = buildShadowLine(
       cliArgs(world, {
         observationPoint: "REFUSED",
@@ -727,9 +729,10 @@ test("§C-1 R형 입력(--at=REFUSED): 줄 «맨 끝» 에 ` rdoor=<코드>` 꼬
       }),
     );
     assert.equal(
-      withTail.slice(0, withTail.length - " rdoor=OPEN_R".length),
-      injected.slice(0, injected.length - " rdoor=X".length),
+      withTail.replace(" rdoor=OPEN_R", ""),
+      injected.replace(" rdoor=X", ""),
     );
+    assert.equal(withTail.split(" rdoor=").length - 1, 1);
   });
 });
 
@@ -768,7 +771,10 @@ test("§C-3 R형 입력에서 판정 함수가 던지면 ` rdoor=OBSERVATION_ERR
       }),
     );
     assert.match(line, /^retire-author-shadow: /);
-    assert.match(line, / rdoor=OBSERVATION_ERROR$/);
+    assert.match(
+      line,
+      / rdoor=OBSERVATION_ERROR at=REFUSED gate=\S+ successor=\S+$/,
+    );
     assert.equal(line.includes("boom"), false);
   });
 });
@@ -785,7 +791,7 @@ test("§C-4 기록 작성 · 반납 호출 0: 표지가 켜져 있고 작성기�
         },
       }),
     );
-    assert.match(line, / rdoor=OPEN_R$/);
+    assert.match(line, / rdoor=OPEN_R at=REFUSED gate=\S+ successor=\S+$/);
     assert.equal(/ wrote=| write=FAILED/.test(line), false);
     const source = readFileSync(
       join(HERE, "retirement-auto-author-shadow-cli.mjs"),
