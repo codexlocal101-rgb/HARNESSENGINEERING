@@ -5266,6 +5266,44 @@ function runCompletionSideEffects({
   return null;
 }
 
+// HYK-514 (판정 2026-12-15 1620): 정지 종결 갈래가 verdict 를 안 읽어서,
+// 검토가 `verdict: rejected` 를 써 놓고 BLOCKED 로 닫히면 연속 반려 계수가
+// 빠졌다(2026-12-15 HYK-419 합본 검토 1R 실례). 여기서 «오르는 쪽만» 기록한다:
+// REVIEW 계열 + verdict 줄이 «정확히 1개» + 값이 rejected 일 때만 +1.
+// approved · 0줄 · 2줄 이상은 계수 무변(끝나지 않은 라운드의 승인으로 사슬을
+// 끊지 않는다 -- applyOutcome 은 approved 를 0 으로 되돌리므로 부르지 않는다).
+// ⛔정상 종결 갈래의 autoRecordRejectStreak 는 실패에서 console.error 를 찍고
+// 소비 차단 갈래 넷에 값을 넘긴다 -- 이 갈래는 그 어느 쪽도 하면 안 되므로(기록
+// 실패는 정지 종결의 종료 코드와 출력을 바꾸지 않는다) 그 함수를 부르지 않고
+// 같은 판정 부품(parseReviewOutcome · recordRejectStreakFromResultText ·
+// isInsideGitWorktree · mainRepoRoot)을 «조용히» 조립한다. 성공했을 때만 한 줄을
+// 찍고(정상 갈래와 같은 console.log), 실패·격리 아님·던짐은 전부 삼킨다.
+// 새 import 0(위 부품은 이미 이 파일에 있다).
+function recordBlockedRejectStreakIfApplicable({
+  role,
+  resultContent,
+  harnessDir,
+}) {
+  try {
+    if (!isReviewFamilyRole(role)) return;
+    const parsed = parseReviewOutcome(resultContent);
+    if (!parsed.ok || parsed.verdict !== "rejected") return;
+    if (!isInsideGitWorktree(harnessDir)) return;
+    const recorded = recordRejectStreakFromResultText({
+      role,
+      resultText: resultContent,
+      ledgerPath: join(
+        mainRepoRoot(harnessDir),
+        ".harness",
+        "reject-streak.json",
+      ),
+    });
+    if (recorded.attempted && recorded.ok) console.log(recorded.reason);
+  } catch {
+    // best-effort: 기록 실패는 정지 종결을 바꾸지 않는다(HYK-514).
+  }
+}
+
 // HYK-342/HYK-249 §3 채택 설계 -- «정지 종결(termination)» 후속효과.
 //
 // coder-task.md §1 기전: relay-handshake.mjs는 BLOCKED/NEEDS_INPUT을
@@ -5360,6 +5398,11 @@ function runBlockedTerminationSideEffectsIfApplicable({
       abortReleased,
     },
   });
+
+  // HYK-514: 위 부작용이 «모두 끝난 뒤» 맨 마지막에 부른다 -- 기존 효과의
+  // 순서·값·출력 줄 순서를 하나도 건드리지 않고, 이 단계가 던지거나 실패해도
+  // 앞선 효과에 닿을 길이 없다(도우미 자신도 전부 삼킨다).
+  recordBlockedRejectStreakIfApplicable({ role, resultContent, harnessDir });
 }
 
 // HYK-257-done-stamp-lint-1: decomposed into resolveTaskAndResultFiles/
