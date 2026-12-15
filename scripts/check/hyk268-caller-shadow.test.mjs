@@ -516,6 +516,7 @@ test("소비 결과 무변: 같은 합성 세계에서 caller 기록이 쌓이�
           ? ["dispatch-receipt-path.txt"]
           : ["dispatch-receipt-auth-shadow.jsonl"]),
         "receipts",
+        "retire-author-shadow",
         "rounds",
       ].sort(),
       "좌석 폴더에 caller 때문에 생기는 파일 0",

@@ -29,6 +29,7 @@ export const DISPATCH_GATE_DECISION_SIBLINGS = [
   "abort-record-core.mjs",
   "retirement-record-core.mjs",
   "retirement-block-reason-shared.mjs",
+  "retirement-refused-door-core.mjs",
   "envelope-archive.mjs",
   "seat-origin-warn.mjs",
   "seat-origin-registry.mjs",

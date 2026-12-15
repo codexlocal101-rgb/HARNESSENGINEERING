@@ -1199,6 +1199,13 @@ export const ENFORCEMENT_CHECK_FILES = [
   "abort-record-core.test.mjs",
   "retirement-block-reason-shared.mjs",
   "retirement-block-reason-shared.test.mjs",
+  // HYK-419-refused-door-shadow-1: dispatch-gate-decision.mjs gained one more
+  // static import (retirement-refused-door-core.mjs -- R형 문 그림자 판정 코어,
+  // import 는 retirement-record-core.mjs 하나 · 이미 설치됨) -- 같은 «열거된
+  // 파일의 import 가 복사 안 됨» 종류의 구멍을 막는다(DISPATCH_GATE_DECISION_
+  // SIBLINGS 의 짝). .test.mjs 짝도 이 목록의 규약대로 함께 편입한다.
+  "retirement-refused-door-core.mjs",
+  "retirement-refused-door-core.test.mjs",
   "dispatch-gate-decision-core.mjs",
   "dispatch-gate-decision-core.test.mjs",
   "dispatch-arg-contract-core.mjs",
