@@ -39,6 +39,7 @@ import {
   ENFORCEMENT_SUPERVISOR_REQUIRED,
   supervisorCopyPairs,
 } from "./install.mjs";
+import { INSTALLED_TEST_CHILD_ENV_KEYS_TO_STRIP } from "./install-retry-gate.mjs";
 
 const THIS_DIR = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(THIS_DIR, "..", "..");
@@ -1044,17 +1045,15 @@ describe("HYK-209-ci-copylist-3: 워크플로 참조 폐쇄 -- 합성 대상 sol
 // (A plain block of helpers and tests, no describe callback: eslint's
 // max-lines-per-function counts a describe callback as one 187-line function.)
 {
+  // HYK-368-childenv-1 (PR #422 review P2-1): the keys deleted from the env
+  // handed to the installed target's child processes come from the ONE shared
+  // list in install-retry-gate.mjs, exactly as install-net-closure.test.mjs's
+  // isolatedEnv() and install-g1-adapter-list.test.mjs's ledgerIsolatedEnv()
+  // do -- no key name is written out here (that list's own comment: "Any later
+  // CI-only switch ... belongs in this one list -- nowhere else").
   function childEnv() {
     const env = { ...process.env };
-    for (const key of Object.keys(env)) {
-      if (
-        key.startsWith("NODE_TEST") ||
-        key === "HARNESS_FULL_AMBIENT_SWEEP" ||
-        key === "HARNESS_AMBIENT_SWEEP_MARKER"
-      ) {
-        delete env[key];
-      }
-    }
+    for (const key of INSTALLED_TEST_CHILD_ENV_KEYS_TO_STRIP) delete env[key];
     return env;
   }
 
@@ -1103,6 +1102,44 @@ describe("HYK-209-ci-copylist-3: 워크플로 참조 폐쇄 -- 합성 대상 sol
       timeout: 120000,
     });
   }
+
+  test("HYK-368-childenv-1: childEnv() drops every key of the shared INSTALLED_TEST_CHILD_ENV_KEYS_TO_STRIP list -- the two CI-only switches (HARNESS_FULL_AMBIENT_SWEEP, HARNESS_AMBIENT_SWEEP_MARKER) and the ledger path (ADMISSION_LEDGER_PATH) included -- although the parent carries them, and keeps an unrelated key", () => {
+    // Expected minimum, written out on purpose: if one of these leaves the
+    // shared list, childEnv() hands it to the target's children and this cell
+    // goes red (a childEnv() with its own hand-written names does not).
+    const MUST_BE_IN_SHARED_LIST = [
+      "HARNESS_FULL_AMBIENT_SWEEP",
+      "HARNESS_AMBIENT_SWEEP_MARKER",
+      "ADMISSION_LEDGER_PATH",
+    ];
+    const probeKeys = [
+      ...new Set([
+        ...INSTALLED_TEST_CHILD_ENV_KEYS_TO_STRIP,
+        ...MUST_BE_IN_SHARED_LIST,
+      ]),
+    ];
+    const UNRELATED = "HYK368_CHILDENV_UNRELATED_PROBE";
+    const saved = new Map(
+      [...probeKeys, UNRELATED].map((k) => [k, process.env[k]]),
+    );
+    try {
+      for (const k of probeKeys) process.env[k] = "probe-" + k;
+      process.env[UNRELATED] = "kept";
+      const env = childEnv();
+      for (const k of probeKeys) {
+        assert.ok(
+          !(k in env),
+          `childEnv() handed ${k} to the target's children -- it is not in INSTALLED_TEST_CHILD_ENV_KEYS_TO_STRIP (install-retry-gate.mjs)`,
+        );
+      }
+      assert.equal(env[UNRELATED], "kept");
+    } finally {
+      for (const [k, v] of saved) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
+  });
 
   test("the three ambient-gate files are on the target; the reporter prints ::notice and exits 0 for a good marker + clean runner log, and fails closed (::error, exit 1) for an absent marker or a missing runner log", () => {
     const base = mkdtempSync(

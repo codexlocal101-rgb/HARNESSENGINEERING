@@ -82,7 +82,8 @@ export const UNDER_FULL_RUNNER_TIMEOUT_MS = 180000;
 //     writes and the report step reads. A target's own CI turns them on
 //     itself through ITS enforce.yml.
 // Any later CI-only switch added to enforce.yml's `npm test` step belongs in
-// this one list -- nowhere else.
+// this one list -- nowhere else. (Its three consumers: the two install tests
+// above and install-copylist-closure.test.mjs's childEnv(), HYK-368-childenv-1.)
 export const INSTALLED_TEST_CHILD_ENV_KEYS_TO_STRIP = Object.freeze([
   "ADMISSION_LEDGER_PATH",
   "ADMISSION_LOCK_PATH",

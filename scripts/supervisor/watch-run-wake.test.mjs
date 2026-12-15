@@ -443,6 +443,128 @@ test("admission-sweep-ledger/lock을 둘 다 안 주면: sweep 세그먼트도 l
 });
 
 // ---------------------------------------------------------------------------
+// HYK-482 (HYK-481 검토 P2) -- 위 "ledger만" 칸의 거울. lock만 주고 ledger를
+// 빠뜨리면 예전에는 CLI 조립부가 admissionSweep을 null("미설정")로 접어
+// 로그와 last-run.json이 "아무것도 설정 안 함"과 글자까지 같았다. 이제는
+// 빠진 쪽(ledger)을 이름에 쓴 SWEEP_CONFIGURED_WITHOUT_LEDGER가 남는다.
+// sweep 트리거는 여전히 안 돈다(막는 동작 0 -- 실 orca 호출을 만드는 경로는
+// 안 열린다): lock 파일이 만들어지지 않는 것으로 값으로 본다.
+// ---------------------------------------------------------------------------
+test("admission-sweep-lock만 주고 admission-sweep-ledger를 안 주면: sweep 트리거는 안 돌지만(lock 파일 0), 로그와 last-run.json 양쪽에 SWEEP_CONFIGURED_WITHOUT_LEDGER가 '미설정'과 다른 값으로 찍힌다 (1/1)", () => {
+  const watchDir = privateWatchDir("hyk482-sweep-lock-only-");
+  try {
+    const lockPath = join(watchDir, "ledger.lock");
+    const r = runWatchRun([
+      "--repo-root",
+      SYNTHETIC_ROOT,
+      "--watch-dir",
+      watchDir,
+      "--no-reach",
+      "--no-partial-count",
+      "--admission-sweep-lock",
+      lockPath,
+    ]);
+    assert.equal(r.status, 0, r.stderr);
+    const line = lastWatchLogLine(watchDir);
+    assert.equal(
+      line.includes(
+        "sweep_status=NOT_RUN sweep_reason=SWEEP_CONFIGURED_WITHOUT_LEDGER sweep_recovered=NONE",
+      ),
+      true,
+      `expected the lock-without-ledger reason code in watch.log, got: ${line}`,
+    );
+    assert.equal(
+      line.includes("SWEEP_CONFIGURED_WITHOUT_LOCK"),
+      false,
+      `lock-only must not be reported with the ledger-only reason code: ${line}`,
+    );
+    const lastRun = JSON.parse(
+      readFileSync(join(watchDir, "last-run.json"), "utf8"),
+    );
+    assert.deepEqual(lastRun.sweep, {
+      ran: false,
+      reasonCode: "SWEEP_CONFIGURED_WITHOUT_LEDGER",
+    });
+    assert.equal(
+      existsSync(lockPath),
+      false,
+      "lock-only must not run the sweep trigger (it would create/take the lock file)",
+    );
+    assert.equal(line.includes("wake_"), false, `wake leaked: ${line}`);
+  } finally {
+    rmSync(dirname(watchDir), { recursive: true, force: true });
+  }
+});
+
+// ---------------------------------------------------------------------------
+// HYK-482 -- 네 갈래(미설정 · ledger만 · lock만 · 둘 다) 중 sweep이 안 도는
+// 세 갈래의 문장이 서로 다르다는 것을 한 칸에서 값으로 본다. 미설정만 로그에
+// sweep 구간이 없고(무음), 나머지 둘은 서로 다른 사유 코드를 로그 한 줄과
+// last-run.json 양쪽에 남긴다. 넷째("둘 다")는 위 "둘 다" 칸이 맡는다 -- 그
+// 갈래는 실제로 sweep 트리거를 돌려 orca 조회를 만들기 때문에 이 칸이 같은
+// 호출을 한 번 더 만들지 않는다. ⚠️못 보는 것: 플래그가 셋 이상이 되는 경우.
+// ---------------------------------------------------------------------------
+function runSweepLeg(prefix, flagBuilder) {
+  const watchDir = privateWatchDir(prefix);
+  try {
+    const r = runWatchRun([
+      "--repo-root",
+      SYNTHETIC_ROOT,
+      "--watch-dir",
+      watchDir,
+      "--no-reach",
+      "--no-partial-count",
+      ...flagBuilder({
+        ledgerPath: join(watchDir, "ledger.json"),
+        lockPath: join(watchDir, "ledger.lock"),
+      }),
+    ]);
+    assert.equal(r.status, 0, r.stderr);
+    const line = lastWatchLogLine(watchDir);
+    const segment =
+      /sweep_status=\S+ sweep_reason=\S+ sweep_recovered=\S+/.exec(line);
+    const lastRun = JSON.parse(
+      readFileSync(join(watchDir, "last-run.json"), "utf8"),
+    );
+    return { segment: segment ? segment[0] : null, sweep: lastRun.sweep };
+  } finally {
+    rmSync(dirname(watchDir), { recursive: true, force: true });
+  }
+}
+
+test("sweep이 안 도는 세 갈래(미설정 · ledger만 · lock만)의 로그 문장과 last-run.json sweep 칸이 서로 다르고, 미설정만 로그에 sweep 구간이 없다 (1/1)", () => {
+  const unset = runSweepLeg("hyk482-four-unset-", () => []);
+  const ledgerOnly = runSweepLeg("hyk482-four-ledger-", ({ ledgerPath }) => {
+    writeFileSync(ledgerPath, ledgerWithOneActive(), "utf8");
+    return ["--admission-sweep-ledger", ledgerPath];
+  });
+  const lockOnly = runSweepLeg("hyk482-four-lock-", ({ lockPath }) => [
+    "--admission-sweep-lock",
+    lockPath,
+  ]);
+  // 미설정만 무음.
+  assert.equal(unset.segment, null);
+  assert.deepEqual(unset.sweep, { ran: false });
+  assert.notEqual(ledgerOnly.segment, null);
+  assert.notEqual(lockOnly.segment, null);
+  // 나머지는 서로 다른 글자(로그 문장 · last-run.json 칸 둘 다).
+  assert.notEqual(ledgerOnly.segment, lockOnly.segment);
+  assert.notEqual(
+    JSON.stringify(ledgerOnly.sweep),
+    JSON.stringify(lockOnly.sweep),
+  );
+  assert.notEqual(ledgerOnly.sweep.reasonCode, lockOnly.sweep.reasonCode);
+  assert.equal(ledgerOnly.sweep.reasonCode, "SWEEP_CONFIGURED_WITHOUT_LOCK");
+  assert.equal(lockOnly.sweep.reasonCode, "SWEEP_CONFIGURED_WITHOUT_LEDGER");
+  // 둘 다 "미설정"({ran:false} 단독)과도 다르다.
+  assert.notEqual(
+    JSON.stringify(ledgerOnly.sweep),
+    JSON.stringify(unset.sweep),
+  );
+  assert.notEqual(JSON.stringify(lockOnly.sweep), JSON.stringify(unset.sweep));
+});
+
+// ---------------------------------------------------------------------------
 // HYK-481 회귀 -- ledger + lock을 둘 다 주면(정상 실행) sweep이 실제로
 // 돌아 ran:true를 남긴다 -- 세 갈래(미설정/ledger만/ledger+lock)가 서로
 // 다른 값으로 구별된다는 것을 이 시험 파일 안에서 값으로 완결한다.
