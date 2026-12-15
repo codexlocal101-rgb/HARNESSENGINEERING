@@ -43,14 +43,83 @@ try {
   guardApi = null;
 }
 
+// HYK-512 slice 2b round 2 (review 1R P1-1): the consumer (relay-handshake.mjs)
+// does not read the raw text, it reads the text AFTER maskQuotedMarkerRegions
+// (reject-streak.mjs), and that masking turns every character of an HTML comment
+// that is not `\n` into a space -- a lone CR / U+2028 / U+2029 inside a comment is a
+// line break in the raw text and none after the masking, so two raw lines become
+// ONE line for the consumer while this hook's DONE regex (a line break stops `.`)
+// saw two. The same masking function is loaded lazily here, exactly like
+// role-guard.mjs above, and the DONE regex is put to BOTH texts (the raw one and the
+// masked one): a hit in either is "a DONE line" -- a union that can only refuse
+// more than the raw reading did. Without the module (missing, throws, no export)
+// `wideShowsDoneLine` below stands in for the masked reading.
+let maskApi = null;
+try {
+  maskApi = await import("./reject-streak.mjs");
+} catch {
+  maskApi = null;
+}
+
 const WRITE_TOOLS = new Set(["Edit", "Write", "MultiEdit"]);
 // Matches relay-handshake.mjs's own DONE_RE shape (column-0 anchored,
 // case-insensitive keyword) -- this hook must recognize exactly the line
 // the consumer recognizes, no looser and no stricter, or a worker could
 // slip a DONE-shaped-but-not-quite line past this guard while the consumer
 // still accepts it (or vice versa: this guard blocking something the
-// consumer would have ignored anyway, a false block).
+// consumer would have ignored anyway, a false block). Put to the raw text AND
+// to the masked text the consumer reads (see textShowsDoneLine).
 const DONE_LINE_RE = /^>>>\s*DONE:.*@/im;
+// Stand-in for the masked reading when the masking module cannot be used. The
+// masking only ever replaces characters (all but `\n`) by spaces, so a line the
+// consumer takes is, in the RAW text, a line start `>>>`, then anything, then
+// `DONE:`, then anything but `\n` (a blanked CR / U+2028 / U+2029 sits there), then
+// `@` (regex: /^>>>[\s\S]*?DONE:[^\n]*@/im). It takes every text the consumer takes
+// (a superset, by construction -- not by sampling) and also some it does not (a
+// `>>>` line, later a `DONE:` and an `@` on one line; a comment-looking text in
+// inline code). Written as a walk over the lines after the first `>>>` line start
+// (the earliest start is the most permissive one), so its time is linear in the
+// text. The ruling asked for a text with the line breaks folded to `\n`: that text
+// shows nothing the raw text does not (`.` stops at every kind of line break alike
+// and `\s` takes them all), so it would change no verdict.
+function wideShowsDoneLine(text) {
+  const head = /^>>>/m.exec(text);
+  if (head === null) return false;
+  for (const line of text.slice(head.index + 3).split("\n")) {
+    const at = line.search(/done:/i);
+    if (at !== -1 && line.includes("@", at + 5)) return true;
+  }
+  return false;
+}
+// The masking is not free (about 5 ms for 25 KB, 130 ms for 250 KB, seconds for a
+// megabyte of comments): a text above this size is read by wideShowsDoneLine instead
+// (never narrower than the consumer; it can refuse more).
+const MASK_TEXT_LIMIT = 128 * 1024;
+
+// The text the consumer reads: the same function, the same single argument.
+// null = no usable masking module (the caller reads wideShowsDoneLine instead).
+function maskedReading(text) {
+  if (typeof maskApi?.maskQuotedMarkerRegions === "function") {
+    try {
+      const masked = maskApi.maskQuotedMarkerRegions(text);
+      if (typeof masked === "string") return masked;
+    } catch {
+      // no usable masking: the stand-in decides
+    }
+  }
+  return null;
+}
+
+// True when the DONE regex hits the raw text or the masked text. The masking only
+// ever blanks characters, so a text without `>>>` cannot show a DONE line in
+// either reading (and the masking, which is not free, is skipped for it).
+function textShowsDoneLine(text) {
+  if (DONE_LINE_RE.test(text)) return true;
+  if (!text.includes(">>>")) return false;
+  const masked = text.length <= MASK_TEXT_LIMIT ? maskedReading(text) : null;
+  if (masked !== null) return DONE_LINE_RE.test(masked);
+  return wideShowsDoneLine(text);
+}
 // Result files this hook regulates: .harness/<role>.md (NOT *-task.md --
 // those are ORCH-owned and role-guard.mjs already blocks CODER from
 // touching them; this hook only ever fires on the worker's OWN result
@@ -221,7 +290,7 @@ export function checkDoneLineWrite({
     return { ok: true, reason: "done-line-write-guard: no file path provided" };
   }
   const newContent = extractNewContent(toolInput);
-  const carriesDoneLine = DONE_LINE_RE.test(newContent);
+  const carriesDoneLine = textShowsDoneLine(newContent);
   const { relative, insideRepo } = normalizeToRepoRelative(filePath, root);
   if (!insideRepo || !RESULT_FILE_RE.test(relative)) {
     // The letters say "not a result file". With a DONE line in the text, the real

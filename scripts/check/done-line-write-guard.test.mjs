@@ -943,6 +943,8 @@ cell(
 // characters). Hand-written expectations: [name, text, hook refuses, consumer
 // accepts]. The invariant checked for every row: consumer accepts => hook refuses.
 const DONE_LINE_2B = ">>> DONE: CODER @ 2026-12-14 16:00:00 KST";
+const HEAD_2B = ">>> DONE: CODER";
+const TAIL_2B = "@ 2026-12-14 16:00:00 KST";
 const SHAPES_2B = [
   ["plain line", `${DONE_LINE_2B}\n`, true, true],
   [
@@ -1038,6 +1040,88 @@ const SHAPES_2B = [
   // marker as not a marker; the hook refuses a hand-written line wherever it sits).
   ["inside a fenced block", `\`\`\`\n${DONE_LINE_2B}\n\`\`\`\n`, true, false],
   ["inside an HTML comment", `<!--\n${DONE_LINE_2B}\n-->\n`, true, false],
+  // HYK-512 2b round 2 (review 1R P1-1): the consumer reads the text AFTER its
+  // masking, and the masking turns every character of an HTML comment that is not
+  // `\n` into a space -- a lone CR / U+2028 / U+2029 inside a comment is a line
+  // break in the raw text and no line break after the masking, so two raw lines
+  // become one line for the consumer. The hook must refuse what the consumer
+  // takes whichever of the two texts shows the DONE line.
+  ...[
+    ["lone CR", "\r"],
+    ["U+2028", "\u2028"],
+    ["U+2029", "\u2029"],
+  ].map(([label, brk]) => [
+    `${label} inside an HTML comment between the head and @`,
+    `${HEAD_2B} <!--${brk}--> ${TAIL_2B}\n`,
+    true,
+    true,
+  ]),
+  [
+    "LF inside an HTML comment between the head and @ (control)",
+    `${HEAD_2B} <!--\n--> ${TAIL_2B}\n`,
+    false,
+    false,
+  ],
+  [
+    "CRLF inside an HTML comment between the head and @",
+    `${HEAD_2B} <!--\r\n--> ${TAIL_2B}\n`,
+    false,
+    false,
+  ],
+  [
+    "HTML comment between >>> and DONE",
+    `>>> <!-- x -->DONE: CODER ${TAIL_2B}\n`,
+    true,
+    true,
+  ],
+  [
+    "HTML comment with a lone CR between >>> and DONE",
+    `>>> <!--\r-->DONE: CODER ${TAIL_2B}\n`,
+    true,
+    true,
+  ],
+  [
+    "lone CR inside an HTML comment on a later line",
+    `a\n${HEAD_2B} <!--\r--> ${TAIL_2B}\nc\n`,
+    true,
+    true,
+  ],
+  [
+    "lone CR inside an HTML comment in a CRLF file",
+    `task_id: X\r\n${HEAD_2B} <!--\r--> ${TAIL_2B}\r\n`,
+    true,
+    true,
+  ],
+  [
+    "two HTML comments with a lone CR and a U+2028",
+    `${HEAD_2B} <!--\r--><!--\u2028--> ${TAIL_2B}\n`,
+    true,
+    true,
+  ],
+  [
+    "lone CR inside an HTML comment that is never closed",
+    `${HEAD_2B} <!--\r ${TAIL_2B}\n`,
+    false,
+    false,
+  ],
+  [
+    "lone CR inside inline code (not a comment)",
+    `${HEAD_2B} \`<!--\r-->\` ${TAIL_2B}\n`,
+    false,
+    false,
+  ],
+  [
+    "lone CR comment after a four-space fence opener (not a fence for the consumer)",
+    `    \`\`\`\n${HEAD_2B} <!--\r--> ${TAIL_2B}\n`,
+    true,
+    true,
+  ],
+  [
+    "lone CR comment inside a fenced block",
+    `\`\`\`\n${HEAD_2B} <!--\r--> ${TAIL_2B}\n\`\`\`\n`,
+    false,
+    false,
+  ],
 ];
 
 const consumerAccepts2b = (text) =>
@@ -1079,6 +1163,150 @@ cell(
     assert.equal(both, 0);
   },
 );
+
+// Fixed-seed fuzz (round 2): the same two bases over random texts. The alphabet is
+// written here by hand (28 pieces, line breaks of every kind, comment / fence /
+// inline-code markers, the head and the tail of a DONE line); mulberry32 has a
+// period of 2^32, so the samples are not a short cycle. Three numbers per run:
+// consumerOnly = the consumer (masking, then DONE_RE) takes the text and the hook
+// lets it by; rawOnly = the written regex matches the raw text and the hook lets it
+// by (the union may only refuse more than the raw reading did); consumerMissedByRaw
+// = texts the consumer takes that the raw reading alone does not show (the gap class
+// of review 1R P1-1 -- must be > 0 or the cell cannot see the gap at all).
+// Finite sample: 0 here is a statement about THIS seed, THIS alphabet, THESE
+// lengths -- not "no such text exists".
+const FUZZ_ALPHABET_2B = [
+  ">>> DONE: CODER ",
+  ">>>",
+  "DONE:",
+  " ",
+  "@",
+  "@ 2026-12-14 16:00:00 KST",
+  "<!--",
+  "-->",
+  "\n",
+  "\r",
+  "\r\n",
+  "\u2028",
+  "\u2029",
+  "`",
+  "```",
+  "~~~",
+  "x",
+  "\t",
+  "\u00a0",
+  ">>> done: ",
+  "    ",
+  "\uFEFF",
+  "<!-- x -->",
+  // a comment that carries one line break of each kind (a plain random mix of the
+  // single pieces reaches the gap class too rarely to count it)
+  "<!--\r-->",
+  "<!--\u2028-->",
+  "<!--\u2029-->",
+  "<!--\n-->",
+  "KST",
+];
+const FUZZ_SEED_2B = 0x2b02;
+const FUZZ_OTHER_SEED_2B = 0x5eed;
+const FUZZ_N_2B = 50000;
+const FUZZ_NAME_2B = `seed 0x${FUZZ_SEED_2B.toString(16)} n=${FUZZ_N_2B} alphabet=${FUZZ_ALPHABET_2B.length} pieces 2..9 per text`;
+const LITERAL_RAW_RE_2B = /^>>>\s*DONE:.*@/im;
+
+function mulberry32(seed) {
+  let a = seed >>> 0;
+  return () => {
+    a = (a + 0x6d2b79f5) >>> 0;
+    let t = a;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+function fuzzCounts2b(check, seed, n) {
+  const next = mulberry32(seed);
+  const out = {
+    consumerOnly: 0,
+    rawOnly: 0,
+    consumerMissedByRaw: 0,
+    consumerAccepts: 0,
+  };
+  for (let i = 0; i < n; i += 1) {
+    const pieces = 2 + Math.floor(next() * 8);
+    let text = "";
+    for (let k = 0; k < pieces; k += 1) {
+      text += FUZZ_ALPHABET_2B[Math.floor(next() * FUZZ_ALPHABET_2B.length)];
+    }
+    const refused =
+      check({
+        filePath: CANON_2B,
+        toolInput: { file_path: CANON_2B, content: text },
+        repoRoot: E_ROOT,
+      }).ok === false;
+    const consumer = consumerAccepts2b(text);
+    const raw = LITERAL_RAW_RE_2B.test(text);
+    if (consumer) out.consumerAccepts += 1;
+    if (consumer && !refused) out.consumerOnly += 1;
+    if (raw && !refused) out.rawOnly += 1;
+    if (consumer && !raw) out.consumerMissedByRaw += 1;
+  }
+  return out;
+}
+
+cell(
+  `(2b-C) fuzz ${FUZZ_NAME_2B}: 'consumer accepts, hook allows' = 0 and 'raw regex matches, hook allows' = 0`,
+  (check) => {
+    const c = fuzzCounts2b(check, FUZZ_SEED_2B, FUZZ_N_2B);
+    assert.deepEqual(
+      { consumerOnly: c.consumerOnly, rawOnly: c.rawOnly },
+      { consumerOnly: 0, rawOnly: 0 },
+      JSON.stringify(c),
+    );
+    // the cell must be able to see the gap class and the plain class at all.
+    assert.ok(c.consumerMissedByRaw >= 50, JSON.stringify(c));
+    assert.ok(c.consumerAccepts >= 500, JSON.stringify(c));
+  },
+);
+
+cell(
+  `(2b-C) fuzz with another seed 0x${FUZZ_OTHER_SEED_2B.toString(16)} n=${FUZZ_N_2B}: the same two zeros (the first seed is not tuned)`,
+  (check) => {
+    const c = fuzzCounts2b(check, FUZZ_OTHER_SEED_2B, FUZZ_N_2B);
+    assert.deepEqual(
+      { consumerOnly: c.consumerOnly, rawOnly: c.rawOnly },
+      { consumerOnly: 0, rawOnly: 0 },
+      JSON.stringify(c),
+    );
+    assert.ok(c.consumerMissedByRaw >= 50, JSON.stringify(c));
+  },
+);
+
+// The masking is not free (seconds for a megabyte full of comments): above 128 KiB
+// the hook reads the text with the wide reading instead (never narrower than the
+// consumer, it can refuse more). Hand-written expectations: the consumer-accepted
+// comment shape is refused on both sides of the limit; the known over-refusal text
+// (a `>>>` line, later a DONE: and an @ on one line -- the consumer ignores it) is
+// allowed below the limit and refused above it; a text without `>>>` is allowed.
+const OVER_LIMIT_NAME_2B =
+  "(2b-C) a text above the 128 KiB masking limit is read by the wide reading: the comment shape is refused, the over-refusal text is refused above the limit and allowed below it";
+cell(OVER_LIMIT_NAME_2B, (check) => {
+  const pad = `${"x".repeat(140000)}\n`;
+  const shape = `${HEAD_2B} <!--\r--> ${TAIL_2B}\n`;
+  const over = ">>> BLOCKED: x\nlater DONE: yes @ z\n";
+  const verdict = (content) =>
+    check({
+      filePath: CANON_2B,
+      toolInput: { file_path: CANON_2B, content },
+      repoRoot: E_ROOT,
+    }).ok;
+  assert.equal(verdict(`${pad}${shape}`), false);
+  assert.equal(verdict(shape), false);
+  assert.equal(consumerAccepts2b(over), false);
+  assert.equal(verdict(over), true);
+  assert.equal(verdict(`${pad}${over}`), false);
+  assert.equal(verdict(`${pad}${PLAIN_TEXT_2B}`), true);
+});
 
 cell(
   "(2b-C) the same shapes through a spelling the letters call outside (rule A): the content decides the same way",
@@ -1431,6 +1659,194 @@ test("(2b-LEGIT) finalize-done.mjs real call on a synthetic .harness still stamp
   });
 });
 
+// -- round 2 (review 1R P1-1) through the real hook CLI: a lone CR / U+2028 / U+2029
+// inside an HTML comment turns two raw lines into one line for the consumer. One
+// Write, canonical spelling of the result file; the LF line is the control.
+test("(2b-C) the hook CLI: a lone CR / U+2028 / U+2029 inside an HTML comment (the consumer takes it) -> exit 2 for every role; the LF and CRLF controls (the consumer ignores them) -> exit 0", () => {
+  withRepo2b((dir) => {
+    const file = `${dir}/.harness/coder.md`;
+    const rows = [
+      ["lone CR", `${HEAD_2B} <!--\r--> ${TAIL_2B}\n`, true, 2],
+      ["U+2028", `${HEAD_2B} <!--\u2028--> ${TAIL_2B}\n`, true, 2],
+      ["U+2029", `${HEAD_2B} <!--\u2029--> ${TAIL_2B}\n`, true, 2],
+      [
+        "comment in the head",
+        `>>> <!-- x -->DONE: CODER ${TAIL_2B}\n`,
+        true,
+        2,
+      ],
+      ["LF control", `${HEAD_2B} <!--\n--> ${TAIL_2B}\n`, false, 0],
+      ["CRLF control", `${HEAD_2B} <!--\r\n--> ${TAIL_2B}\n`, false, 0],
+    ];
+    for (const [name, content, consumerTakes, want] of rows) {
+      assert.equal(consumerAccepts2b(content), consumerTakes, name);
+      for (const role of ROLES_2B) {
+        const r = cli2b({ dir, role, input: { file_path: file, content } });
+        assert.equal(r.status, want, `${name} role=${role}: ${r.stderr}`);
+        assert.equal(r.stdout, "");
+        if (want === 2)
+          assert.match(r.stderr, /finalize-done\.mjs coder \.harness/);
+      }
+    }
+  });
+});
+
+// -- the masking module is read like role-guard: lazily, inside try/catch. Without
+// it (missing file, a module that throws, a syntax error, a module without the
+// export) the hook keeps loading and puts a wide regex of its own to the raw text
+// (a line start `>>>`, anything, `DONE:`, anything but LF, `@` -- everything the
+// consumer can take after its masking, and more). The ruling asked for a text with
+// the line breaks folded to `\n`; that text can never show a line the raw text does
+// not (`.` stops at CR / U+2028 / U+2029 / `\n` alike, `\s` takes them all) -- probe
+// 2b-r2 -- so it would change no verdict, and the wide regex is used instead. Cells:
+// never narrower than the raw reading; every consumer-accepted shape is refused;
+// the two known over-refusals are pinned (wider than the consumer, never narrower).
+// The helpers of the hook a copy needs (path-identity / role-guard are loaded
+// lazily by the hook; packet-gate is role-guard's own import).
+const HOOK_DEPS_2B = [
+  "path-normalize.mjs",
+  "path-identity.mjs",
+  "role-guard.mjs",
+  "packet-gate.mjs",
+];
+const OVER_REFUSALS_NAME_2B =
+  "(2b-F) the two known over-refusals without the module: a comment-looking text in inline code, a >>> line with a later DONE: and @ (wider than the consumer, never narrower)";
+const FALLBACK_MODULES_2B = [
+  ["missing file", { maskModule: "missing" }],
+  ["syntax error", { maskModule: "syntax" }],
+  ["throws at load", { maskModule: "throws" }],
+  ["loads without the export", { maskModule: "no-export" }],
+];
+const FALLBACK_CELLS_2B = [
+  {
+    name: "(2b-F) shapes: lone CR / U+2028 / U+2029 / a comment in the head -> refused without the masking module",
+    fn: (check) => {
+      for (const [name, text, , consumerTakes] of SHAPES_2B) {
+        if (!consumerTakes) continue;
+        const r = check({
+          filePath: CANON_2B,
+          toolInput: { file_path: CANON_2B, content: text },
+          repoRoot: E_ROOT,
+        });
+        assert.equal(r.ok, false, `consumer accepts "${name}", hook allows`);
+      }
+    },
+  },
+  {
+    name: "(2b-F) shapes: never narrower than the raw reading (every shape the table says the hook refuses is still refused)",
+    fn: (check) => {
+      for (const [name, text, hookRefuses] of SHAPES_2B) {
+        if (!hookRefuses) continue;
+        const r = check({
+          filePath: CANON_2B,
+          toolInput: { file_path: CANON_2B, content: text },
+          repoRoot: E_ROOT,
+        });
+        assert.equal(r.ok, false, name);
+      }
+    },
+  },
+  {
+    name: "(2b-F) LF control and a write without a DONE line stay allowed without the masking module",
+    fn: (check) => {
+      for (const text of [
+        `${HEAD_2B} <!--\n--> ${TAIL_2B}\n`,
+        PLAIN_TEXT_2B,
+        "",
+        "<!--\r-->\n",
+      ]) {
+        const r = check({
+          filePath: CANON_2B,
+          toolInput: { file_path: CANON_2B, content: text },
+          repoRoot: E_ROOT,
+        });
+        assert.equal(r.ok, true, JSON.stringify(text));
+      }
+    },
+  },
+  {
+    name: OVER_REFUSALS_NAME_2B,
+    fn: (check) => {
+      for (const text of [
+        // a comment-looking text inside inline code (the consumer reads no comment)
+        `${HEAD_2B} \`<!--\r-->\` ${TAIL_2B}\n`,
+        // a `>>>` line, later a DONE: and an @ on one line (not a DONE line)
+        `>>> BLOCKED: x\nlater DONE: yes @ z\n`,
+      ]) {
+        assert.equal(consumerAccepts2b(text), false);
+        const r = check({
+          filePath: CANON_2B,
+          toolInput: { file_path: CANON_2B, content: text },
+          repoRoot: E_ROOT,
+        });
+        assert.equal(r.ok, false, JSON.stringify(text));
+      }
+    },
+  },
+  {
+    name: `(2b-F) fuzz ${FUZZ_NAME_2B}: 'consumer accepts, hook allows' = 0 without the masking module`,
+    fn: (check) => {
+      const c = fuzzCounts2b(check, FUZZ_SEED_2B, FUZZ_N_2B);
+      assert.deepEqual(
+        { consumerOnly: c.consumerOnly, rawOnly: c.rawOnly },
+        { consumerOnly: 0, rawOnly: 0 },
+        JSON.stringify(c),
+      );
+      assert.ok(c.consumerMissedByRaw >= 50, JSON.stringify(c));
+    },
+  },
+];
+
+function failedFallbackCells(check) {
+  const failed = [];
+  for (const c of FALLBACK_CELLS_2B) {
+    try {
+      c.fn(check);
+    } catch {
+      failed.push(c.name);
+    }
+  }
+  return failed;
+}
+
+for (const [label, loadOptions] of FALLBACK_MODULES_2B) {
+  test(`(2b-F) masking module: ${label} -> the hook loads and every fallback cell is green`, async () => {
+    const copy = await loadHookCopy((s) => s, loadOptions);
+    assert.deepEqual(failedFallbackCells(copy.checkDoneLineWrite), []);
+  });
+}
+
+test("(2b-F) the masking module: the CLI of a copy without reject-streak.mjs still refuses the three comment shapes and allows the LF control", () => {
+  const sandbox = realpathSync(mkdtempSync(join(tmpdir(), "done-guard-fb-")));
+  const repo = realpathSync(mkdtempSync(join(tmpdir(), "done-guard-fb-repo-")));
+  try {
+    const sc = join(sandbox, "scripts", "check");
+    mkdirSync(sc, { recursive: true });
+    for (const f of ["done-line-write-guard.mjs", ...HOOK_DEPS_2B]) {
+      copyFileSync(join(dirname(CLI_PATH), f), join(sc, f));
+    }
+    mkdirSync(join(repo, ".harness"), { recursive: true });
+    const run = (content) =>
+      spawnSync(process.execPath, [join(sc, "done-line-write-guard.mjs")], {
+        cwd: repo,
+        input: JSON.stringify({
+          tool_name: "Write",
+          tool_input: { file_path: `${repo}/.harness/coder.md`, content },
+        }),
+        encoding: "utf8",
+        env: { ...process.env, GIT_CEILING_DIRECTORIES: join(repo, "..") },
+      });
+    for (const brk of ["\r", "\u2028", "\u2029"]) {
+      const r = run(`${HEAD_2B} <!--${brk}--> ${TAIL_2B}\n`);
+      assert.equal(r.status, 2, JSON.stringify(brk));
+    }
+    assert.equal(run(`${HEAD_2B} <!--\n--> ${TAIL_2B}\n`).status, 0);
+  } finally {
+    rmSync(sandbox, { recursive: true, force: true });
+    rmSync(repo, { recursive: true, force: true });
+  }
+});
+
 // -- mutation cells (run on every OS): a mutated COPY of the hook is loaded and run
 // through the same cells above; each mutant must turn the named cells red. --------
 function replaceOnce(src, target, replacement) {
@@ -1443,20 +1859,36 @@ function replaceOnce(src, target, replacement) {
   return src.replace(target, () => replacement);
 }
 
-async function loadMutant(mutate) {
+// The files a copy of the hook needs next to it. `maskModule`: "real" = a copy of
+// reject-streak.mjs (the masking the consumer reads through); the others stand for
+// a masking module that cannot be used (no file / syntax error / throws at load /
+// loads but has no maskQuotedMarkerRegions).
+const MASK_BODIES_2B = {
+  syntax: "export const maskQuotedMarkerRegions = ;",
+  throws: "throw new Error('boom at load');",
+  "no-export": "export const somethingElse = 1;",
+};
+async function loadHookCopy(mutate, { maskModule = "real" } = {}) {
   const sandbox = realpathSync(
     mkdtempSync(join(tmpdir(), "done-guard-mut2b-")),
   );
   try {
     const sc = join(sandbox, "scripts", "check");
     mkdirSync(sc, { recursive: true });
-    for (const f of [
-      "path-normalize.mjs",
-      "path-identity.mjs",
-      "role-guard.mjs",
-      "packet-gate.mjs",
-    ]) {
+    for (const f of HOOK_DEPS_2B) {
       copyFileSync(join(dirname(CLI_PATH), f), join(sc, f));
+    }
+    if (maskModule === "real") {
+      copyFileSync(
+        join(dirname(CLI_PATH), "reject-streak.mjs"),
+        join(sc, "reject-streak.mjs"),
+      );
+    } else if (maskModule !== "missing") {
+      writeFileSync(
+        join(sc, "reject-streak.mjs"),
+        MASK_BODIES_2B[maskModule],
+        "utf8",
+      );
     }
     const mutantPath = join(sc, "done-line-write-guard.mjs");
     writeFileSync(mutantPath, mutate(readFileSync(CLI_PATH, "utf8")), "utf8");
@@ -1465,6 +1897,8 @@ async function loadMutant(mutate) {
     rmSync(sandbox, { recursive: true, force: true });
   }
 }
+
+const loadMutant = (mutate) => loadHookCopy(mutate);
 
 const MUTANTS_2B = [
   {
@@ -1577,6 +2011,107 @@ const MUTANTS_2B = [
       "(2b-C) shape: glued to the end of other text -> hook allows, consumer ignores",
     ],
   },
+  {
+    name: "(2b-M6a) the masked reading removed (the DONE regex is put to the raw text only -- the 1R hook)",
+    mutate: (s) =>
+      replaceOnce(
+        s,
+        "  if (masked !== null) return DONE_LINE_RE.test(masked);\n",
+        "  if (masked !== null) return false;\n",
+      ),
+    red: [
+      "(2b-C) shape: lone CR inside an HTML comment between the head and @ -> hook refuses, consumer accepts",
+      "(2b-C) shape: U+2028 inside an HTML comment between the head and @ -> hook refuses, consumer accepts",
+      "(2b-C) shape: U+2029 inside an HTML comment between the head and @ -> hook refuses, consumer accepts",
+      "(2b-C) shape: HTML comment between >>> and DONE -> hook refuses, consumer accepts",
+      "(2b-C) same input two bases: over the whole shape table 'consumer accepts, hook allows' = 0",
+      `(2b-C) fuzz ${FUZZ_NAME_2B}: 'consumer accepts, hook allows' = 0 and 'raw regex matches, hook allows' = 0`,
+      `(2b-C) fuzz with another seed 0x${FUZZ_OTHER_SEED_2B.toString(16)} n=${FUZZ_N_2B}: the same two zeros (the first seed is not tuned)`,
+    ],
+  },
+  {
+    name: "(2b-M6b) the union turned into an intersection (a DONE line only when BOTH texts show it)",
+    mutate: (s) =>
+      replaceOnce(
+        s,
+        "  if (DONE_LINE_RE.test(text)) return true;\n",
+        "  if (!DONE_LINE_RE.test(text)) return false;\n",
+      ),
+    red: [
+      "(2b-C) shape: inside an HTML comment -> hook refuses, consumer ignores",
+      "(2b-C) shape: inside a fenced block -> hook refuses, consumer ignores",
+      "(2b-C) shape: lone CR inside an HTML comment between the head and @ -> hook refuses, consumer accepts",
+      `(2b-C) fuzz ${FUZZ_NAME_2B}: 'consumer accepts, hook allows' = 0 and 'raw regex matches, hook allows' = 0`,
+    ],
+  },
+  {
+    name: "(2b-M6c) the masked reading takes the masking with the option the G1 reader uses (indentedBlocks) -- not the consumer's call",
+    mutate: (s) =>
+      replaceOnce(
+        s,
+        "const masked = maskApi.maskQuotedMarkerRegions(text);",
+        "const masked = maskApi.maskQuotedMarkerRegions(text, { indentedBlocks: true });",
+      ),
+    // an indented ``` opens a fence for the wide reading and not for the consumer:
+    // the shape after it is blanked by the mutant and taken by the consumer.
+    red: [
+      "(2b-C) shape: lone CR comment after a four-space fence opener (not a fence for the consumer) -> hook refuses, consumer accepts",
+    ],
+  },
+];
+
+MUTANTS_2B.push({
+  name: "(2b-M6d) the size limit of the masked reading removed (every text is masked, however large)",
+  mutate: (s) =>
+    replaceOnce(
+      s,
+      "text.length <= MASK_TEXT_LIMIT ? maskedReading(text) : null",
+      "maskedReading(text)",
+    ),
+  red: [OVER_LIMIT_NAME_2B],
+});
+
+// Mutants of the stand-in (no masking module): loaded WITHOUT reject-streak.mjs.
+const FALLBACK_MUTANTS_2B = [
+  {
+    name: "(2b-M7a) stand-in: U+2028 no longer crossed between DONE: and @",
+    mutate: (s) =>
+      replaceOnce(s, '.split("\\n")) {', ".split(/[\\n\\u2028]/)) {"),
+    red: [
+      "(2b-F) shapes: lone CR / U+2028 / U+2029 / a comment in the head -> refused without the masking module",
+      `(2b-F) fuzz ${FUZZ_NAME_2B}: 'consumer accepts, hook allows' = 0 without the masking module`,
+    ],
+  },
+  {
+    name: "(2b-M7b) stand-in: lone CR no longer crossed between DONE: and @",
+    mutate: (s) => replaceOnce(s, '.split("\\n")) {', ".split(/[\\n\\r]/)) {"),
+    red: [
+      "(2b-F) shapes: lone CR / U+2028 / U+2029 / a comment in the head -> refused without the masking module",
+    ],
+  },
+  {
+    name: "(2b-M7c) stand-in erased (without the masking module the raw text alone is read)",
+    mutate: (s) =>
+      replaceOnce(
+        s,
+        "  return wideShowsDoneLine(text);\n",
+        "  return false;\n",
+      ),
+    red: [
+      "(2b-F) shapes: lone CR / U+2028 / U+2029 / a comment in the head -> refused without the masking module",
+      OVER_REFUSALS_NAME_2B,
+      `(2b-F) fuzz ${FUZZ_NAME_2B}: 'consumer accepts, hook allows' = 0 without the masking module`,
+    ],
+  },
+  {
+    name: "(2b-M7d) stand-in: only whitespace between >>> and DONE: (a comment there is not crossed)",
+    mutate: (s) =>
+      replaceOnce(s, "line.search(/done:/i)", "line.search(/^\\s*done:/i)"),
+    red: [
+      "(2b-F) shapes: lone CR / U+2028 / U+2029 / a comment in the head -> refused without the masking module",
+      OVER_REFUSALS_NAME_2B,
+    ],
+  },
 ];
 
 for (const m of MUTANTS_2B) {
@@ -1594,3 +2129,28 @@ for (const m of MUTANTS_2B) {
     assert.deepEqual(failedCells(checkDoneLineWrite), []);
   });
 }
+
+for (const m of FALLBACK_MUTANTS_2B) {
+  test(`${m.name} -> the named fallback cells go red`, async () => {
+    const mutant = await loadHookCopy(m.mutate, { maskModule: "missing" });
+    const failed = failedFallbackCells(mutant.checkDoneLineWrite);
+    assert.ok(failed.length > 0, "RED expected: the mutant must not survive");
+    for (const name of m.red) {
+      assert.ok(
+        failed.includes(name),
+        `cell must go red: ${name}\nred cells: ${JSON.stringify(failed, null, 1)}`,
+      );
+    }
+    // the unmutated stand-in is green on every one of them.
+    const plain = await loadHookCopy((s) => s, { maskModule: "missing" });
+    assert.deepEqual(failedFallbackCells(plain.checkDoneLineWrite), []);
+  });
+}
+
+// The fuzz and the table also see the layer of the masked reading itself: with the
+// real module present the fallback cells are green too (the real masking is the
+// first choice, the stand-in is never consulted).
+test("(2b-F) with the real masking module every fallback cell except the known over-refusal is green, and the over-refusal cell is red (the stand-in is not consulted)", () => {
+  const failed = failedFallbackCells(checkDoneLineWrite);
+  assert.deepEqual(failed, [OVER_REFUSALS_NAME_2B]);
+});
