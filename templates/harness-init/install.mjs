@@ -1206,6 +1206,14 @@ export const ENFORCEMENT_CHECK_FILES = [
   // SIBLINGS 의 짝). .test.mjs 짝도 이 목록의 규약대로 함께 편입한다.
   "retirement-refused-door-core.mjs",
   "retirement-refused-door-core.test.mjs",
+  // HYK-419-gate-author-1 (S3): dispatch-gate-decision.mjs gained one more
+  // static import (retirement-gate-author.mjs -- 다음 배달 게이트의 «기록 작성 판단»
+  // 모듈). 그 모듈의 import 는 retirement-record-writer.mjs · pm-guard.mjs(+
+  // path-normalize.mjs) 뿐이고 셋 다 이미 설치된다(writer 는 아래 목록 · pm-guard 는
+  // installPmGuard 치환 경로 · path-normalize 는 위 목록). .test.mjs 짝도 이 목록의
+  // 규약대로 함께 편입한다.
+  "retirement-gate-author.mjs",
+  "retirement-gate-author.test.mjs",
   "dispatch-gate-decision-core.mjs",
   "dispatch-gate-decision-core.test.mjs",
   "dispatch-arg-contract-core.mjs",
