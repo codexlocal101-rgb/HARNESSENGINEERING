@@ -30,6 +30,13 @@ export const DISPATCH_GATE_DECISION_SIBLINGS = [
   "retirement-record-core.mjs",
   "retirement-block-reason-shared.mjs",
   "retirement-refused-door-core.mjs",
+  // HYK-419-gate-author-1 (S3): 게이트의 새 정적 import 닫힘 -- 작성 판단 모듈 ·
+  // 그 모듈이 import 하는 작성기(retirement-record-writer.mjs, node 내장만) ·
+  // 표지 기본 경로 출처(pm-guard.mjs -> path-normalize.mjs).
+  "retirement-gate-author.mjs",
+  "retirement-record-writer.mjs",
+  "pm-guard.mjs",
+  "path-normalize.mjs",
   "envelope-archive.mjs",
   "seat-origin-warn.mjs",
   "seat-origin-registry.mjs",
