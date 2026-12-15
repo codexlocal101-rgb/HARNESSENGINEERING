@@ -595,13 +595,24 @@ function cleanupGateOpenFixture(fx) {
   rmSync(fx.sideDir, { recursive: true, force: true });
 }
 
+// HYK-419-flagpin-1: 은퇴 작성 표지(retire-author-write.flag)를 «어느 OS 에서도 없는 경로» 로
+// 고정한다 -- 이 칸 전용 합성 폴더(sideDir) 안의, 만들지 않는 파일. 이렇게 두지 않으면 표지
+// env 가 켜졌거나 관제실 기본 경로에 진짜 표지가 생긴 기계에서 이 폴더의 칸들이 «문이 열린
+// 줄» 을 보고 빨강이 된다(표지 유무와 무관해야 하는 칸이다). 표지를 일부러 켜는 칸은
+// `writeFlagPath` 인자로 따로 준다(인자가 env 보다 우선).
+function neverFlagPathFor(fx) {
+  return join(fx.sideDir, "never-created-retire-author-write.flag");
+}
+
 function withFixtureEnv(fx, fn) {
   const prior = {
     ADMISSION_LEDGER_PATH: process.env.ADMISSION_LEDGER_PATH,
     DISPATCH_RECEIPT_PATH: process.env.DISPATCH_RECEIPT_PATH,
+    RETIRE_AUTHOR_WRITE_FLAG_PATH: process.env.RETIRE_AUTHOR_WRITE_FLAG_PATH,
   };
   process.env.ADMISSION_LEDGER_PATH = fx.ledgerPath;
   process.env.DISPATCH_RECEIPT_PATH = fx.receiptPath;
+  process.env.RETIRE_AUTHOR_WRITE_FLAG_PATH = neverFlagPathFor(fx);
   try {
     return fn();
   } finally {
@@ -881,6 +892,7 @@ test("HYK-419-aas CLI 서브프로세스: 문이 열린 라운드도 exit 0 · �
           ...process.env,
           ADMISSION_LEDGER_PATH: fx.ledgerPath,
           DISPATCH_RECEIPT_PATH: fx.receiptPath,
+          RETIRE_AUTHOR_WRITE_FLAG_PATH: neverFlagPathFor(fx),
         },
       },
     );
@@ -900,6 +912,7 @@ test("HYK-419-aas CLI 서브프로세스: 문이 열린 라운드도 exit 0 · �
           ...process.env,
           ADMISSION_LEDGER_PATH: fx.ledgerPath,
           DISPATCH_RECEIPT_PATH: fx.receiptPath,
+          RETIRE_AUTHOR_WRITE_FLAG_PATH: neverFlagPathFor(fx),
         },
       },
     );
