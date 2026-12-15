@@ -439,6 +439,32 @@ export function compareSuccessorLabels() { return "NONE"; }
 export function isGateAuthorFlagOn() { return false; }
 `;
 
+// HYK-419-flagpin-1: «표지 환경변수 미설정(= 기본 경로)» 칸(§A-2)은 작성 모듈의 기본 경로
+// (`GATE_AUTHOR_FLAG_DEFAULT_PATH` = 관제실 루트 + `/retire-author-write.flag`)를 본다. 그
+// 경로가 진짜 관제실이면 이 칸의 답이 «그 기계에 진짜 표지가 있는가» 에 달려 버린다(S4 에서
+// 표지를 켠 기계에서 빨강). 그래서 이 칸 전용으로 작성 모듈 clone 의 기본 경로 한 줄만
+// «어느 OS 에서도 없는 경로»(임시 폴더 아래 만들지 않는 폴더의 파일)로 갈아 끼운 게이트 clone
+// 위에서 돈다 -- env 미설정 → 기본 경로 해석 코드는 그대로 타고, 가리키는 곳만 없는 곳이다.
+// 기존 stageGate 이음매(형제 소스 갈아 끼우기)만 쓴다.
+const ABSENT_FLAG_DEFAULT_PATH = `${tmpdir().replace(/\\/g, "/")}/hyk419-flagpin-never-created-control-room/retire-author-write.flag`;
+
+function authorModuleWithAbsentDefaultFlag() {
+  const original = readFileSync(
+    join(HERE, "retirement-gate-author.mjs"),
+    "utf8",
+  );
+  const pinned = original.replace(
+    /^export const GATE_AUTHOR_FLAG_DEFAULT_PATH = .*;$/m,
+    `export const GATE_AUTHOR_FLAG_DEFAULT_PATH = ${JSON.stringify(ABSENT_FLAG_DEFAULT_PATH)};`,
+  );
+  assert.notEqual(
+    pinned,
+    original,
+    "전제: 작성 모듈의 기본 경로 한 줄을 찾아 갈아 끼웠다",
+  );
+  return pinned;
+}
+
 // ---------------------------------------------------------------------------
 // §A 표지 꺼짐 = 바이트 무변 (판정 1320 §2 · 첫 일)
 // ---------------------------------------------------------------------------
@@ -518,9 +544,12 @@ for (const kindCase of KIND_MATRIX) {
 test("§A-2 «표지 환경변수 미설정»(기본 경로) 도 꺼짐이다 -- 이 기계에는 관제실 표지 파일이 없고, 결정 · 화면이 꺼진 clone 과 같다", () => {
   const real = withTempDir("gaA2-real-", (dir) => {
     const world = buildWorld(dir, { kind: "STALE" });
+    const pinnedGate = stageGate(join(dir, "staged"), {
+      "retirement-gate-author.mjs": authorModuleWithAbsentDefaultFlag(),
+    });
     return snapshotWorldOutcome(
       world,
-      runGate(GATE_PATH, world, { flag: "default" }),
+      runGate(pinnedGate, world, { flag: "default" }),
     );
   });
   const baseline = withTempDir("gaA2-base-", (dir) => {
@@ -1179,6 +1208,49 @@ test("§D-4 끄기 = 표지 파일 삭제 즉시: 표지를 켜고 쓰인 «자�
       reservationStatus(world),
       "ACTIVE",
       "표지가 꺼져 있으면 반납 호출 0",
+    );
+  });
+});
+
+test("§D-5 반납 자식의 원장은 «게이트가 본 원장(인자)» 하나다: 환경 ADMISSION_LEDGER_PATH 가 미끼 사본을 가리켜도 반납은 인자 원장에만 닿고 미끼는 바이트 무변(ACTIVE)", () => {
+  withTempDir("gaD5-", (dir) => {
+    const world = buildWorld(dir, { kind: "STALE" });
+    // 미끼 = 진짜 합성 원장의 바이트 사본(같은 라벨의 예약이 ACTIVE). 환경에만 이 경로를 준다 --
+    // 게이트 인자(--admission-ledger-path)는 진짜 합성 원장이다(runGate 가 준다).
+    const decoyPath = join(world.sideDir, "decoy-admission-ledger.json");
+    const decoyBytes = readFileSync(world.admissionLedgerPath, "utf8");
+    writeFileSync(decoyPath, decoyBytes, "utf8");
+    assert.equal(
+      JSON.parse(decoyBytes).reservations[LABEL].status,
+      "ACTIVE",
+      "전제: 미끼 예약도 ACTIVE",
+    );
+    const out = runGate(GATE_PATH, world, {
+      flag: "on",
+      extraEnv: { ADMISSION_LEDGER_PATH: decoyPath },
+    });
+    assert.equal(out.status, 0, out.stderr);
+    assert.deepEqual(
+      shadowLines(out.stderr).map((l) => `${l.kind}=${l.word}`),
+      [
+        "retire-gate-author=WROTE",
+        "successor-compare=MATCH",
+        "retire-gate-release=RELEASED",
+      ],
+    );
+    assert.equal(
+      reservationStatus(world),
+      "COMPLETED",
+      "반납은 게이트가 본 원장(인자)에 닿는다",
+    );
+    assert.equal(
+      readFileSync(decoyPath, "utf8"),
+      decoyBytes,
+      "환경이 가리킨 미끼 원장은 한 바이트도 안 바뀐다",
+    );
+    assert.equal(
+      JSON.parse(readFileSync(decoyPath, "utf8")).reservations[LABEL].status,
+      "ACTIVE",
     );
   });
 });
