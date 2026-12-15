@@ -626,7 +626,9 @@ function refuseRepoAlias(worst, filePath, ms, via = "") {
 // The answer of path-identity for one spelling, or null = "no identity": the
 // module could not be loaded, has no resolveForEnforce, threw, or answered
 // something that is not an object.
-function resolveOutside({ filePath, root, identity, identityOptions }) {
+// HYK-512 2b: exported (the word `export` only) so done-line-write-guard reads the
+// real location of a spelling with this very function (one reading, not a copy).
+export function resolveOutside({ filePath, root, identity, identityOptions }) {
   const api = identity === undefined ? identityModule : identity;
   if (!api || typeof api.resolveForEnforce !== "function") return null;
   try {
@@ -656,7 +658,8 @@ function strictestRuleA(role, found) {
 // null = every candidate has one. It counts even when another candidate looks
 // local -- the writer's own reading of the spelling is not known ("most
 // restrictive candidate wins", the same union the shadow judges).
-function unlocalCause(found) {
+// HYK-512 2b: exported (the word `export` only), shared with done-line-write-guard.
+export function unlocalCause(found) {
   if (typeof found.unlocal === "string" && found.unlocal !== "") {
     return found.unlocal;
   }
@@ -740,7 +743,8 @@ const DOT_DOT_PREFIX_HEAD = /^(?:\/\/|\/\?\?\/)/;
 // null = no such spelling. Otherwise { texts, undeterminable }: the Node-folded
 // spellings (one per candidate text: as received and trimmed) and whether a
 // candidate has a fold the text alone does not fix.
-function dotDotFolds(filePath, platform) {
+// HYK-512 2b: exported (the word `export` only), shared with done-line-write-guard.
+export function dotDotFolds(filePath, platform) {
   if (platform !== "win32") return null;
   const texts = [];
   let undeterminable = false;
@@ -771,7 +775,8 @@ function nodeFold(candidate) {
 }
 
 // The second reading uses the budget 2a has, shared with the first one.
-function foldBudget(identityOptions) {
+// HYK-512 2b: exported (the word `export` only), shared with done-line-write-guard.
+export function foldBudget(identityOptions) {
   return identityOptions?.budgetMs ?? identityModule?.SHADOW_BUDGET_MS ?? 200;
 }
 

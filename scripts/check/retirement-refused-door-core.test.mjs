@@ -408,6 +408,10 @@ function writeRunnerRefusal(dir, label, resultText, tamperReceipt) {
   );
 }
 
+// HYK-419-flagpin-1: 은퇴 작성 표지(retire-author-write.flag)를 «어느 OS 에서도 없는 경로»
+// -- 이 칸의 합성 폴더 안에서 만들지 않는 파일 -- 로 고정해 자식 게이트에 준다. 이 시험의 비교
+// (R형 세계 · 대역 코어 · 던짐 주입)는 «표지가 꺼진 게이트» 위에서만 뜻이 있다: env 가 켜졌거나
+// 관제실 기본 경로에 진짜 표지가 생긴 기계에서는 작성 결선이 끼어 비교가 어긋난다(S3 검토 ⓕ).
 function runGateAt(gatePath, world) {
   const result = spawnSync(
     process.execPath,
@@ -419,7 +423,16 @@ function runGateAt(gatePath, world) {
       "--admission-ledger-path",
       world.admissionLedgerPath,
     ],
-    { encoding: "utf8" },
+    {
+      encoding: "utf8",
+      env: {
+        ...process.env,
+        RETIRE_AUTHOR_WRITE_FLAG_PATH: join(
+          world.dir,
+          "never-created-retire-author-write.flag",
+        ),
+      },
+    },
   );
   return {
     status: result.status,
