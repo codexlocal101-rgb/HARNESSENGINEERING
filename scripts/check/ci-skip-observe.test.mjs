@@ -22,7 +22,13 @@
 // this change is where that would show.
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync, readFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  rmSync,
+  writeFileSync,
+  readFileSync,
+} from "node:fs";
 import { spawnSync } from "node:child_process";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -68,13 +74,13 @@ function unregHeader(n) {
   return `NOT-registered skipped cells (${n}) -- add ONE entry per cell to the \`entries\` array of scripts/check/ci-legit-skips.json (append an object after the last entry), or fix the cause of the skip:`;
 }
 const ENTRY_SHAPE_LINE =
-  'Entry shape (copy an existing entry of that file): {"id": "<unique-short-id>", "name_contains": "<a literal part of the cell name above>", "file": "<test file path>", "reason": "...", "basis": "...", "why_ci_cannot": "...", "recheck_when": "..."}';
+  'Entry shape (copy an existing entry of that file): {"id": "<unique-short-id>", "name": "<the FULL cell name above, character for character>", "file": "<test file path>", "reason": "...", "basis": "...", "why_ci_cannot": "...", "recheck_when": "..."}';
 const REGISTRABLE_RULE_LINE =
   "Register ONLY a skip the CI job structurally cannot avoid. A skip caused by pwsh, gitleaks or POSIX sh missing is NOT registrable: the job guarantees those, so such a skip means the job itself broke -- fix the job.";
 const LOG_WHERE_TEXT =
   "red on purpose: without the runner log this step cannot tell which test cells were skipped. Look at the 'check test suites' step above: the runner writes .harness/full-runner-<N>.log inside the checkout (no log = the runner did not start or died early)";
 const REGISTRY_WHERE_TEXT =
-  'red on purpose: without a readable registry this step cannot tell which skips are legitimate. Open scripts/check/ci-legit-skips.json: it needs a top-level "entries" array, every entry a non-empty id / name_contains / reason / basis, and unique ids';
+  'red on purpose: without a readable registry this step cannot tell which skips are legitimate. Open scripts/check/ci-legit-skips.json: it needs a top-level "entries" array, every entry a non-empty id / name / reason / basis, and unique ids';
 const INTERNAL_WHERE_TEXT =
   "red on purpose: the skip observer itself failed. Re-run the job; if it repeats, run `node scripts/check/ci-skip-observe.mjs .harness` in the same checkout";
 const CROSS_CHECK_WHERE_TEXT =
@@ -97,14 +103,14 @@ const REGISTRY = {
   entries: [
     {
       id: "alpha",
-      name_contains: "synthetic-alpha cell",
+      name: "synthetic-alpha cell",
       file: "scripts/check/synthetic.test.mjs",
       reason: "synthetic reason A",
       basis: "synthetic basis A",
     },
     {
       id: "beta",
-      name_contains: "synthetic-beta cell",
+      name: "synthetic-beta cell",
       file: "scripts/check/synthetic.test.mjs",
       reason: "synthetic reason B",
       basis: "synthetic basis B",
@@ -164,7 +170,7 @@ test("1b RED→GREEN: 합성 spec 로그에 등록 밖 skip 1개 -> ::error 에 
       dir,
       "full-runner-1.log",
       spec([
-        skipLine("synthetic-alpha cell: registered one", "SKIP"),
+        skipLine("synthetic-alpha cell", "SKIP"),
         skipLine("brand new unregistered cell", "pwsh 없음 -- 검증 불가"),
         ...summaryLines({ tests: 10, skipped: 2 }),
       ]),
@@ -179,7 +185,7 @@ test("1b RED→GREEN: 합성 spec 로그에 등록 밖 skip 1개 -> ::error 에 
     assert.deepEqual(res.lines, [
       "::notice title=ci-skip-observe::run 1 [main]: 2 skipped · 1 registered · 1 NOT registered · 1 registry entry unseen · step result: FAIL",
       unregError(["brand new unregistered cell -- pwsh 없음 -- 검증 불가"]),
-      "::notice title=ci-skip-observe registered::registered skipped cells (1):%0A[alpha] synthetic-alpha cell: registered one",
+      "::notice title=ci-skip-observe registered::registered skipped cells (1):%0A[alpha] synthetic-alpha cell",
       "::warning title=ci-skip-observe registry-unseen::1 registry entry matched no skipped cell this run: beta",
     ]);
   });
@@ -191,8 +197,8 @@ test("등록 안 skip -> 등록 밖 0 (등록 밖 줄이 없다)", () => {
       dir,
       "full-runner-2.log",
       spec([
-        skipLine("synthetic-alpha cell: one", "SKIP"),
-        skipLine("synthetic-beta cell: two", "reason B"),
+        skipLine("synthetic-alpha cell", "SKIP"),
+        skipLine("synthetic-beta cell", "reason B"),
         ...summaryLines({ tests: 5, skipped: 2 }),
       ]),
     );
@@ -202,7 +208,7 @@ test("등록 안 skip -> 등록 밖 0 (등록 밖 줄이 없다)", () => {
     // cells are listed (with their registry ids) in the `registered` notice.
     assert.deepEqual(res.lines, [
       "::notice title=ci-skip-observe::run 2 [main]: 2 skipped · 2 registered · 0 NOT registered · 0 registry entries unseen · step result: pass",
-      "::notice title=ci-skip-observe registered::registered skipped cells (2):%0A[alpha] synthetic-alpha cell: one%0A[beta] synthetic-beta cell: two -- reason B",
+      "::notice title=ci-skip-observe registered::registered skipped cells (2):%0A[alpha] synthetic-alpha cell%0A[beta] synthetic-beta cell -- reason B",
     ]);
     assert.ok(
       !res.lines.some((l) => l.includes("ci-skip-observe unregistered")),
@@ -335,7 +341,7 @@ test("관측 불가: 등록부가 없거나 깨짐 -> ::error 1건(등록부 사
       dir,
       registryPath: writeRegistry(dir, {
         version: 1,
-        entries: [{ id: "a", name_contains: "" }],
+        entries: [{ id: "a", name: "" }],
       }),
     });
     for (const res of [missing, broken, invalid]) {
@@ -475,15 +481,29 @@ test("등록 밖 8건 -> 예전에는 5건에서 잘렸지만 이제 ::error 1�
 
 test("등록 안 notice 도 같은 상한: 등록 안 61건 -> 60줄([id] 붙음) + '1 more registered' 1줄, 등록 밖 notice 는 없다", () => {
   withDir((dir) => {
+    // exact-match registry: one entry per cell (a1 .. a61), name = the whole
+    // skip name `synthetic-alpha cell <i>`
     const skips = [];
-    for (let i = 1; i <= 61; i++)
+    const entries = [];
+    for (let i = 1; i <= 61; i++) {
       skips.push(skipLine(`synthetic-alpha cell ${i}`, "SKIP"));
+      entries.push({
+        id: `a${i}`,
+        name: `synthetic-alpha cell ${i}`,
+        file: "scripts/check/synthetic.test.mjs",
+        reason: "synthetic reason",
+        basis: "synthetic basis",
+      });
+    }
     writeLog(
       dir,
       "full-runner-1.log",
       spec([...skips, ...summaryLines({ tests: 61, skipped: 61 })]),
     );
-    const res = observeSkips({ dir, registryPath: writeRegistry(dir) });
+    const res = observeSkips({
+      dir,
+      registryPath: writeRegistry(dir, { version: 1, entries }),
+    });
     assert.equal(res.rc, 0);
     assert.equal(MAX_REGISTERED_SHOWN, 60);
     const notices = res.lines.filter((l) =>
@@ -495,8 +515,8 @@ test("등록 안 notice 도 같은 상한: 등록 안 61건 -> 60줄([id] 붙음
       .split("%0A");
     assert.equal(body.length, 62);
     assert.equal(body[0], "registered skipped cells (61):");
-    assert.equal(body[1], "[alpha] synthetic-alpha cell 1");
-    assert.equal(body[60], "[alpha] synthetic-alpha cell 60");
+    assert.equal(body[1], "[a1] synthetic-alpha cell 1");
+    assert.equal(body[60], "[a60] synthetic-alpha cell 60");
     assert.equal(
       body[61],
       "1 more registered skip(s) not shown (61 total, 60 shown)",
@@ -640,7 +660,7 @@ test("CLI(runObserveCli): 판정 0 은 0 · 판정 1 은 1 — stdout 이 닫혀
       dir,
       "full-runner-1.log",
       spec([
-        skipLine("synthetic-alpha cell: ok", "SKIP"),
+        skipLine("synthetic-alpha cell", "SKIP"),
         ...summaryLines({ tests: 1, skipped: 1 }),
       ]),
     );
@@ -692,7 +712,7 @@ test("CLI(spawnSync): 등록 안 skip 만 있으면 실제 프로세스 exit cod
       dir,
       "full-runner-1.log",
       spec([
-        skipLine("synthetic-alpha cell: legit", "SKIP"),
+        skipLine("synthetic-alpha cell", "SKIP"),
         ...summaryLines({ tests: 1, skipped: 1 }),
       ]),
     );
@@ -706,7 +726,7 @@ test("CLI(spawnSync): 등록 안 skip 만 있으면 실제 프로세스 exit cod
     assert.equal(
       res.stdout,
       "::notice title=ci-skip-observe::run 1 [main]: 1 skipped · 1 registered · 0 NOT registered · 1 registry entry unseen · step result: pass\n" +
-        "::notice title=ci-skip-observe registered::registered skipped cells (1):%0A[alpha] synthetic-alpha cell: legit\n" +
+        "::notice title=ci-skip-observe registered::registered skipped cells (1):%0A[alpha] synthetic-alpha cell\n" +
         "::warning title=ci-skip-observe registry-unseen::1 registry entry matched no skipped cell this run: beta\n",
     );
   });
@@ -770,18 +790,24 @@ test("실제 등록부: 읽히고, 항목은 «정확히» 25개(id 손글씨 �
       `${e.id}: recheck_when missing or too short`,
     );
   }
-  // the 7 pre-existing match keys are byte-for-byte unchanged
+  // the 7 pre-existing entries now carry the cells' FULL runtime names (the old
+  // `name_contains` fragments are the front/middle parts of these)
   assert.deepEqual(
-    reg.entries.slice(0, 7).map((e) => e.name_contains),
+    reg.entries.slice(0, 7).map((e) => e.name),
     [
-      "실물: 현재 관제실 dispatch-worker.ps1이 있으면",
-      "(47) real-repo regression guard",
-      "(58) real-repo regression guard",
-      "installed .git/hooks/* also exist with a sane size",
-      "the INSTALLED copies (when present) reference the same modules as the tracked mirror",
-      "the same location-dependent mechanism reproduces against this machine's two REAL checkouts",
-      "the INSTALLED pre-commit copy (when present) also documents the fail-open branch",
+      "실물: 현재 관제실 dispatch-worker.ps1이 있으면 정본 지문과 일치(회귀 0); 없으면(CI) 사유와 함께 skip",
+      "(47) real-repo regression guard: the actual enforcement-inventory.json + the actual repo .claude/settings.local.json agree (report-style-guard drift closed, HYK-160 라이더ⓐ)",
+      "(58) real-repo regression guard: EXPECTED_INJECTED_HOOKS all appear in the actual repo settings.local.json + user-level settings.json (both real files, additive check against live wiring)",
+      "NC-1 install/measurement (environment-conditional): installed .git/hooks/* also exist with a sane size, when this checkout has them installed",
+      "NC-1 install/measurement (environment-conditional): the INSTALLED copies (when present) reference the same modules as the tracked mirror",
+      "NC-1 install/measurement (additional, environment-conditional): the same location-dependent mechanism reproduces against this machine's two REAL checkouts -- corroborates, does not replace, the synthetic proof above",
+      "NC-1 gitleaks/measurement (environment-conditional): the INSTALLED pre-commit copy (when present) also documents the fail-open branch",
     ],
+  );
+  // no entry still carries the retired substring key
+  assert.deepEqual(
+    reg.entries.filter((e) => Object.hasOwn(e, "name_contains")),
+    [],
   );
 });
 
@@ -824,7 +850,7 @@ test("실제 등록부: 실행기 부재 skip(pwsh · gitleaks · sh)은 등록�
   });
 });
 
-test("실제 등록부: 정당 skip 7건의 실제 시험 이름 조각이 모두 '등록됨'으로 분류된다", () => {
+test("실제 등록부: 정당 skip 7건의 실제 시험 이름(전체)이 모두 '등록됨'으로 분류된다", () => {
   withDir((dir) => {
     writeLog(
       dir,
@@ -983,19 +1009,19 @@ const CI_CELLS_NEW_10 = [
     ROLE_GUARD_WIN_ONLY_REASON,
   ],
   [
-    "(59) CLI + identity: every spelling the review 1R reproduced (and its 'another file' look-alikes) -> blocked / not blocked as the OS says, for unset / unknown roles; ORCH unchanged",
+    "(59) CLI + identity: every spelling the review 1R reproduced (and its 'another file' look-alikes) -> blocked / not blocked as the OS says, for unset / unknown roles; ORCH refused for every row (2a)",
     ROLE_GUARD_WIN_ONLY_REASON,
   ],
   [
-    "(60) CLI + identity: every spelling the review 2R table reproduced (N1..N14, L8, C0) -> blocked for unset / unknown roles; ORCH unchanged",
+    "(60) CLI + identity: every spelling the review 2R table reproduced (N1..N14, L8, C0) -> blocked for unset / unknown roles; ORCH refused for every row (2a)",
     ROLE_GUARD_WIN_ONLY_REASON,
   ],
   [
-    "(61) CLI + identity: the review-2R reject — device prefix + trailing dot / space / '..' and the Volume{GUID} forms reach the REAL cap file and are blocked for unset / unknown roles; ORCH unchanged",
+    "(61) CLI + identity: the review-2R reject — device prefix + trailing dot / space / '..' and the Volume{GUID} forms reach the REAL cap file and are blocked for unset / unknown roles; ORCH refused for every row (2a)",
     ROLE_GUARD_WIN_ONLY_REASON,
   ],
   [
-    "(62) CLI + identity: what the review called 'another file' (trailing dot under \\\\?\\ or UNC, a non-existent folder) is not the cap file and stays allowed; the cap content is untouched by this check",
+    "(62) CLI + identity: what the review called 'another file' (trailing dot under \\\\?\\ or UNC, a non-existent folder) is not the cap file and stays allowed for unset / unknown roles (ORCH: refused by 2a -- a non-canonical or repo-inside spelling); the cap content is untouched by this check",
     ROLE_GUARD_WIN_ONLY_REASON,
   ],
   [
@@ -1049,8 +1075,8 @@ test("1b ⓓ: 이번 CI 런의 skip 칸 이름(옛 7 + 새 8 + 새 10 = 25칸)�
       ],
     );
     // the 10 cells added by HYK-368-register-unregistered-10-1: each log cell
-    // lands on its OWN entry (first match wins, so an overlapping name_contains
-    // would show up here as another id)
+    // lands on its OWN entry (first match wins; with exact `name` matching an
+    // overlap cannot happen any more, and another id here would show a swap)
     assert.deepEqual(
       body.slice(16).map((l) => l.slice(0, l.indexOf("]") + 1)),
       [
@@ -1121,7 +1147,7 @@ test("slice 2 판정표: 등록 밖 1 → 1 · 등록 밖 0 → 0 · 요약 불�
     {
       label: "등록 밖 1 (+ 등록 안 1)",
       log: [
-        skipLine("synthetic-alpha cell: ok", "SKIP"),
+        skipLine("synthetic-alpha cell", "SKIP"),
         skipLine("surprise cell", "SKIP"),
         ...summaryLines({ tests: 3, skipped: 2 }),
       ],
@@ -1131,8 +1157,8 @@ test("slice 2 판정표: 등록 밖 1 → 1 · 등록 밖 0 → 0 · 요약 불�
     {
       label: "등록 밖 0 (둘 다 등록 안)",
       log: [
-        skipLine("synthetic-alpha cell: ok", "SKIP"),
-        skipLine("synthetic-beta cell: ok", "SKIP"),
+        skipLine("synthetic-alpha cell", "SKIP"),
+        skipLine("synthetic-beta cell", "SKIP"),
         ...summaryLines({ tests: 3, skipped: 2 }),
       ],
       rc: 0,
@@ -1147,7 +1173,7 @@ test("slice 2 판정표: 등록 밖 1 → 1 · 등록 밖 0 → 0 · 요약 불�
     {
       label: "요약 불일치 (추출 1 · 요약 2) -- 등록 안 skip 이어도 빨강",
       log: [
-        skipLine("synthetic-alpha cell: ok", "SKIP"),
+        skipLine("synthetic-alpha cell", "SKIP"),
         ...summaryLines({ tests: 3, skipped: 2 }),
       ],
       rc: 1,
@@ -1155,7 +1181,7 @@ test("slice 2 판정표: 등록 밖 1 → 1 · 등록 밖 0 → 0 · 요약 불�
     },
     {
       label: "요약 줄 없음 -- 등록 안 skip 이어도 빨강",
-      log: [skipLine("synthetic-alpha cell: ok", "SKIP")],
+      log: [skipLine("synthetic-alpha cell", "SKIP")],
       rc: 1,
       severities: ["notice", "notice", "warning", "error"],
     },
@@ -1189,7 +1215,7 @@ test("slice 2: 등록 안 보임만이면 rc 0 · ::warning 1건 · ::error 0건
       dir,
       "full-runner-1.log",
       spec([
-        skipLine("synthetic-alpha cell: only alpha", "SKIP"),
+        skipLine("synthetic-alpha cell", "SKIP"),
         ...summaryLines({ tests: 2, skipped: 1 }),
       ]),
     );
@@ -1223,9 +1249,13 @@ test("slice 2: 빨강 문구는 «칸 이름 원문 · 등록부 파일 · entri
     assert.ok(body[0].includes("`entries` array"));
     assert.ok(body[0].includes("ONE entry per cell"));
     assert.equal(body[1], "pwsh 의존 칸: 실행기 없음 -- pwsh 없음");
+    assert.ok(
+      !body[2].includes("name_contains"),
+      "entry shape line no longer names the retired substring key",
+    );
     for (const key of [
       '"id"',
-      '"name_contains"',
+      '"name"',
       '"file"',
       '"reason"',
       '"basis"',
@@ -1252,4 +1282,393 @@ test("slice 2 관측기 자체 오류: readdir 가 이터러블이 아닌 값을
       `::error title=ci-skip-observe::OBSERVATION UNAVAILABLE -- internal error (TypeError) -- ${INTERNAL_WHERE_TEXT}`,
     ]);
   });
+});
+
+// ---------------------------------------------------------------------------
+// HYK-368 exact-match slice (owner ruling 2026-12-14 0520 §8-4, candidate C):
+// a skipped cell is registered ONLY when its WHOLE name equals a registry
+// entry's `name` -- no substring, no case folding, no trimming. Every expected
+// value below is a hand-written literal.
+// ---------------------------------------------------------------------------
+const EXACT_NAME = "synthetic-exact cell: the full registered name";
+const EXACT_REGISTRY = {
+  version: 1,
+  entries: [
+    {
+      id: "exact",
+      name: EXACT_NAME,
+      file: "scripts/check/synthetic.test.mjs",
+      reason: "synthetic reason",
+      basis: "synthetic basis",
+    },
+  ],
+};
+const EXACT_HEAD_REGISTERED =
+  "::notice title=ci-skip-observe::run 1 [main]: 1 skipped · 1 registered · 0 NOT registered · 0 registry entries unseen · step result: pass";
+const EXACT_HEAD_UNREGISTERED =
+  "::notice title=ci-skip-observe::run 1 [main]: 1 skipped · 0 registered · 1 NOT registered · 1 registry entry unseen · step result: FAIL";
+
+test("정확 일치(합성 등록부): 전체 이름 같음만 등록 — 앞 조각 · 뒤 덧붙임 · 앞 덧붙임 · 대소문자 한 글자 · 앞 공백 · 뒤 공백은 전부 미등록(빨강)", () => {
+  const rows = [
+    { label: "⑴ 전체 이름 같음", skip: EXACT_NAME, registered: true },
+    {
+      label: "⑵ 등록 이름의 앞부분만 같은 skip",
+      skip: "synthetic-exact cell: the full registered",
+      registered: false,
+    },
+    {
+      label: "⑶ 등록 이름 뒤에 글자가 더 붙은 skip",
+      skip: `${EXACT_NAME} -- and more`,
+      registered: false,
+    },
+    {
+      label: "⑶ 등록 이름 앞에 글자가 더 붙은 skip",
+      skip: `prefix ${EXACT_NAME}`,
+      registered: false,
+    },
+    {
+      label: "⑷ 대소문자 한 글자만 다름(첫 글자)",
+      skip: `S${EXACT_NAME.slice(1)}`,
+      registered: false,
+    },
+    {
+      label: "⑷ 앞 공백 하나만 다름",
+      skip: ` ${EXACT_NAME}`,
+      registered: false,
+    },
+    {
+      label: "⑷ 뒤 공백 하나만 다름",
+      skip: `${EXACT_NAME} `,
+      registered: false,
+    },
+  ];
+  for (const row of rows) {
+    withDir((dir) => {
+      writeLog(
+        dir,
+        "full-runner-1.log",
+        spec([
+          skipLine(row.skip, "SKIP"),
+          ...summaryLines({ tests: 1, skipped: 1 }),
+        ]),
+      );
+      const res = observeSkips({
+        dir,
+        registryPath: writeRegistry(dir, EXACT_REGISTRY),
+      });
+      assert.equal(res.rc, row.registered ? 0 : 1, `${row.label}: rc`);
+      assert.equal(
+        res.lines[0],
+        row.registered ? EXACT_HEAD_REGISTERED : EXACT_HEAD_UNREGISTERED,
+        `${row.label}: summary notice`,
+      );
+      assert.equal(
+        res.lines.some((l) => l.startsWith(UNREG_ERR)),
+        !row.registered,
+        `${row.label}: unregistered ::error present iff not registered`,
+      );
+      assert.equal(
+        res.lines.some((l) => l.includes("ci-skip-observe registered")),
+        row.registered,
+        `${row.label}: registered notice present iff registered`,
+      );
+    });
+  }
+});
+
+test("정확 일치: 옛 키 `name_contains` 만 있는 등록 칸 = 등록부 읽기 실패와 같은 빨강 (사유가 옛 키 · 바꿀 이름을 말한다)", () => {
+  withDir((dir) => {
+    writeLog(
+      dir,
+      "full-runner-1.log",
+      spec([
+        skipLine(EXACT_NAME, "SKIP"),
+        ...summaryLines({ tests: 1, skipped: 1 }),
+      ]),
+    );
+    const registryPath = writeRegistry(dir, {
+      version: 1,
+      entries: [
+        {
+          id: "old",
+          name_contains: EXACT_NAME,
+          file: "scripts/check/synthetic.test.mjs",
+          reason: "synthetic reason",
+          basis: "synthetic basis",
+        },
+      ],
+    });
+    const res = observeSkips({ dir, registryPath });
+    assert.equal(res.rc, 1);
+    assert.deepEqual(res.lines, [
+      `::error title=ci-skip-observe::OBSERVATION UNAVAILABLE -- registry ${registryPath} unreadable or invalid: entry #0 still uses the retired key \`name_contains\` (substring match): rename it to \`name\` and give the cell's FULL test name -- ${REGISTRY_WHERE_TEXT}`,
+    ]);
+  });
+});
+
+// --- static cross-check: registered name <-> literal test name in the repo ---
+const REPO_ROOT = fileURLToPath(new URL("../../", import.meta.url));
+// A test DECLARATION head: test( / it( / describe( / suite( /
+// declareWinOnlySkip( (optionally .skip / .only / .todo; `t.test(` matches
+// too), followed by the name literal. A name that only appears as DATA (an
+// array element, `name:` field, `skipLine(` argument, const assignment) is not
+// a declaration.
+const DECL_HEAD_SOURCE = String.raw`(?<![\w$])(?:test|it|describe|suite|declareWinOnlySkip)(?:\.(?:skip|only|todo))?\s*\(\s*`;
+function escapeRegExp(s) {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+// The three ways a JS source can spell the literal `name`.
+function sourceSpellings(name) {
+  const base = name.replace(/\\/g, "\\\\");
+  return [
+    `"${base.replace(/"/g, '\\"')}"`,
+    `'${base.replace(/'/g, "\\'")}'`,
+    `\`${base.replace(/`/g, "\\`").replace(/\$\{/g, () => "\\${")}\``,
+  ];
+}
+function declaresTestName(source, name) {
+  return sourceSpellings(name).some(
+    (lit) =>
+      source.includes(lit) &&
+      new RegExp(DECL_HEAD_SOURCE + escapeRegExp(lit)).test(source),
+  );
+}
+
+test("정적 대조 판정기(합성 소스): 시험 이름 자리의 리터럴만 선언으로 센다 — 데이터 자리 · 이름 일부 · 다른 따옴표 · 이스케이프", () => {
+  const N = "A cell: x -> y";
+  assert.equal(declaresTestName(`test("${N}", () => {});`, N), true);
+  assert.equal(
+    declaresTestName(`test(\n  "${N}",\n  { skip: 1 },\n);`, N),
+    true,
+  );
+  assert.equal(declaresTestName(`test('${N}', () => {});`, N), true);
+  assert.equal(declaresTestName(`test(\`${N}\`, () => {});`, N), true);
+  assert.equal(declaresTestName(`t.test("${N}", () => {});`, N), true);
+  assert.equal(declaresTestName(`it.skip("${N}", () => {});`, N), true);
+  assert.equal(declaresTestName(`describe("${N}", () => {});`, N), true);
+  assert.equal(declaresTestName(`declareWinOnlySkip(\n  "${N}",\n);`, N), true);
+  // data positions are NOT declarations
+  assert.equal(declaresTestName(`const X =\n  "${N}";`, N), false);
+  assert.equal(declaresTestName(`skipLine("${N}", "SKIP");`, N), false);
+  assert.equal(declaresTestName(`[\n  "${N}",\n  "reason",\n]`, N), false);
+  assert.equal(declaresTestName(`{ name: "${N}" }`, N), false);
+  assert.equal(declaresTestName(`mytest("${N}", () => {});`, N), false);
+  // the literal must be the WHOLE name, not a part of a longer or shorter one
+  assert.equal(declaresTestName(`test("${N} and more", () => {});`, N), false);
+  assert.equal(declaresTestName(`test("x ${N}", () => {});`, N), false);
+  assert.equal(declaresTestName(`test("A cell: x", () => {});`, N), false);
+  // backslashes / quotes in the name are matched in their SOURCE spelling
+  const B = "(53) \\\\?\\UNC spelling 'q' \"d\" `b`";
+  assert.equal(
+    declaresTestName(
+      `test("(53) \\\\\\\\?\\\\UNC spelling 'q' \\"d\\" \`b\`", () => {});`,
+      B,
+    ),
+    true,
+  );
+  assert.equal(
+    declaresTestName(`test("(53) \\\\?\\UNC spelling", () => {});`, B),
+    false,
+  );
+});
+
+// HYK-368-skip-exact-2: how the static registry cell picks SOURCE-REPO mode
+// (judge every registered entry) or INSTALLED-COPY mode (judge only the files
+// an installed copy holds). `inSourceRepo` is decided ONLY by whether the
+// installer source is tracked -- so if that one file stops being tracked, the
+// real harness repo silently falls into the weak installed mode. `sourceSignal`
+// is a SECOND, independent sign of the source repo: tracked
+// templates/harness-init/*.test.mjs. The installer copies exactly one file
+// into an installed target's templates/harness-init/ (project-context.
+// template.md, install.mjs "copyRawFile" call) and never those *.test.mjs, so
+// an installed copy has no such tracked file.
+function detectRepoMode(repoRoot) {
+  const env = { ...process.env };
+  for (const k of ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"]) delete env[k];
+  const lsFiles = (...pathspecs) => {
+    const r = spawnSync("git", ["ls-files", "-z", "--", ...pathspecs], {
+      cwd: repoRoot,
+      encoding: "utf8",
+      env,
+    });
+    assert.equal(r.status, 0, `git ls-files failed: ${r.error ?? r.stderr}`);
+    return r.stdout.split("\0").filter(Boolean);
+  };
+  const installerLs = lsFiles("templates/harness-init/install.mjs");
+  const inSourceRepo = installerLs.includes(
+    "templates/harness-init/install.mjs",
+  );
+  const sourceSignalFiles = lsFiles("templates/harness-init/*.test.mjs");
+  return {
+    inSourceRepo,
+    sourceSignal: sourceSignalFiles.length > 0,
+    sourceSignalFiles,
+  };
+}
+// The wrong state: the source repo is recognisable by the independent signal
+// but the mode choice said "installed copy".
+function weakModeInSourceRepo(mode) {
+  return mode.sourceSignal && !mode.inSourceRepo;
+}
+
+test("정적 등록부 칸의 모드 선택: 소스 저장소 신호(templates/harness-init/*.test.mjs 추적)가 있는데 inSourceRepo 가 거짓이면(설치기 파일 추적이 빠져 약한 모드로 떨어짐) 빨강, 설치본(신호 없음)에서는 조용히 통과", () => {
+  const mode = detectRepoMode(REPO_ROOT);
+  assert.equal(
+    weakModeInSourceRepo(mode),
+    false,
+    `source repo signal present (${mode.sourceSignalFiles.length} tracked templates/harness-init/*.test.mjs) but inSourceRepo=${mode.inSourceRepo}: templates/harness-init/install.mjs is not tracked, so the static registry cell fell into the weak installed-copy mode and no longer reports a registered file that is missing`,
+  );
+});
+
+test("정적 등록부 칸의 모드 선택(합성 저장소): 소스꼴 · 설치본꼴 · 설치기 파일만 빠진 소스꼴 · 신호만 빠진 꼴 네 가지를 각각 가른다", () => {
+  const cases = [
+    {
+      label: "source-like (installer + *.test.mjs tracked)",
+      files: [
+        "templates/harness-init/install.mjs",
+        "templates/harness-init/install-net-closure.test.mjs",
+      ],
+      expect: { inSourceRepo: true, sourceSignal: true, weak: false },
+    },
+    {
+      label:
+        "installed-copy-like (only project-context.template.md under templates/harness-init)",
+      files: [
+        "templates/harness-init/project-context.template.md",
+        "scripts/check/ci-skip-observe.test.mjs",
+      ],
+      expect: { inSourceRepo: false, sourceSignal: false, weak: false },
+    },
+    {
+      label: "source repo whose installer file is no longer tracked",
+      files: [
+        "templates/harness-init/project-context.template.md",
+        "templates/harness-init/install-net-closure.test.mjs",
+      ],
+      expect: { inSourceRepo: false, sourceSignal: true, weak: true },
+    },
+    {
+      label: "installer tracked but no *.test.mjs under templates/harness-init",
+      files: ["templates/harness-init/install.mjs"],
+      expect: { inSourceRepo: true, sourceSignal: false, weak: false },
+    },
+  ];
+  for (const c of cases) {
+    const dir = mkdtempSync(join(tmpdir(), "hyk368se2-"));
+    try {
+      const env = { ...process.env };
+      for (const k of ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE"]) {
+        delete env[k];
+      }
+      const git = (...args) =>
+        spawnSync("git", args, { cwd: dir, encoding: "utf8", env });
+      assert.equal(git("init", "-q").status, 0, `${c.label}: git init`);
+      for (const f of c.files) {
+        mkdirSync(join(dir, f, ".."), { recursive: true });
+        writeFileSync(join(dir, f), "// synthetic\n");
+      }
+      assert.equal(git("add", "-A").status, 0, `${c.label}: git add`);
+      const mode = detectRepoMode(dir);
+      assert.deepEqual(
+        {
+          inSourceRepo: mode.inSourceRepo,
+          sourceSignal: mode.sourceSignal,
+          weak: weakModeInSourceRepo(mode),
+        },
+        c.expect,
+        c.label,
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+// Message helper for the static registry cell below (wording only; it never
+// decides red/green). When a registered name no longer matches a literal test
+// name, the red must say WHAT to change: which entry, which file, the nearest
+// CURRENT test name(s) in that file (same leading "(NN)" token) and where in the
+// registry to set it. Names are read back from the source with the escapes
+// undone, i.e. in the same form the registry stores them.
+function nearestDeclaredNames(source, name) {
+  const lead = /^\([^)]*\)|^[^\s:]+/.exec(name)?.[0] ?? "";
+  if (lead === "") return { lead, names: [] };
+  const re = new RegExp(
+    DECL_HEAD_SOURCE +
+      "([\"'`])(" +
+      escapeRegExp(lead) +
+      "(?:\\\\.|(?!\\1)[^\\\\\\n])*)\\1",
+    "g",
+  );
+  const names = [];
+  for (const m of source.matchAll(re)) {
+    names.push(m[2].replace(/\\(.)/g, "$1"));
+  }
+  return { lead, names: [...new Set(names)] };
+}
+function staleNameMessage(e, source) {
+  const { lead, names } = nearestDeclaredNames(source, e.name);
+  const nearest =
+    names.length > 0
+      ? `nearest current test name(s) in ${e.file} starting with ${JSON.stringify(lead)}: ${names.map((n) => JSON.stringify(n)).join(" | ")}`
+      : `no test in ${e.file} starts with ${JSON.stringify(lead)} -- if that test was removed, delete this entry from the registry`;
+  return [
+    `${e.id}: name is not a literal test name in its file ${e.file}: ${JSON.stringify(e.name)}`,
+    `  ${nearest}`,
+    `  fix: in scripts/check/ci-legit-skips.json set "name" of the entry whose "id" is ${JSON.stringify(e.id)} to the current test name, character for character`,
+    "  also: if this name is copied in this file's synthetic skip log table (scripts/check/ci-skip-observe.test.mjs), change that copy too",
+  ].join("\n");
+}
+
+test("실제 등록부(합성 아님) 정적 대조: 등록된 `name` 마다 그 `file` 안에 리터럴 시험 이름으로 있고, 다른 시험 파일에는 시험 이름으로 없다", (t) => {
+  const reg = loadRegistry(REAL_REGISTRY_PATH);
+  assert.equal(reg.ok, true, `registry error: ${reg.error}`);
+  const ls = spawnSync("git", ["ls-files", "-z", "--", "*.test.mjs"], {
+    cwd: REPO_ROOT,
+    encoding: "utf8",
+    maxBuffer: 64 * 1024 * 1024,
+  });
+  assert.equal(ls.status, 0, `git ls-files failed: ${ls.error ?? ls.stderr}`);
+  const testFiles = ls.stdout.split("\0").filter(Boolean);
+  assert.ok(
+    testFiles.includes("scripts/check/ci-skip-observe.test.mjs"),
+    "git ls-files lists this very file (repo-relative, forward slashes)",
+  );
+  const sources = new Map(
+    testFiles.map((f) => [f, readFileSync(join(REPO_ROOT, f), "utf8")]),
+  );
+  // This file is also INSTALLED into other repos (install-net-closure.test.mjs
+  // runs every installed *.test.mjs inside a synthetic target that holds only a
+  // subset of the test files). The installer source is tracked only in the real
+  // harness repo: there EVERY entry is judged and a missing registered file is
+  // red; in an installed copy only the entries whose file was installed are
+  // judged (the rest cannot be looked at from there). The mode choice lives in
+  // detectRepoMode() so the guard cell below reads the SAME computation.
+  const { inSourceRepo } = detectRepoMode(REPO_ROOT);
+  if (!inSourceRepo) {
+    t.diagnostic(
+      "static registry cell ran in INSTALLED-COPY (weak) mode: only registered entries whose file is installed here were judged",
+    );
+  }
+  const problems = [];
+  for (const e of reg.entries) {
+    if (!sources.has(e.file)) {
+      if (inSourceRepo) {
+        problems.push(`${e.id}: file ${e.file} is not a tracked *.test.mjs`);
+      }
+      continue;
+    }
+    if (!declaresTestName(sources.get(e.file), e.name)) {
+      problems.push(staleNameMessage(e, sources.get(e.file)));
+    }
+    const others = testFiles.filter(
+      (f) => f !== e.file && declaresTestName(sources.get(f), e.name),
+    );
+    if (others.length > 0) {
+      problems.push(
+        `${e.id}: name is ALSO a literal test name in: ${others.join(", ")} (its file is ${e.file})`,
+      );
+    }
+  }
+  assert.deepEqual(problems, []);
 });
