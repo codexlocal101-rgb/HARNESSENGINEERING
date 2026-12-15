@@ -18,6 +18,12 @@
 // -- 전부 저장소 밖 mkdtemp 의 합성 git 저장소(+ 링크드 워크트리)에서만 돈다.
 // 시험은 TZ 와 무관하다(시각을 단언하지 않고, 심는 dropped_at 은 실행 시점
 // 시계에서 한 시간 앞으로 만든다).
+// 실제 시계에 기대는 곳(HYK-514 3R 전수 · 이 파일 안):
+//   droppedAtOneHourAgo(한 시나리오에 한 번 · 단언이 그 문자열에 안 닿음) ·
+//   addLinkedWorktree 의 가지 이름(유일성 전용) · roundTimes(runSteps 한 번에
+//   시계를 «한 번» 읽어 같은 라운드 dropped_at · DONE 줄을 공유 -- 분 · 초 경계가
+//   단계 사이를 가르지 않는다) · 자식 CLI 의 `at` 줄(단언은 문자열 여부뿐).
+// 같은 라운드를 여러 단계로 소비하는 칸의 분 경계는 가짜 시계 칸 하나가 결정적으로 잡는다.
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
@@ -443,17 +449,36 @@ test("ⓓ(정직 한계 고정 -- 고치지 않는다) 같은 task_id(for:)로 �
 // (`node relay-handshake.mjs <role> <harnessDir>`)을 합성 저장소에서 구동한다.
 // ═══════════════════════════════════════════════════════════════════════════
 
-// 실행 시점 시계 기준 `minAgo` 분 전의 KST 문면. 초 단위(DONE 줄) 또는 분 단위
-// (dropped_at 줄)로 -- 자식이 읽는 실제 시계와 어긋나 날짜가 지나며 빨개지지 않는다.
-function kstAgo(minAgo, { seconds }) {
-  const iso = new Date(
-    Date.now() + 9 * 3600 * 1000 - minAgo * 60000,
-  ).toISOString();
+// `nowMs` 기준 `minAgo` 분 전의 KST 문면. 초 단위(DONE 줄) 또는 분 단위
+// (dropped_at 줄)로 -- 자식이 읽는 실제 시계와 크게 어긋나 날짜가 지나며
+// 빨개지지 않도록 `nowMs` 는 실행 시점 시계에서 온다. 이 함수 자신은 시계를
+// 읽지 않는다(HYK-514 3R: 시계 읽기는 `roundTimes` 한 곳으로 모았다).
+function kstAgo(nowMs, minAgo, { seconds }) {
+  const iso = new Date(nowMs + 9 * 3600 * 1000 - minAgo * 60000).toISOString();
   return `${iso.slice(0, 10)} ${iso.slice(11, seconds ? 19 : 16)} KST`;
 }
 
+// 한 번의 연속 소비(runSteps 한 번) 안의 «같은 라운드 시각 값» 을 한 번만 만든다
+// (HYK-514 3R · 판정 0020 게이트 2 = A). 시계는 여기서 «딱 한 번» 읽고, 같은
+// (minAgo · 분/초 정밀도) 요청에는 같은 문자열을 돌려준다 -- 단계 사이에 벽시계
+// 분 · 초 경계가 지나가도 같은 라운드의 dropped_at · DONE 줄이 갈라지지 않는다.
+// 다른 라운드(droppedMinAgo · doneMinAgo 가 다른 칸)는 요청 값이 달라 따로 나온다.
+// `clock` 은 시험 전용 시계 인자다(프로덕션 시계 주입점이 아니다).
+function roundTimes(clock) {
+  const nowMs = clock();
+  const memo = new Map();
+  return {
+    at(minAgo, { seconds }) {
+      const key = `${minAgo}|${seconds ? "s" : "m"}`;
+      if (!memo.has(key)) memo.set(key, kstAgo(nowMs, minAgo, { seconds }));
+      return memo.get(key);
+    },
+  };
+}
+
 // 한 단계 = 한 번의 소비. state 가 DONE 이면 완료 표지 + 점검에 필요한 줄을 쓴다.
-function stepFiles(harnessDir, step) {
+// 시각 문면은 `times`(runSteps 가 한 번 만든 roundTimes)에서 받는다.
+function stepFiles(harnessDir, step, times) {
   const {
     state,
     verdicts,
@@ -464,26 +489,38 @@ function stepFiles(harnessDir, step) {
   } = step;
   mkdirSync(harnessDir, { recursive: true });
   const head = git(harnessDir, ["rev-parse", "HEAD"]);
+  const droppedAtText = times.at(droppedMinAgo, { seconds: false });
   writeFileSync(
     join(harnessDir, "review-task.md"),
-    `task_id: ${roundId}\ndropped_at: ${kstAgo(droppedMinAgo, { seconds: false })}\nhead_commit: ${head}\n`,
+    `task_id: ${roundId}\ndropped_at: ${droppedAtText}\nhead_commit: ${head}\n`,
     "utf8",
   );
   const verdictLines = verdicts.map((v) => `verdict: ${v}\n`).join("");
+  const doneAtText =
+    state === "DONE" ? times.at(doneMinAgo, { seconds: true }) : null;
   const tail =
     state === "DONE"
-      ? `>>> DONE: REVIEW @ ${kstAgo(doneMinAgo, { seconds: true })}\ndone_stamped_by: finalize-done\n`
+      ? `>>> DONE: REVIEW @ ${doneAtText}\ndone_stamped_by: finalize-done\n`
       : `>>> ${state}: 합성 사유\n`;
   writeFileSync(
     join(harnessDir, "review.md"),
     `task_id: ${roundId}\nfor: ${forId}\n${verdictLines}role: REVIEW\nhead_commit: ${head}\n\n${tail}`,
     "utf8",
   );
+  return { droppedAtText, doneAtText };
 }
 
 // 합성 «본체 + 링크드 워크트리» 에서 단계들을 차례로 소비한다. cwd 는 `cwdRepo`
 // (기본 = 본체) 로 둔다. 단계마다 종료 코드 · stdout · 원장 텍스트를 모은다.
-function runSteps({ steps, seedLedgerText = null, cwdRepo = null }) {
+// 시각 문면은 이 호출 시작에서 시계를 «한 번» 읽어 모든 단계가 공유한다(roundTimes).
+// `clock` = 시험 전용 시계(기본은 실제 시계) -- 분 경계 결정적 재현 칸이 가짜 시계를 준다.
+function runSteps({
+  steps,
+  seedLedgerText = null,
+  cwdRepo = null,
+  clock = Date.now,
+}) {
+  const times = roundTimes(clock);
   const mainDir = initMainRepo();
   const linkedDir = addLinkedWorktree(mainDir);
   const otherDir = cwdRepo ? initMainRepo() : null;
@@ -495,7 +532,7 @@ function runSteps({ steps, seedLedgerText = null, cwdRepo = null }) {
     const dirs = [linkedDir, mainDir, ...(otherDir ? [otherDir] : [])];
     const out = [];
     for (const step of steps) {
-      stepFiles(harnessDir, step);
+      const written = stepFiles(harnessDir, step, times);
       const res = consume({
         roleFile: "review",
         harnessDir,
@@ -504,6 +541,7 @@ function runSteps({ steps, seedLedgerText = null, cwdRepo = null }) {
       });
       out.push({
         ...res,
+        ...written,
         ledgerText: readLedgerText(mainDir),
         otherLedgerText: otherDir ? readLedgerText(otherDir) : null,
       });
@@ -602,6 +640,71 @@ test("2R ⓐ(옛 판보다 덜 세는 «같은 라운드 재소비» 칸 · 진�
   assert.equal(streakOf(out[0].ledgerText), 1);
   assert.equal(streakOf(out[1].ledgerText), 1);
   assert.equal(historyOf(out[1].ledgerText).length, 1);
+});
+
+// ── 3R 분 경계 결정적 재현(판정 0020 게이트 2 = A) ───────────────────────────
+// 시험 전용 가짜 시계: 첫 읽기 = 실제 «다음 분 경계» 1초 전, 읽을 때마다 2초씩
+// 간다(읽기 0 = 경계 1초 전 · 읽기 1 = 경계 1초 뒤 · …). 실제 벽시계를 기다리지
+// 않는다(대기 0). 값은 실제 시계 근처(최대 59초 앞)에서 시작하고 심는 시각은 그보다
+// 40분 이상 과거라, 자식이 읽는 실제 시계와 어긋나 «미래 시각 · 9시간 오표기 ·
+// 오래된 라운드» 축에서 빨개지지 않는다(자식 기준: 미래 허용 5분 · 9시간 오표기
+// 판정 ±9시간 부근 · 결과 파일 mtime 나이 30분 정지 임계).
+function minuteBoundaryClock() {
+  const nextBoundary = (Math.floor(Date.now() / 60000) + 1) * 60000;
+  let reads = 0;
+  return {
+    clock: () => nextBoundary - 1000 + 2000 * reads++,
+    reads: () => reads,
+  };
+}
+
+test("2R ⓐ(3R 분 경계 결정적 재현) 첫 단계와 둘째 단계 사이에 벽시계 분 · 초 경계가 지나가도 같은 라운드는 같은 라운드다 -> 계수 1 · history 1건 · dropped_at · DONE 줄 문면이 단계 사이에 같다", () => {
+  // 이 칸이 «진짜 분 경계를 넘는» 시계를 쓰는지 먼저 못 박는다: 같은 가짜 시계의
+  // 두 번 읽기를 단계마다 다시 계산하는 옛 꼴로 문면을 만들면 dropped_at 이 갈린다.
+  const probe = minuteBoundaryClock().clock;
+  const first = kstAgo(probe(), 120, { seconds: false });
+  const second = kstAgo(probe(), 120, { seconds: false });
+  assert.notEqual(first, second, "가짜 시계는 분 경계를 넘어야 한다");
+
+  const fake = minuteBoundaryClock();
+  const out = runSteps({
+    steps: [
+      { state: "BLOCKED", verdicts: ["rejected"] },
+      { state: "DONE", verdicts: ["rejected"] },
+      { state: "DONE", verdicts: ["rejected"] },
+    ],
+    clock: fake.clock,
+  });
+  assert.equal(streakOf(out[0].ledgerText), 1);
+  assert.equal(
+    streakOf(out[1].ledgerText),
+    1,
+    "같은 라운드 이중 소비는 +1 한 번(옛 도우미 꼴 = 분 경계에서 2)",
+  );
+  assert.equal(streakOf(out[2].ledgerText), 1);
+  assert.equal(historyOf(out[2].ledgerText).length, 1);
+  assert.equal(out[1].ledgerText, out[0].ledgerText);
+  assert.ok(out[1].stdout.includes(DUP_LINE), out[1].stdout);
+  assert.equal(
+    out[1].droppedAtText,
+    out[0].droppedAtText,
+    "같은 라운드의 dropped_at 은 단계 사이에 같다",
+  );
+  assert.equal(out[2].droppedAtText, out[0].droppedAtText);
+  assert.equal(
+    out[2].doneAtText,
+    out[1].doneAtText,
+    "같은 doneMinAgo 의 DONE 시각은 단계 사이에 같다(초 경계)",
+  );
+  assert.equal(
+    historyOf(out[0].ledgerText)[0].review_dropped_at,
+    out[0].droppedAtText,
+  );
+  assert.equal(
+    fake.reads(),
+    1,
+    "시계는 한 번의 연속 소비 안에서 한 번만 읽힌다",
+  );
 });
 
 // ── 2R ⓒ 덜 세는 칸 0: 서로 다른 라운드의 진짜 반려는 옛 판처럼 다 센다 ─────
