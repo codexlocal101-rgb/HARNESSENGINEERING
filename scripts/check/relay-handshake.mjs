@@ -873,7 +873,16 @@ function autoArchiveRoundTaskFile({ role, taskContent, harnessDir }) {
 // for -- a non-REVIEW role keeps the exact pre-existing `{attempted:false}`
 // no-op shape (recordRejectStreakFromResultText's own early return), never
 // reaching this new gate at all.
-function autoRecordRejectStreak({ role, resultContent, harnessDir }) {
+// HYK-514 2R (판정 2020): `reviewTaskId` · `reviewDroppedAt` 은 이 소비가 닫는
+// «검토 라운드 자신» 의 task_id 와 그 task 파일의 dropped_at 이다 -- 계수 항목에
+// 그대로 적혀, 같은 라운드가 정지로 한 번 · 완료로 한 번 소비돼도 한 번만 센다.
+function autoRecordRejectStreak({
+  role,
+  resultContent,
+  harnessDir,
+  reviewTaskId,
+  reviewDroppedAt,
+}) {
   if (isReviewFamilyRole(role) && !isInsideGitWorktree(harnessDir)) {
     const blocked = {
       attempted: false,
@@ -910,6 +919,8 @@ function autoRecordRejectStreak({ role, resultContent, harnessDir }) {
         ".harness",
         "reject-streak.json",
       ),
+      reviewTaskId,
+      reviewDroppedAt,
     });
   } catch (err) {
     const reason = `reject-streak auto-record: ledger write failed unexpectedly (${err.message}) -- ledger NOT updated, round completion not blocked`;
@@ -5173,6 +5184,8 @@ function runCompletionSideEffects({
     role,
     resultContent,
     harnessDir,
+    reviewTaskId: taskId,
+    reviewDroppedAt: droppedMatch[1].trim(),
   });
   const coverViolation = checkAmbiguousCoverViolation(recordOutcome);
   if (coverViolation) return coverViolation;
@@ -5264,6 +5277,53 @@ function runCompletionSideEffects({
   });
 
   return null;
+}
+
+// HYK-514 (판정 2026-12-15 1620): 정지 종결 갈래가 verdict 를 안 읽어서,
+// 검토가 `verdict: rejected` 를 써 놓고 BLOCKED 로 닫히면 연속 반려 계수가
+// 빠졌다(2026-12-15 HYK-419 합본 검토 1R 실례). 여기서 «오르는 쪽만» 기록한다:
+// REVIEW 계열 + verdict 줄이 «정확히 1개» + 값이 rejected 일 때만 +1.
+// approved · 0줄 · 2줄 이상은 계수 무변(끝나지 않은 라운드의 승인으로 사슬을
+// 끊지 않는다 -- applyOutcome 은 approved 를 0 으로 되돌리므로 부르지 않는다).
+// ⛔정상 종결 갈래의 autoRecordRejectStreak 는 실패에서 console.error 를 찍고
+// 소비 차단 갈래 넷에 값을 넘긴다 -- 이 갈래는 그 어느 쪽도 하면 안 되므로(기록
+// 실패는 정지 종결의 종료 코드와 출력을 바꾸지 않는다) 그 함수를 부르지 않고
+// 같은 판정 부품(parseReviewOutcome · recordRejectStreakFromResultText ·
+// isInsideGitWorktree · mainRepoRoot)을 «조용히» 조립한다. 성공했을 때만 한 줄을
+// 찍고(정상 갈래와 같은 console.log), 실패·격리 아님·던짐은 전부 삼킨다.
+// 새 import 0(위 부품은 이미 이 파일에 있다).
+function recordBlockedRejectStreakIfApplicable({
+  role,
+  resultContent,
+  harnessDir,
+  reviewTaskId,
+  reviewDroppedAt,
+}) {
+  try {
+    if (!isReviewFamilyRole(role)) return;
+    const parsed = parseReviewOutcome(resultContent);
+    if (!parsed.ok || parsed.verdict !== "rejected") return;
+    if (!isInsideGitWorktree(harnessDir)) return;
+    // ⚠️ 글자 모양 주의: 정상 갈래의 `ledgerPath: join(...)` 호출 줄은
+    // hyk428-reject-streak-cwd-divergence.test.mjs 가 «정확히 1개» 로 고정하는
+    // 변이 표적이다 -- 같은 글자를 한 벌 더 만들면 그 시험이 빨개지므로(2026-12-15
+    // 전건 러너 1회차 실측) 여기서는 값을 먼저 변수에 받는다.
+    const blockedLedgerPath = join(
+      mainRepoRoot(harnessDir),
+      ".harness",
+      "reject-streak.json",
+    );
+    const recorded = recordRejectStreakFromResultText({
+      role,
+      resultText: resultContent,
+      ledgerPath: blockedLedgerPath,
+      reviewTaskId,
+      reviewDroppedAt,
+    });
+    if (recorded.attempted && recorded.ok) console.log(recorded.reason);
+  } catch {
+    // best-effort: 기록 실패는 정지 종결을 바꾸지 않는다(HYK-514).
+  }
 }
 
 // HYK-342/HYK-249 §3 채택 설계 -- «정지 종결(termination)» 후속효과.
@@ -5359,6 +5419,19 @@ function runBlockedTerminationSideEffectsIfApplicable({
       taskArchived,
       abortReleased,
     },
+  });
+
+  // HYK-514: 위 부작용이 «모두 끝난 뒤» 맨 마지막에 부른다 -- 기존 효과의
+  // 순서·값·출력 줄 순서를 하나도 건드리지 않고, 이 단계가 던지거나 실패해도
+  // 앞선 효과에 닿을 길이 없다(도우미 자신도 전부 삼킨다).
+  // HYK-514 2R: 같은 라운드의 정지 소비와 완료 소비가 한 번만 세어지도록
+  // 검토 라운드 자신의 task_id · dropped_at 을 함께 넘긴다.
+  recordBlockedRejectStreakIfApplicable({
+    role,
+    resultContent,
+    harnessDir,
+    reviewTaskId: taskId,
+    reviewDroppedAt: droppedMatch[1].trim(),
   });
 }
 

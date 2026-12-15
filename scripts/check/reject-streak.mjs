@@ -783,7 +783,14 @@ export function parseReviewOutcome(reviewText) {
 // agree on what "no history yet" means. Every outcome is appended to that
 // issue's history regardless of verdict -- the ladder needs the full
 // sequence, not just the current streak, to explain itself later.
-export function applyOutcome(ledger, { issueId, taskId, verdict, at, doneAt }) {
+function isNonEmptyString(value) {
+  return typeof value === "string" && value.length > 0;
+}
+
+export function applyOutcome(
+  ledger,
+  { issueId, taskId, verdict, at, doneAt, reviewTaskId, reviewDroppedAt },
+) {
   const issues = { ...(ledger?.issues ?? {}) };
   const prev = issues[issueId] ?? { streak: 0, history: [] };
   const streak = verdict === "rejected" ? (prev.streak ?? 0) + 1 : 0;
@@ -792,6 +799,13 @@ export function applyOutcome(ledger, { issueId, taskId, verdict, at, doneAt }) {
   // direct unit tests of this function, keep producing the original
   // 3-field history shape) -- only computeRecord's caller passes it.
   if (doneAt !== undefined) entry.done_at = doneAt;
+  // HYK-514 2R (판정 2020): 검토 라운드 자신의 task_id 와 그 task 파일의
+  // dropped_at -- «값이 있을 때만» 적는다(없으면 옛 항목 모양 그대로, 바이트
+  // 같다). 같은 라운드를 정지로 한 번 · 완료로 한 번 소비해도 한 번만 세는 데
+  // 쓰인다(computeRecord 의 isSameReviewRoundRepeat).
+  if (isNonEmptyString(reviewTaskId)) entry.review_task_id = reviewTaskId;
+  if (isNonEmptyString(reviewDroppedAt))
+    entry.review_dropped_at = reviewDroppedAt;
   issues[issueId] = {
     streak,
     history: [...(prev.history ?? []), entry],
@@ -831,7 +845,62 @@ function withCrossIssueNote(result, outcome) {
     : result;
 }
 
-export function computeRecord({ reviewText, ledger, at }) {
+// HYK-514 2R (판정 2020 (가)): «같은 검토 라운드가 한 번 더 소비됐는가». 직전
+// 항목과 새 소비가 «둘 다» 검토 라운드 칸 둘(review_task_id · review_dropped_at)을
+// 가졌을 때만 그 칸으로 판정한다 -- 칸이 한쪽이라도 없으면(옛 원장 줄 · 수동
+// record CLI · 반쪽 값) false 를 돌려줘 옛 규칙(task_id + verdict + done_at)만
+// 남는다. 같은 라운드란 검토 task_id · dropped_at · 대상 task_id(for:) · verdict 가
+// 모두 같은 것이다(verdict 가 다르면 approved 로 사슬을 끊는 새 항목이다).
+// ⚠️ done_at 이 «다를 때만» 참이다 -- done_at 이 같은 되풀이는 위 옛 중복
+// 판정이 이미 처리하며(reject-streak-auto-record.test.mjs 의 변이 #1 이 그
+// 블록을 지워 «옛 판정의 몫» 을 고정한다), 이 함수는 그 블록이 놓치던 몫(정지
+// 소비 done_at=null ↔ 완료 소비 done_at=시각 · DONE 재발행)만 더한다.
+function bothHaveReviewRoundCells(lastEntry, round) {
+  return (
+    isNonEmptyString(lastEntry?.review_task_id) &&
+    isNonEmptyString(lastEntry?.review_dropped_at) &&
+    isNonEmptyString(round.reviewTaskId) &&
+    isNonEmptyString(round.reviewDroppedAt)
+  );
+}
+
+function isSameReviewRoundRepeat(lastEntry, outcome, round) {
+  if (!bothHaveReviewRoundCells(lastEntry, round)) return false;
+  return (
+    lastEntry.review_task_id === round.reviewTaskId &&
+    lastEntry.review_dropped_at === round.reviewDroppedAt &&
+    lastEntry.task_id === outcome.taskId &&
+    lastEntry.verdict === outcome.verdict &&
+    (lastEntry.done_at ?? null) !== (outcome.doneAt ?? null)
+  );
+}
+
+// ⚠️ computeRecord 의 옛 중복 판정 블록의 지역 변수(existing · lastEntry)를 쓰지
+// 않고 스스로 원장에서 다시 읽는다 -- 그 블록을 지운 변이가 이 분기를 «크래시»
+// 로 바꾸지 않게 하려는 것이다(변이 #1 은 «이중 계수» 로 죽어야지 예외로 죽으면
+// 안 된다). 같은 라운드 재소비면 중복 결과를, 아니면 null 을 돌려준다.
+function sameReviewRoundDuplicate(ledger, outcome, round) {
+  const existing = ledger?.issues?.[outcome.issueId];
+  const last = existing?.history?.[existing.history.length - 1];
+  if (!isSameReviewRoundRepeat(last, outcome, round)) return null;
+  return {
+    ok: true,
+    duplicate: true,
+    ledger,
+    issueId: outcome.issueId,
+    taskId: outcome.taskId,
+    verdict: outcome.verdict,
+    streak: existing.streak,
+  };
+}
+
+export function computeRecord({
+  reviewText,
+  ledger,
+  at,
+  reviewTaskId,
+  reviewDroppedAt,
+}) {
   const outcome = parseReviewOutcome(reviewText);
   if (!outcome.ok)
     return {
@@ -862,12 +931,39 @@ export function computeRecord({ reviewText, ledger, at }) {
     );
   }
 
+  return recordOrRepeatInSameReviewRound({
+    ledger,
+    outcome,
+    at,
+    reviewTaskId,
+    reviewDroppedAt,
+  });
+}
+
+// HYK-514 2R: computeRecord 의 꼬리(복잡도 상한 때문에 뽑았다 -- 판정 순서는
+// 그대로다). 위 옛 중복 판정이 놓친 «같은 검토 라운드의 다른 시각 소비» 면 중복
+// 결과를, 아니면 새 항목을 덧붙인 결과를 돌려준다.
+function recordOrRepeatInSameReviewRound({
+  ledger,
+  outcome,
+  at,
+  reviewTaskId,
+  reviewDroppedAt,
+}) {
+  const sameRoundRepeat = sameReviewRoundDuplicate(ledger, outcome, {
+    reviewTaskId,
+    reviewDroppedAt,
+  });
+  if (sameRoundRepeat) return withCrossIssueNote(sameRoundRepeat, outcome);
+
   const nextLedger = applyOutcome(ledger, {
     issueId: outcome.issueId,
     taskId: outcome.taskId,
     verdict: outcome.verdict,
     at,
     doneAt: outcome.doneAt,
+    reviewTaskId,
+    reviewDroppedAt,
   });
   return withCrossIssueNote(
     {
@@ -970,6 +1066,8 @@ export function recordRejectStreakFromResultText({
   resultText,
   ledgerPath,
   at,
+  reviewTaskId,
+  reviewDroppedAt,
 }) {
   if (!isReviewFamilyRole(role)) {
     return {
@@ -1012,6 +1110,8 @@ export function recordRejectStreakFromResultText({
     reviewText: resultText,
     ledger: loaded.ledger,
     at: at || formatNowLocal(),
+    reviewTaskId,
+    reviewDroppedAt,
   });
   if (!computed.ok) {
     return {
