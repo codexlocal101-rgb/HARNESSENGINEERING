@@ -363,11 +363,42 @@ function cleanDevTail(tail) {
   });
 }
 
+// HYK-512 2a-3: true when Win32 would rename one of the first `n` cells (the
+// ones that really exist) -- the same trimming `cleanDevTail` applies to a tail,
+// read over the whole cell list so the last cell is the leaf. No file system
+// access: names only.
+function trimsExistingCell(cells, n) {
+  const cleaned = cleanDevTail(cells);
+  return cells.slice(0, n).some((c, i) => cleaned[i] !== c);
+}
+
+// HYK-512 2a-3: the same cells spelled with the literal prefix (`\\?\`), where
+// no trimming happens -- the reading the walk itself made. It is handed back as
+// one more candidate so that a refusal the plain reading gave (rule A) keeps
+// its words; only an allow turns into the new refusal.
+function literalSpelling(parsed) {
+  const { root, cells } = parsed;
+  const head = root.startsWith("\\\\?\\") ? root : `\\\\?\\${root}`;
+  return head + cells.join("\\");
+}
+
 // The not-yet-existing tail on Windows: `\\.\` mode cleans it and resolves once
 // more (returns that result); every other mode flags a trailing dot/space cell
 // as a non-canonical name. null = nothing to do.
+// HYK-512 2a-3 (enforce path only, `ctx.enforceTrim`): in `\\.\` mode a cell
+// that EXISTS under its literal name but that the writer (Win32 / .NET / Node)
+// would trim opens a different folder than the one this walk found (a junction
+// of the trimmed name can lead into the repo), so the spelling has no known
+// location (-> rule B) instead of being read as the literal, outside folder.
 function tailRule(parsed, ctx, pass, n, tail) {
   const { cells, mode } = parsed;
+  if (mode === "dev" && ctx.enforceTrim && trimsExistingCell(cells, n)) {
+    return {
+      kind: "noncanonical",
+      reason: "existing-trailing-dot-space",
+      stripped: literalSpelling(parsed),
+    };
+  }
   if (mode !== "dev") {
     return tail.some((c) => /[. ]$/.test(c))
       ? { kind: "noncanonical", reason: "trailing-dot-space" }
@@ -388,7 +419,9 @@ function resolveLocal(parsed, ctx, pass) {
   if (st.ino === 0n) throw new Unresolvable("ino0");
   const tail = parsed.cells.slice(n);
   const ruled =
-    win && tail.length > 0 ? tailRule(parsed, ctx, pass, n, tail) : null;
+    win && (tail.length > 0 || ctx.enforceTrim)
+      ? tailRule(parsed, ctx, pass, n, tail)
+      : null;
   if (ruled) return ruled;
   const realBase = win ? stripLong(rp) : rp;
   const canonical = tail.length
@@ -500,6 +533,7 @@ export function resolveForEnforce(raw, opts = {}) {
     ...opts,
     protectedFiles: pick(opts.protectedFiles, PROTECTED_FILES.role),
   });
+  ctx.enforceTrim = true;
   const acc = { inside: [], anyLocal: false, unlocal: null };
   const done = (timedOut) => ({
     ...acc,
