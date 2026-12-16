@@ -5434,13 +5434,21 @@ function volume2a3() {
 }
 
 // [name, spelling(rest), the verdict letter of an UNSET role (unchanged by this
-// slice: K1 / K4 were already refused for it by the name judgement, 3583c25)]
+// slice)]. K1 / K4: the unset role was already refused by the name judgement
+// (3583c25) on Windows -- `d` -- but that judgement (`isKnownLocalSpelling` in
+// role-guard.mjs) is a Windows-only branch: elsewhere the same text is an
+// ordinary name and the unset role gets "outside the repo root; not regulated" --
+// `a`. Written by hand per platform (the platform that runs this file).
 const FORMS_2A3 = [
-  ["K1: drive root cell `.. .`", (r) => `\\\\.\\C:\\.. .\\${r}`, "d"],
+  [
+    "K1: drive root cell `.. .`",
+    (r) => `\\\\.\\C:\\.. .\\${r}`,
+    IS_WIN32 ? "d" : "a",
+  ],
   [
     "K4: drive root cell `.. .` + a local-UNC tail",
     (r) => `\\\\.\\C:\\.. .\\UNC\\localhost\\C$\\${E_TAIL}\\${r}`,
-    "d",
+    IS_WIN32 ? "d" : "a",
   ],
   [
     "repo + `.` (the repo's parent holds a folder of that name)",
@@ -5490,7 +5498,7 @@ for (const [formName, spell, unsetLetter] of FORMS_2A3) {
         false,
         "the letters say outside (the old verdict was allow)",
       );
-      // ORCH REVIEW VERIFY PM CODER = d d d d a ; then the unset role as before
+      // ORCH REVIEW VERIFY PM CODER = d d d d a ; then the unset role (per platform)
       assert.equal(verdictsOf(raw), `dddda${unsetLetter}`, raw);
       for (const role of ["ORCH", "REVIEW", "VERIFY", "PM"]) {
         const r = run2a3(role, raw);
@@ -5661,7 +5669,7 @@ test("(2a3-9) only ORCH REVIEW VERIFY PM, only on Windows: CODER is not resolved
   assert.ok(!JSON.stringify(r).includes(CAUSE_2A3), JSON.stringify(r));
 });
 
-test("(2a3-10) CLI, a real folder (no synthetic drive): the repo's parent holds a folder named like the repo plus a dot; the `\\\\.\\` spelling of a repo file through it is refused for ORCH REVIEW VERIFY PM (exit 2, cause named), not for CODER (exit 0); the ordinary path of the same file is refused for its own reason as before", () => {
+test("(2a3-10) CLI, a real folder (no synthetic drive): the repo's parent holds a folder named like the repo plus a dot; on Windows the `\\\\.\\` spelling of a repo file through it is refused for ORCH REVIEW VERIFY PM (exit 2, cause named), not for CODER (exit 0); elsewhere the cause is never named", () => {
   withSyntheticRepo((dir) => {
     mkdirSync(join(dir, ".harness"), { recursive: true });
     mkdirSync(join(dir, "scripts", "check"), { recursive: true });
