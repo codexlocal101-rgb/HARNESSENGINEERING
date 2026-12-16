@@ -1217,6 +1217,155 @@ describe("resolveForEnforce (slice 2a): budget, safety, untouched shadow", () =>
   });
 });
 
+// ------------------------------------------- HYK-512 slice 2a-3: the trimmed cell
+// In `\\.\` mode a cell that EXISTS under its literal name but that the writer
+// would trim (middle: one trailing dot unless the char before it is a dot; leaf:
+// every trailing dot / space) opens another folder, so resolveForEnforce (and
+// only it) gives such a spelling no known location -- while the literal reading
+// comes back as one more candidate (an old refusal keeps its words). Same fake
+// volume, any OS; every expected value is written by hand.
+const winFs2a3 = (extra = []) =>
+  makeWinFs({
+    files: [
+      { p: "C:\\repo\\src\\a.js", ino: 103n },
+      { p: "C:\\repo\\.harness\\review.md", ino: 100n },
+      { p: "C:\\repo.\\keep", ino: 200n },
+      { p: "C:\\repo..\\keep", ino: 201n },
+      { p: "C:\\repo \\keep", ino: 202n },
+      { p: "C:\\repo. \\keep", ino: 203n },
+      { p: "C:\\repo .\\keep", ino: 204n },
+      { p: "C:\\... \\keep", ino: 205n },
+      ...extra,
+    ],
+    volumes: { [GUID]: "C:" },
+  });
+const CAUSE_2A3 = "noncanonical:existing-trailing-dot-space";
+
+describe("resolveForEnforce (slice 2a-3): a `\\\\.\\` cell that exists and that the writer trims", () => {
+  test("the table (hand-written): which existing cells make a `\\\\.\\` spelling unknown, which do not", () => {
+    const table = [
+      // [spelling, unlocal]
+      ["\\\\.\\C:\\repo.\\src\\a.js", CAUSE_2A3], // one dot: the writer drops it
+      ["\\\\.\\C:\\repo .\\src\\a.js", CAUSE_2A3], // space dot: the writer drops the dot
+      ["\\\\.\\C:\\repo..\\src\\a.js", null], // two dots: kept
+      ["\\\\.\\C:\\repo \\src\\a.js", null], // a middle space: kept
+      ["\\\\.\\C:\\repo. \\src\\a.js", null], // dot space: kept
+      ["\\\\.\\C:\\... \\src\\a.js", null], // three dots + space: kept
+      ["\\\\.\\C:\\repo\\src\\a.js", null], // nothing to trim
+      ["\\\\.\\UNC\\localhost\\C$\\repo.\\src\\a.js", CAUSE_2A3],
+      [`\\\\.\\Volume{${GUID}}\\repo.\\src\\a.js`, CAUSE_2A3],
+      ["\\\\?\\C:\\repo.\\src\\a.js", null], // literal prefix: nothing is trimmed
+      ["C:\\repo.\\src\\a.js", null], // plain: Node opens the name as written
+      ["\\??\\C:\\repo.\\src\\a.js", null], // NT prefix: nothing is trimmed
+    ];
+    for (const [raw, want] of table) {
+      const { r } = resolve(raw, winFs2a3());
+      assert.equal(r.unlocal, want, raw);
+    }
+  });
+
+  test("a leaf that exists and that the writer trims (`a.js.`, `a.js `): the same answer; a leaf that is not trimmed (`a.js`) is not", () => {
+    const fs = winFs2a3([
+      { p: "C:\\repo\\src\\b.js.", ino: 300n },
+      { p: "C:\\repo\\src\\c.js ", ino: 301n },
+    ]);
+    assert.equal(
+      resolve("\\\\.\\C:\\repo\\src\\b.js.", fs).r.unlocal,
+      CAUSE_2A3,
+    );
+    assert.equal(
+      resolve("\\\\.\\C:\\repo\\src\\c.js ", fs).r.unlocal,
+      CAUSE_2A3,
+    );
+    assert.equal(resolve("\\\\.\\C:\\repo\\src\\a.js", fs).r.unlocal, null);
+  });
+
+  test("the literal reading comes back as one more candidate: a trimmed cell INSIDE the repo is still listed as inside (rule A keeps its words), one outside the repo lists nothing", () => {
+    const fs = winFs2a3([{ p: "C:\\repo\\src.\\x.js", ino: 302n }]);
+    const inside = resolve("\\\\.\\C:\\repo\\src.\\x.js", fs).r;
+    assert.equal(inside.unlocal, CAUSE_2A3);
+    assert.deepEqual(inside.inside, [{ relative: "src./x.js", why: "inside" }]);
+    assert.equal(inside.anyLocal, true);
+    const outside = resolve("\\\\.\\C:\\repo.\\src\\a.js", winFs2a3()).r;
+    assert.equal(outside.unlocal, CAUSE_2A3);
+    assert.deepEqual(outside.inside, []);
+    assert.equal(outside.anyLocal, true);
+  });
+});
+
+describe("resolveForEnforce (slice 2a-3): a cell that is not there, the steps taken, the other readers", () => {
+  test("a cell that does NOT exist is still cleaned and read once more, exactly as before (the repo's `repo.` that is not there resolves to the repo and is listed inside)", () => {
+    const fs = makeWinFs({
+      files: [{ p: "C:\\repo\\src\\a.js", ino: 103n }],
+    });
+    const { r } = resolve("\\\\.\\C:\\repo.\\src\\a.js", fs);
+    assert.equal(r.unlocal, null);
+    assert.deepEqual(r.inside, [{ relative: "src/a.js", why: "inside" }]);
+  });
+
+  test("not one extra file-system step for a spelling the new rule does not touch, and a flagged one adds exactly the walk of its literal reading", () => {
+    const plain = resolve("\\\\.\\C:\\repo\\src\\a.js", winFs2a3());
+    // stat + realpath of the file (2), the real root (1), the protected-file probes (6)
+    assert.equal(plain.fs.calls.length, 9, plain.fs.calls.join(" | "));
+    const flagged = resolve("\\\\.\\C:\\repo.\\src\\a.js", winFs2a3());
+    // plain reading: 3 stats down to `repo.` + realpath = 4 (then it is flagged);
+    // literal reading: the same 4, then the real root once (the literal candidate
+    // is a local one: it is placed against the repo)
+    assert.deepEqual(flagged.fs.calls, [
+      "C:\\repo.\\src\\a.js",
+      "C:\\repo.\\src",
+      "C:\\repo.",
+      "real:C:\\repo.",
+      "C:\\repo.\\src\\a.js",
+      "C:\\repo.\\src",
+      "C:\\repo.",
+      "real:C:\\repo.",
+      "real:C:/repo",
+    ]);
+    const remote = resolve(
+      "\\\\.\\UNC\\fileserver\\share\\repo.\\x",
+      winFs2a3(),
+    );
+    assert.deepEqual(remote.fs.calls, []);
+  });
+
+  test("the other readers of this module are untouched: resolveWriteTarget and judgeShadow answer the flagged spelling exactly as before (a local candidate outside the repo, verdict allow), and a posix platform does not read it as a trimmed cell", () => {
+    const raw = "\\\\.\\C:\\repo.\\src\\a.js";
+    const t = resolveWriteTarget(raw, {
+      root: ROOT,
+      platform: "win32",
+      statFn: winFs2a3().statFn,
+      realpathFn: winFs2a3().realpathFn,
+    });
+    assert.equal(t.candidates.length, 1);
+    assert.equal(t.candidates[0].kind, "local");
+    assert.equal(t.candidates[0].inside, false);
+    assert.equal(t.candidates[0].canonical, "C:\\repo.\\src\\a.js");
+    assert.equal("stripped" in t.candidates[0], false);
+    const fs = winFs2a3();
+    const j = judgeShadow({
+      guard: "role",
+      role: "ORCH",
+      rawPath: raw,
+      root: ROOT,
+      decide: decideFor(ROOT),
+      platform: "win32",
+      statFn: fs.statFn,
+      realpathFn: fs.realpathFn,
+    });
+    assert.equal(j.verdict, "allow");
+    assert.equal(j.reason, "outside");
+    assert.equal(j.kind, "local");
+    const px = resolveForEnforce(raw, {
+      root: "/repo",
+      platform: "linux",
+      statFn: makePosixFs([{ p: "/repo/x" }]).statFn,
+      realpathFn: makePosixFs([{ p: "/repo/x" }]).realpathFn,
+    });
+    assert.notEqual(px.unlocal, CAUSE_2A3);
+  });
+});
+
 // ------------------------------------------------- 1620 3-1 purity of the module
 test("the module exposes no path that writes except the guarded recorder", async () => {
   const mod = await import("./path-identity.mjs");

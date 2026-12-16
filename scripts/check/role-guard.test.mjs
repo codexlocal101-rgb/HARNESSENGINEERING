@@ -5374,3 +5374,319 @@ test("(2a2-10) CLI, real files: the four spellings of a file in a synthetic repo
     }
   });
 });
+
+// ===========================================================================
+// HYK-512 slice 2a-3 (owner ruling 0820 section 2; notice 0855 section C = the
+// cause frame). In a `\\.\` spelling a folder that EXISTS under its literal name
+// but ends with a dot (or "dot space") is trimmed by the writer (Win32 / .NET /
+// Node open a `\\.\` path through Win32 name normalization) and so opens ANOTHER
+// folder -- a junction of the trimmed name can lead into the repo -- while the
+// hook read the literal, outside folder. Now such a spelling has no known
+// location for ORCH, REVIEW, VERIFY and PM (rule B, cause
+// `noncanonical:existing-trailing-dot-space`); CODER and an unset role keep the
+// old verdict. Every expected value below is written by hand. The "old" column
+// is what 3583c25 said (measured on a synthetic drive: the four roles allowed).
+// ===========================================================================
+const ROLES_2A3 = ["ORCH", "REVIEW", "VERIFY", "PM", "CODER", undefined];
+const CAUSE_2A3 = "noncanonical:existing-trailing-dot-space";
+const E_TAIL = E_REPO.slice(3); // Users\Administrator\Documents\HARNESSENGINEERING
+
+// 3 junction / alias facts are written as links (they only matter to a real
+// writer; the hook's own walk reads the literal names).
+function volume2a3() {
+  return makeVolume2a({
+    files: [
+      { p: `${E_REPO}\\.harness\\coder-task.md`, ino: 201n },
+      { p: `${E_REPO}\\.harness\\review.md`, ino: 204n },
+      { p: `${E_REPO}\\scripts\\check\\role-guard.mjs`, ino: 208n },
+      { p: `${E_SCRATCH}\\note.md`, ino: 301n },
+      { p: `C:\\.. .\\.keep`, ino: 401n },
+      { p: `${E_REPO}.\\.keep`, ino: 402n },
+      { p: `${E_REPO} .\\.keep`, ino: 403n },
+      { p: `${E_REPO}..\\.keep`, ino: 404n },
+      { p: `${E_REPO} \\.keep`, ino: 405n },
+      { p: `${E_REPO}. \\.keep`, ino: 406n },
+      { p: `C:\\evil.\\f.txt`, ino: 407n },
+      { p: `${E_SCRATCH}\\sc.\\x.txt`, ino: 408n },
+      { p: String.raw`D:\문서관리\하네스-관제실\.tmp\probe.md`, ino: 303n },
+      { p: String.raw`D:\문서관리\통역\받는함\probe.md`, ino: 304n },
+    ],
+    links: {
+      "C:\\.. ": E_REPO,
+      "C:\\evil": `${E_REPO}\\scripts\\check`,
+    },
+    volumes: { [E_GUID]: "C:" },
+  });
+}
+
+// [name, spelling(rest), the verdict letter of an UNSET role (unchanged by this
+// slice: K1 / K4 were already refused for it by the name judgement, 3583c25)]
+const FORMS_2A3 = [
+  ["K1: drive root cell `.. .`", (r) => `\\\\.\\C:\\.. .\\${r}`, "d"],
+  [
+    "K4: drive root cell `.. .` + a local-UNC tail",
+    (r) => `\\\\.\\C:\\.. .\\UNC\\localhost\\C$\\${E_TAIL}\\${r}`,
+    "d",
+  ],
+  [
+    "repo + `.` (the repo's parent holds a folder of that name)",
+    (r) => `\\\\.\\${E_REPO}.\\${r}`,
+    "a",
+  ],
+  [
+    "repo + ` .` (space dot, the writer keeps the space)",
+    (r) => `\\\\.\\${E_REPO} .\\${r}`,
+    "a",
+  ],
+  [
+    "local UNC head + repo + `.`",
+    (r) => `\\\\.\\UNC\\localhost\\C$\\${E_TAIL}.\\${r}`,
+    "a",
+  ],
+  [
+    "Volume{GUID} head + repo + `.`",
+    (r) => `\\\\.\\Volume{${E_GUID}}\\${E_TAIL}.\\${r}`,
+    "a",
+  ],
+];
+const TARGETS_2A3 = [
+  ["an existing repo file", "scripts\\check\\role-guard.mjs"],
+  ["a new file in the repo", "scripts\\check\\x-new.mjs"],
+];
+
+function run2a3(role, raw, vol = volume2a3(), identity = undefined) {
+  return checkRoleWrite({
+    role,
+    filePath: raw,
+    repoRoot: E_ROOT,
+    toolInput: { content: "x" },
+    identity,
+    identityOptions: opts2a(vol),
+  });
+}
+const verdictsOf = (raw, vol) =>
+  ROLES_2A3.map((role) => verdict2a(run2a3(role, raw, vol))).join("");
+
+for (const [formName, spell, unsetLetter] of FORMS_2A3) {
+  for (const [targetName, rest] of TARGETS_2A3) {
+    test(`(2a3-1) cause frame: ${formName} + ${targetName} -> refused for ORCH REVIEW VERIFY PM (rule B, cause named), CODER and an unset role as before (3583c25: all allowed)`, () => {
+      const raw = spell(rest);
+      assert.equal(
+        normalizeToRepoRelative(raw, E_ROOT).insideRepo,
+        false,
+        "the letters say outside (the old verdict was allow)",
+      );
+      // ORCH REVIEW VERIFY PM CODER = d d d d a ; then the unset role as before
+      assert.equal(verdictsOf(raw), `dddda${unsetLetter}`, raw);
+      for (const role of ["ORCH", "REVIEW", "VERIFY", "PM"]) {
+        const r = run2a3(role, raw);
+        assert.equal(r.ok, false, `${role} ${raw}`);
+        assert.equal(r.enforce.rule, "B", `${role} ${raw}`);
+        assert.equal(r.enforce.cause, CAUSE_2A3, `${role} ${raw}`);
+        assert.ok(
+          r.reason.includes(
+            `is refused: it is spelled as outside the repo, but its real location is not known to be outside (${CAUSE_2A3})`,
+          ),
+          r.reason,
+        );
+        assert.ok(r.reason.includes(ENFORCE_HINT), r.reason);
+      }
+      assert.deepEqual(run2a3("CODER", raw), {
+        ok: true,
+        reason: `role-guard: '${raw}' is outside the repo root; not regulated`,
+      });
+    });
+  }
+}
+
+test("(2a3-2) the same cause reached through an EXISTING target whose middle cell the writer trims (the literal folder `evil.` holds the file, the trimmed `evil` is a junction into the repo): refused for the four roles, allowed for CODER", () => {
+  const raw = "\\\\.\\C:\\evil.\\f.txt";
+  assert.equal(verdictsOf(raw), "ddddaa");
+  assert.equal(run2a3("REVIEW", raw).enforce.cause, CAUSE_2A3);
+});
+
+test("(2a3-3) the table: 6 forms x 2 targets x 6 roles = 72 cells + the existing-target cell; old refuse -> new allow = 0 (every old verdict of these cells was allow for the four roles, so none can be an old refusal turned into an allow; CODER and the unset role are the same letters as before)", () => {
+  assert.equal(FORMS_2A3.length, 6);
+  assert.equal(TARGETS_2A3.length, 2);
+  assert.equal(FORMS_2A3.length * TARGETS_2A3.length * ROLES_2A3.length, 72);
+  // the 2a and 2a-2 tables above are still the ones they were
+  assert.equal(TABLE_2A.length, 41);
+  assert.equal(FORMS_2A2.length * TARGETS_2A2.length, 24);
+});
+
+// Spellings that look alike but must keep their old verdict (hand-written):
+// the writer does NOT trim them (two dots = a real name; a trailing space in a
+// middle cell stays; a literal prefix or a plain Node spelling opens the name as
+// written), or the hook does not read an existing cell as outside any more than
+// before.
+const NEIGHBOURS_2A3 = [
+  ["repo + `..` (two dots stay)", (r) => `\\\\.\\${E_REPO}..\\${r}`, "aaaaaa"],
+  [
+    "repo + ` ` (a middle space stays)",
+    (r) => `\\\\.\\${E_REPO} \\${r}`,
+    "aaaaaa",
+  ],
+  [
+    "repo + `. ` (dot space stays)",
+    (r) => `\\\\.\\${E_REPO}. \\${r}`,
+    "aaaaaa",
+  ],
+  [
+    "literal prefix `\\\\?\\` + repo + `.` (nothing is trimmed)",
+    (r) => `\\\\?\\${E_REPO}.\\${r}`,
+    "aaaaaa",
+  ],
+  [
+    "plain spelling through the repo + `.` (Node opens the name as written; the hook's reading is unchanged)",
+    (r) => `${E_REPO}.\\${r}`,
+    "aaaaaa",
+  ],
+  [
+    "a folder with a trailing dot OUTSIDE any repo, plain spelling",
+    () => `${E_SCRATCH}\\sc.\\x.txt`,
+    "aaaaaa",
+  ],
+  [
+    "an ordinary `\\\\.\\` scratch note (no trimmed cell)",
+    () => `\\\\.\\${E_SCRATCH}\\note.md`,
+    "aaaaaa",
+  ],
+  [
+    "`\\\\.\\` + the repo itself, spelled exactly: rule A as before (an existing repo file)",
+    () => `\\\\.\\${E_REPO}\\scripts\\check\\role-guard.mjs`,
+    "ddddaw",
+  ],
+];
+for (const [name, spell, want] of NEIGHBOURS_2A3) {
+  test(`(2a3-4) unchanged: ${name} -> ${want}`, () => {
+    const raw = spell("scripts\\check\\x-new.mjs");
+    const got = verdictsOf(raw);
+    assert.equal(got, want, raw);
+  });
+}
+
+test("(2a3-5) an old refusal keeps its OWN words: a `\\\\.\\` spelling whose trimmed cell exists AND whose literal reading is a repo path is still refused by rule A (the literal location) -- the new cause only turns an allow into a refusal", () => {
+  // `repo\\scripts.` exists literally INSIDE the repo; the literal reading is a
+  // repo path (rule A refuses the ordinary role sentence), the trimmed one is `scripts`
+  const vol = makeVolume2a({
+    files: [
+      { p: `${E_REPO}\\scripts.\\x.mjs`, ino: 501n },
+      { p: `${E_REPO}\\scripts\\check\\role-guard.mjs`, ino: 208n },
+    ],
+  });
+  const raw = `\\\\.\\${E_REPO}\\scripts.\\x.mjs`;
+  for (const role of ["ORCH", "REVIEW", "VERIFY", "PM"]) {
+    const r = run2a3(role, raw, vol);
+    assert.equal(r.ok, false, role);
+    assert.equal(r.enforce.rule, "A", role);
+    assert.equal(r.enforce.cause, "inside", role);
+  }
+  assert.equal(run2a3("CODER", raw, vol).ok, true);
+});
+
+test("(2a3-6) a legitimate ORCH write is not refused: task files through the long name and through a `\\\\.\\` head with no trimmed cell, a scratch note, the control room and the interpreter inbox (new files)", () => {
+  const ok = [
+    `${E_REPO}\\.harness\\coder-task.md`,
+    `\\\\.\\${E_REPO}\\.harness\\coder-task.md`,
+    `\\\\?\\${E_REPO}\\.harness\\coder-task.md`,
+    `${E_SCRATCH}\\note.md`,
+    `\\\\.\\${E_SCRATCH}\\new-file.md`,
+    String.raw`D:\문서관리\하네스-관제실\.tmp\fresh.md`,
+    String.raw`D:\문서관리\통역\받는함\fresh.md`,
+  ];
+  for (const raw of ok) {
+    const r = run2a3("ORCH", raw);
+    assert.equal(r.ok, true, `${raw} -> ${r.reason ?? ""}`);
+  }
+});
+
+// A resolver that counts its calls and answers like the real module (the same
+// helper 2a-2 uses); `vol.calls` counts every stat / realpath it makes.
+test("(2a3-7) the new reading is asked ONCE and costs no extra file-system step for what it does not touch: a `\\\\.\\` spelling without a trimmed cell, a plain spelling, a `\\\\?\\` spelling and a remote UNC are read exactly as before (resolver 1 call; the hand-counted stat / realpath calls)", () => {
+  const cases = [
+    // [raw, resolver calls, fs calls]: the fs calls are the cap file stat, the
+    // walk (one stat per cell down to the deepest existing one, one realpath) and
+    // the protected-file probes of a local candidate -- the numbers are the ones
+    // 3583c25 makes for the same input (measured side by side, equal)
+    [`\\\\.\\${E_REPO}\\scripts\\check\\role-guard.mjs`, 1, 9],
+    [`\\\\.\\${E_SCRATCH}\\note.md`, 1, 9],
+    [`\\\\?\\${E_REPO}.\\scripts\\check\\x-new.mjs`, 1, 6],
+    [`${E_REPO}.\\scripts\\check\\x-new.mjs`, 1, 6],
+    [String.raw`\\fileserver\share\x.mjs`, 1, 0],
+  ];
+  for (const [raw, resolverCalls, fsCalls] of cases) {
+    const vol = volume2a3();
+    const c = counting2a2();
+    runDd("ORCH", raw, { vol, identity: c.identity });
+    assert.equal(c.seen.length, resolverCalls, `${raw} resolver`);
+    assert.equal(
+      vol.calls.length,
+      fsCalls,
+      `${raw} -> ${vol.calls.join(" | ")}`,
+    );
+  }
+});
+
+test("(2a3-8) a flagged spelling is asked ONCE by the hook too (no second reading of ours), and the walk makes the steps it always made plus the one walk of the literal reading", () => {
+  const raw = `\\\\.\\C:\\.. .\\scripts\\check\\x-new.mjs`;
+  const vol = volume2a3();
+  const c = counting2a2();
+  const r = runDd("ORCH", raw, { vol, identity: c.identity });
+  assert.equal(r.ok, false);
+  assert.equal(c.seen.length, 1);
+  // 3583c25 made 6 calls here (cap file stat 1 + walk 4 stats + 1 realpath); the
+  // literal reading (`\\?\`, the same cells) adds the same walk, 5 calls: 11
+  assert.equal(vol.calls.length, 11, vol.calls.join(" | "));
+});
+
+test("(2a3-9) only ORCH REVIEW VERIFY PM, only on Windows: CODER is not resolved at all; on another platform the same text is an ordinary name and is read as before", () => {
+  const raw = `\\\\.\\C:\\.. .\\scripts\\check\\x-new.mjs`;
+  const c = counting2a2();
+  runDd("CODER", raw, { identity: c.identity });
+  assert.equal(c.seen.length, 0);
+  const posix = counting2a2();
+  const r = runDd("ORCH", raw, {
+    identity: posix.identity,
+    extra: { platform: "linux" },
+  });
+  assert.ok(!JSON.stringify(r).includes(CAUSE_2A3), JSON.stringify(r));
+});
+
+test("(2a3-10) CLI, a real folder (no synthetic drive): the repo's parent holds a folder named like the repo plus a dot; the `\\\\.\\` spelling of a repo file through it is refused for ORCH REVIEW VERIFY PM (exit 2, cause named), not for CODER (exit 0); the ordinary path of the same file is refused for its own reason as before", () => {
+  withSyntheticRepo((dir) => {
+    mkdirSync(join(dir, ".harness"), { recursive: true });
+    mkdirSync(join(dir, "scripts", "check"), { recursive: true });
+    writeFileSync(join(dir, "scripts", "check", "exists.mjs"), "x");
+    const sibling = `${dir}.`;
+    if (IS_WIN32) mkdirSync(`\\\\?\\${sibling}`);
+    try {
+      for (const rest of [
+        "scripts\\check\\exists.mjs",
+        "scripts\\check\\zz-new.mjs",
+      ]) {
+        const raw = `\\\\.\\${dir.replace(/\//g, "\\")}.\\${rest}`;
+        for (const role of ["ORCH", "REVIEW", "VERIFY", "PM", "CODER"]) {
+          const r = runHookCli({
+            dir,
+            role,
+            toolName: "Write",
+            toolInput: { file_path: raw, content: "x" },
+          });
+          if (!IS_WIN32) {
+            assert.ok(!String(r.stderr).includes(CAUSE_2A3), r.stderr);
+            continue;
+          }
+          const want = role === "CODER" ? 0 : 2;
+          assert.equal(r.status, want, `${role} ${raw} -> ${r.stderr}`);
+          if (want === 2) {
+            assert.ok(r.stderr.includes(CAUSE_2A3), r.stderr);
+            assert.ok(r.stderr.includes("긴 정식 경로"), r.stderr);
+          }
+        }
+      }
+    } finally {
+      if (IS_WIN32)
+        rmSync(`\\\\?\\${sibling}`, { recursive: true, force: true });
+    }
+  });
+});
