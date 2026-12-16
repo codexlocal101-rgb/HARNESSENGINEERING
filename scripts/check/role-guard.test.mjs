@@ -5391,6 +5391,20 @@ const ROLES_2A3 = ["ORCH", "REVIEW", "VERIFY", "PM", "CODER", undefined];
 const CAUSE_2A3 = "noncanonical:existing-trailing-dot-space";
 const E_TAIL = E_REPO.slice(3); // Users\Administrator\Documents\HARNESSENGINEERING
 
+// the repo itself spelled with the `\\.\` head, then `rest`
+const spellRepoDev2a3 = (rest) => `\\\\.\\${E_REPO}\\${rest}`;
+
+// a folder INSIDE the repo whose own name ends with a dot (`scripts.`), next to the
+// real `scripts` -- the literal reading is a repo path, the trimmed one another
+function volumeInsideDot2a3() {
+  return makeVolume2a({
+    files: [
+      { p: `${E_REPO}\\scripts.\\x.mjs`, ino: 501n },
+      { p: `${E_REPO}\\scripts\\check\\role-guard.mjs`, ino: 208n },
+    ],
+  });
+}
+
 // 3 junction / alias facts are written as links (they only matter to a real
 // writer; the hook's own walk reads the literal names).
 function volume2a3() {
@@ -5568,13 +5582,8 @@ for (const [name, spell, want] of NEIGHBOURS_2A3) {
 test("(2a3-5) an old refusal keeps its OWN words: a `\\\\.\\` spelling whose trimmed cell exists AND whose literal reading is a repo path is still refused by rule A (the literal location) -- the new cause only turns an allow into a refusal", () => {
   // `repo\\scripts.` exists literally INSIDE the repo; the literal reading is a
   // repo path (rule A refuses the ordinary role sentence), the trimmed one is `scripts`
-  const vol = makeVolume2a({
-    files: [
-      { p: `${E_REPO}\\scripts.\\x.mjs`, ino: 501n },
-      { p: `${E_REPO}\\scripts\\check\\role-guard.mjs`, ino: 208n },
-    ],
-  });
-  const raw = `\\\\.\\${E_REPO}\\scripts.\\x.mjs`;
+  const vol = volumeInsideDot2a3();
+  const raw = spellRepoDev2a3("scripts.\\x.mjs");
   for (const role of ["ORCH", "REVIEW", "VERIFY", "PM"]) {
     const r = run2a3(role, raw, vol);
     assert.equal(r.ok, false, role);
