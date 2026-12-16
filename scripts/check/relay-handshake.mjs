@@ -5302,22 +5302,10 @@ const BLOCKED_REJECT_STREAK_FAILURE_FILE =
 const BLOCKED_REJECT_STREAK_FAILURE_MAX_LINES = 200;
 const BLOCKED_REJECT_STREAK_FAILURE_MAX_REASON = 160;
 
-// 사유 = 오류 종류(name · code) + 메시지의 «경로 앞토막» 만. 메시지는 첫 따옴표 ·
-// 사선 · 역사선 · 드라이브 글자 앞에서 자른다(경로 글자 0) -- 160자 상한.
-function blockedRejectStreakFailureReason({ reasonCode, error }) {
-  if (error === undefined) return `failed ${reasonCode ?? "UNKNOWN"}`;
-  const kind = [error?.name, error?.code]
-    .filter((part) => typeof part === "string" && part.length > 0)
-    .join(" ");
-  const message = String(error?.message ?? "")
-    .split(/['"`/\\]|(?:^|\s)[A-Za-z]:/)[0]
-    .replace(/\s+/g, " ")
-    .trim();
-  return `threw ${kind || "Error"}${message ? `: ${message}` : ""}`;
-}
-
 // 본체 원장과 «같은 폴더»(ledgerPath 의 dirname)에 덧붙인다 -- 폴더를 만들어 내지
 // 않는다(없으면 쓰기 실패 = 삼킴). 이미 200줄 이상이면 조용히 안 쓴다.
+// 사유 = 기록기가 돌려준 사유 낱말(reasonCode) 또는 던진 오류의 종류(name · code)
+// 뿐이다 -- 오류 메시지는 경로가 섞이므로 «일부러» 담지 않는다(경로 글자 0 · 160자 상한).
 function appendBlockedRejectStreakFailureLine({
   ledgerPath,
   role,
@@ -5328,23 +5316,25 @@ function appendBlockedRejectStreakFailureLine({
 }) {
   try {
     const file = join(dirname(ledgerPath), BLOCKED_REJECT_STREAK_FAILURE_FILE);
-    let existing = "";
     if (existsSync(file)) {
-      existing = readFileSync(file, "utf8");
-      const lineCount = existing.split("\n").filter((l) => l !== "").length;
+      const text = readFileSync(file, "utf8");
+      const lineCount = text.split("\n").filter((l) => l !== "").length;
       if (lineCount >= BLOCKED_REJECT_STREAK_FAILURE_MAX_LINES) return;
     }
+    const kind = [error?.name, error?.code]
+      .filter((part) => typeof part === "string" && part.length > 0)
+      .join(" ");
+    const reason =
+      error === undefined
+        ? `failed ${reasonCode ?? "UNKNOWN"}`
+        : `threw ${kind || "Error"}`;
     const row = {
       at: new Date(now).toISOString(),
       role,
       task_id: reviewTaskId,
-      reason: blockedRejectStreakFailureReason({ reasonCode, error }).slice(
-        0,
-        BLOCKED_REJECT_STREAK_FAILURE_MAX_REASON,
-      ),
+      reason: reason.slice(0, BLOCKED_REJECT_STREAK_FAILURE_MAX_REASON),
     };
-    const lead = existing !== "" && !existing.endsWith("\n") ? "\n" : "";
-    appendFileSync(file, `${lead}${JSON.stringify(row)}\n`, "utf8");
+    appendFileSync(file, `${JSON.stringify(row)}\n`, "utf8");
   } catch {
     // best-effort: 실패 한 줄을 못 남겨도 정지 종결은 그대로 끝난다(HYK-516).
   }
