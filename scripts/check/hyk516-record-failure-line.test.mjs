@@ -379,6 +379,26 @@ test("ⓐ 사유가 길거나 경로를 담은 오류 메시지여도 reason 은
   assertNoPathText(reason, [...failing.leakTokens, longName]);
 });
 
+// HYK-516 P2-1 (판정 2026-12-16 2020 §2 ㄴ): «던짐» 갈래의 reason 은 오류의 «종류»
+// (name · 있으면 code)만 담는다 -- 원문 오류 메시지가 다시 붙으면 빨강이 된다.
+// 이 입력(history 가 순회 불가)의 TypeError 는 code 가 없으므로 기대값은 정확히
+// `threw TypeError` 다(손으로 적은 값 · 플랫폼 갈래 무관). 일반 꼴은 `threw <name>`
+// 또는 `threw <name> <대문자 code>` -- 그 뒤에 다른 글자가 붙으면 안 된다.
+test("ⓐ HYK-516 P2-1 던짐 갈래의 reason 은 정확히 `threw <name>`(또는 `threw <name> <code>`) 꼴 -> 원문 오류 메시지가 붙지 않는다", () => {
+  const failing = runRound({
+    verdicts: ["rejected"],
+    seedLedgerText: THROWING_LEDGER,
+  });
+  assert.equal(failing.failure.lines.length, 1, "정확히 1줄");
+  const { reason } = failing.failure.lines[0];
+  assert.equal(reason, "threw TypeError", `던짐 사유 정확 꼴: ${reason}`);
+  assert.match(
+    reason,
+    /^threw [A-Za-z][A-Za-z0-9_]*( [A-Z][A-Z0-9_]*)?$/,
+    `이름(· 코드) 뒤에 다른 글자 0: ${reason}`,
+  );
+});
+
 // ── ⓑ 완료 조건 2: 시도하지 않은 갈래 · 성공 갈래는 실패 파일 0 ─────────────
 const NO_ATTEMPT_VERDICTS = [
   ["approved", ["approved"]],
