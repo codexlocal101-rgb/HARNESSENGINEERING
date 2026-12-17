@@ -1232,3 +1232,113 @@ test("(2c-cli-letters) the real hook: the plain spelling of the task file (watch
     assert.equal(r.stderr, `${oldBlockA("harness-task", p)}\n`);
   });
 });
+
+// ---------------------------------------------------------------------------
+// HYK-512 2c repair round 2 (review round 1, P1): the SECOND (dot-dot) reading was
+// not pinned by any cell. Two cells, written the way role-guard 2a-2 pins the same
+// two branches ((2a2-6), (2a2-8)); they use the injected platform / volume /
+// resolver of the cells above, so they run the same on every OS, with no real
+// clock, no real disk and no real drive.
+// ---------------------------------------------------------------------------
+test("(2c-dotdot-unknown) the second (dot-dot) reading cannot place the folded text -> the location is unknown: another PC (never asked), a drive that is not there -> signature A BLOCK (the hook's exit 2) and no signature PASS (exit 0), words say unknown-location:dot-dot:<why> -- never SKIP as a known place", () => {
+  const rows = [
+    [
+      "another PC",
+      String.raw`\\.\UNC\localhost\C$\..\..\fileserver\share\x.md`,
+      "dot-dot:remote:unc-remote",
+    ],
+    [
+      "a drive that is not there",
+      String.raw`\\.\UNC\localhost\C$\..\..\localhost\Q$\data\y.md`,
+      "dot-dot:unresolvable:ENOENT",
+    ],
+  ];
+  for (const [name, spelling, cause] of rows) {
+    const words = wordsUnknown(spelling, cause);
+    const vol = volume2c();
+    const a = check2c(spelling, A_TEXT, { volume: vol }).r;
+    assert.equal(a.status, "BLOCK", name);
+    assert.equal(a.ok, false, name);
+    assert.equal(a.signature, "A", name);
+    assert.equal(
+      a.reason,
+      `${oldBlockA("unknown-location", spelling)}${words}`,
+      name,
+    );
+    assert.ok(a.reason.includes("unknown-location:dot-dot:"), a.reason);
+    const none = check2c(spelling, NONE_TEXT, { volume: vol }).r;
+    assert.equal(none.status, "PASS", name);
+    assert.equal(none.ok, true, name);
+    assert.equal(
+      none.reason,
+      `${oldPass("unknown-location", spelling)}${words}`,
+      name,
+    );
+    assert.ok(
+      vol.calls.every((c) => !/[\\/]{2}fileserver/i.test(c)),
+      `${name}: a remote host is never asked: ${vol.calls.join(" | ")}`,
+    );
+  }
+});
+
+test("(2c-dotdot-budget) the second (dot-dot) reading is handed the budget that is LEFT (200 minus what the first reading used; a third reading, 200 minus both), and one that runs out of time is an unknown location (timeout) -> content check (A BLOCK, none PASS)", () => {
+  const answer = (ms, timedOut = false) => ({
+    inside: [],
+    outside: [],
+    anyLocal: true,
+    unlocal: null,
+    timedOut,
+    ms,
+  });
+  // a fresh stand-in resolver per check (it answers from `answers`, in order)
+  const run = (spelling, answers) => {
+    const once = (content) => {
+      const seen = [];
+      const budgets = [];
+      const identity = {
+        resolveForEnforce(raw, o) {
+          seen.push(raw);
+          budgets.push(o.budgetMs);
+          return answers[seen.length - 1];
+        },
+      };
+      const extra = { identity, identityOptions: { budgetMs: 200 } };
+      return { seen, budgets, r: check2c(spelling, content, extra).r };
+    };
+    const first = once(A_TEXT);
+    return {
+      seen: first.seen,
+      budgets: first.budgets,
+      a: first.r,
+      none: once(NONE_TEXT).r,
+    };
+  };
+  const spelling = String.raw`\\.\UNC\localhost\C$\..\..\localhost\C$\work\repo\x.md`;
+  const folded = String.raw`\\.\UNC\localhost\C$\work\repo\x.md`;
+  const words = wordsUnknown(spelling, "timeout");
+  // one folded text: the first reading used 150 ms, the second is handed 200 - 150
+  const one = run(spelling, [answer(150), answer(60, true)]);
+  assert.deepEqual(one.seen.slice(0, 2), [spelling, folded]);
+  assert.deepEqual(one.budgets.slice(0, 2), [200, 50]);
+  assert.equal(one.a.status, "BLOCK");
+  assert.equal(one.a.signature, "A");
+  assert.equal(
+    one.a.reason,
+    `${oldBlockA("unknown-location", spelling)}${words}`,
+  );
+  assert.equal(one.none.status, "PASS");
+  assert.equal(
+    one.none.reason,
+    `${oldPass("unknown-location", spelling)}${words}`,
+  );
+  // two folded texts (the spelling as received, and with its trailing space cut):
+  // what the second reading used is taken off before the third one
+  const spaced = `${spelling} `;
+  const two = run(spaced, [answer(150), answer(30), answer(40, true)]);
+  assert.deepEqual(two.budgets.slice(0, 3), [200, 50, 20]);
+  assert.equal(two.a.status, "BLOCK");
+  assert.equal(
+    two.a.reason,
+    `${oldBlockA("unknown-location", spaced)}${wordsUnknown(spaced, "timeout")}`,
+  );
+});
