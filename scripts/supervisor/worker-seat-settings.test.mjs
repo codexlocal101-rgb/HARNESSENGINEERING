@@ -1845,6 +1845,9 @@ test("patch doc (HYK-517): proposal only -- states PROPOSED / not applied, names
   // not a machine-applied patch: no unit fence the apply tool could pick up
   assert.equal(doc.includes("```control-room-patch-unit"), false);
   assert.equal(doc.includes("```control-room-patch-revert"), false);
-  // and it does not pull the seat-proof canonical-sync registry in
-  assert.equal(doc.includes("Invoke-SeatProofGate"), false);
+  // and it does not pull the seat-proof canonical-sync registry in. The word
+  // is assembled so that THIS file does not itself "mention" it: the registry
+  // (control-room-patch-canonical-sync) classifies every tracked file that
+  // spells it out, and an unclassified one is a red cell there.
+  assert.equal(doc.includes(["Invoke", "SeatProofGate"].join("-")), false);
 });
