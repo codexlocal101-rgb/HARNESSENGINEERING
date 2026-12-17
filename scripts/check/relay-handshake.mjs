@@ -5292,13 +5292,63 @@ function runCompletionSideEffects({
 // isInsideGitWorktree · mainRepoRoot)을 «조용히» 조립한다. 성공했을 때만 한 줄을
 // 찍고(정상 갈래와 같은 console.log), 실패·격리 아님·던짐은 전부 삼킨다.
 // 새 import 0(위 부품은 이미 이 파일에 있다).
+// HYK-516 (판정 2026-12-16 1720 §1): 위 «삼킴» 에 흔적 한 줄만 더한다 -- 기록을
+// «시도했는데» 성공이 아니거나(attempted 참 · ok 거짓) 기록기가 던졌을 때만 본체
+// `.harness/reject-streak-record-failures.jsonl` 에 JSON 한 줄을 덧붙인다. 성공 ·
+// 시도 안 함(REVIEW 계열 아님 · rejected 1줄 아님 · 격리 아님)은 파일에 닿지 않는다.
+// 정지 종결의 종료 코드 · stdout · stderr 는 그대로다(그 줄 쓰기도 전부 삼킨다).
+const BLOCKED_REJECT_STREAK_FAILURE_FILE =
+  "reject-streak-record-failures.jsonl";
+const BLOCKED_REJECT_STREAK_FAILURE_MAX_LINES = 200;
+const BLOCKED_REJECT_STREAK_FAILURE_MAX_REASON = 160;
+
+// 본체 원장과 «같은 폴더»(ledgerPath 의 dirname)에 덧붙인다 -- 폴더를 만들어 내지
+// 않는다(없으면 쓰기 실패 = 삼킴). 이미 200줄 이상이면 조용히 안 쓴다.
+// 사유 = 기록기가 돌려준 사유 낱말(reasonCode) 또는 던진 오류의 종류(name · code)
+// 뿐이다 -- 오류 메시지는 경로가 섞이므로 «일부러» 담지 않는다(경로 글자 0 · 160자 상한).
+function appendBlockedRejectStreakFailureLine({
+  ledgerPath,
+  role,
+  reviewTaskId,
+  now,
+  reasonCode,
+  error,
+}) {
+  try {
+    const file = join(dirname(ledgerPath), BLOCKED_REJECT_STREAK_FAILURE_FILE);
+    if (existsSync(file)) {
+      const text = readFileSync(file, "utf8");
+      const lineCount = text.split("\n").filter((l) => l !== "").length;
+      if (lineCount >= BLOCKED_REJECT_STREAK_FAILURE_MAX_LINES) return;
+    }
+    const kind = [error?.name, error?.code]
+      .filter((part) => typeof part === "string" && part.length > 0)
+      .join(" ");
+    const reason =
+      error === undefined
+        ? `failed ${reasonCode ?? "UNKNOWN"}`
+        : `threw ${kind || "Error"}`;
+    const row = {
+      at: new Date(now).toISOString(),
+      role,
+      task_id: reviewTaskId,
+      reason: reason.slice(0, BLOCKED_REJECT_STREAK_FAILURE_MAX_REASON),
+    };
+    appendFileSync(file, `${JSON.stringify(row)}\n`, "utf8");
+  } catch {
+    // best-effort: 실패 한 줄을 못 남겨도 정지 종결은 그대로 끝난다(HYK-516).
+  }
+}
+
 function recordBlockedRejectStreakIfApplicable({
   role,
   resultContent,
   harnessDir,
   reviewTaskId,
   reviewDroppedAt,
+  now,
 }) {
+  let attemptedLedgerPath = null;
   try {
     if (!isReviewFamilyRole(role)) return;
     const parsed = parseReviewOutcome(resultContent);
@@ -5313,6 +5363,7 @@ function recordBlockedRejectStreakIfApplicable({
       ".harness",
       "reject-streak.json",
     );
+    attemptedLedgerPath = blockedLedgerPath;
     const recorded = recordRejectStreakFromResultText({
       role,
       resultText: resultContent,
@@ -5321,8 +5372,27 @@ function recordBlockedRejectStreakIfApplicable({
       reviewDroppedAt,
     });
     if (recorded.attempted && recorded.ok) console.log(recorded.reason);
-  } catch {
-    // best-effort: 기록 실패는 정지 종결을 바꾸지 않는다(HYK-514).
+    else if (recorded.attempted) {
+      appendBlockedRejectStreakFailureLine({
+        ledgerPath: blockedLedgerPath,
+        role,
+        reviewTaskId,
+        now,
+        reasonCode: recorded.reasonCode,
+      });
+    }
+  } catch (error) {
+    // best-effort: 기록 실패는 정지 종결을 바꾸지 않는다(HYK-514). 기록을 «시도한
+    // 뒤» 던졌을 때만 실패 한 줄을 남긴다(HYK-516).
+    if (attemptedLedgerPath !== null) {
+      appendBlockedRejectStreakFailureLine({
+        ledgerPath: attemptedLedgerPath,
+        role,
+        reviewTaskId,
+        now,
+        error,
+      });
+    }
   }
 }
 
@@ -5432,6 +5502,7 @@ function runBlockedTerminationSideEffectsIfApplicable({
     harnessDir,
     reviewTaskId: taskId,
     reviewDroppedAt: droppedMatch[1].trim(),
+    now,
   });
 }
 
