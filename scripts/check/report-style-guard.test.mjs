@@ -1256,7 +1256,9 @@ test("(2c-dotdot-unknown) the second (dot-dot) reading cannot place the folded t
   for (const [name, spelling, cause] of rows) {
     const words = wordsUnknown(spelling, cause);
     const vol = volume2c();
-    const a = check2c(spelling, A_TEXT, { volume: vol }).r;
+    // the resolver's 200 ms budget runs on an injected clock that never moves
+    const extra = { volume: vol, identityOptions: { clock: () => 0 } };
+    const a = check2c(spelling, A_TEXT, extra).r;
     assert.equal(a.status, "BLOCK", name);
     assert.equal(a.ok, false, name);
     assert.equal(a.signature, "A", name);
@@ -1266,7 +1268,7 @@ test("(2c-dotdot-unknown) the second (dot-dot) reading cannot place the folded t
       name,
     );
     assert.ok(a.reason.includes("unknown-location:dot-dot:"), a.reason);
-    const none = check2c(spelling, NONE_TEXT, { volume: vol }).r;
+    const none = check2c(spelling, NONE_TEXT, extra).r;
     assert.equal(none.status, "PASS", name);
     assert.equal(none.ok, true, name);
     assert.equal(
