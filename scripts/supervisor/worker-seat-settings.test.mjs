@@ -1743,6 +1743,25 @@ test("pm-write-guard on: a broken pm-guard script still refuses (exit 2) in BOTH
 
 // ---- the synthetic PM seat: the generated hook commands, really run ----------
 
+// What the seat feels = every hook of the matcher; any 2 blocks. Rows 3 and 4
+// (`pmAddsNothing`) spell the control room with CONTROL_ROOM_ROOT, a drive-letter
+// text: role-guard reads it as a real outside path only where the OS has drive
+// letters; on POSIX it is a repo-relative name, so the OTHER seat hooks may
+// refuse it there (role-guard, HYK-512 2a) -- which says nothing about pm-guard.
+// For those two rows pm-guard alone must still exit 0 (asserted by the caller on
+// every platform) and the whole seat must equal the seat WITHOUT pm-guard
+// (pm-guard adds no refusal). The whole-seat "allowed = 0" stays asserted by
+// row 6, whose path is really outside the repo on every platform.
+function assertWholeSeat(cmds, run, expectExit, pmAddsNothing, where) {
+  const row = { role: "PM", ...run };
+  const seatExit = v1Exit(cmds, row);
+  const expected =
+    pmAddsNothing === true ? v1Exit(cmds.slice(0, -1), row) : expectExit;
+  const rule =
+    pmAddsNothing === true ? "= seat without pm-guard" : "= expected";
+  assert.equal(seatExit, expected, `${where}: whole seat exit ${rule}`);
+}
+
 // A synthetic main clone (a second git root, outside the seat's worktree) and a
 // synthetic user temp folder shaped like <home>/AppData/Local/Temp/claude.
 test("synthetic PM seat (pm-write-guard on): the hook commands taken from the generated file, run as PM in a synthetic worktree -- repo / main clone / interpreter folder refused, control room PM folder / STATUS.md / user temp claude folder allowed, other home folders refused", () => {
@@ -1767,8 +1786,13 @@ test("synthetic PM seat (pm-write-guard on): the hook commands taken from the ge
       path.join(mainCloneDir, "scripts", "check", "x.mjs"),
       2,
     ],
-    ["3 control room PM folder", `${CONTROL_ROOM_ROOT}/PM/relay/pm-task.md`, 0],
-    ["4 control room STATUS.md", `${CONTROL_ROOM_ROOT}/STATUS.md`, 0],
+    [
+      "3 control room PM folder",
+      `${CONTROL_ROOM_ROOT}/PM/relay/pm-task.md`,
+      0,
+      true,
+    ],
+    ["4 control room STATUS.md", `${CONTROL_ROOM_ROOT}/STATUS.md`, 0, true],
     ["5 interpreter inbox", `${interpDir}/알림-합성.md`, 2],
     [
       "6 user temp claude folder",
@@ -1789,12 +1813,8 @@ test("synthetic PM seat (pm-write-guard on): the hook commands taken from the ge
     // the command is taken as it stands in the file, never re-assembled
     const pmCmd = cmds[cmds.length - 1];
     assert.equal(pmCmd, CMD_PM_GUARD);
-    const extraEnv = {
-      TEMP: userTemp,
-      TMP: userTemp,
-      TMPDIR: userTemp,
-    };
-    for (const [label, filePath, expectExit] of locations) {
+    const extraEnv = { TEMP: userTemp, TMP: userTemp, TMPDIR: userTemp };
+    for (const [label, filePath, expectExit, pmAddsNothing] of locations) {
       for (const tool of ["Write", "Edit"]) {
         const payload = {
           tool_name: tool,
@@ -1820,9 +1840,8 @@ test("synthetic PM seat (pm-write-guard on): the hook commands taken from the ge
         } else {
           assert.equal(pm.stderr, "", `${where}: allowed -> silent`);
         }
-        // what the seat feels = every hook of the matcher; any 2 blocks
-        const seatExit = v1Exit(cmds, { role: "PM", payload, extraEnv });
-        assert.equal(seatExit, expectExit, `${where}: whole seat exit`);
+        const run = { payload, extraEnv };
+        assertWholeSeat(cmds, run, expectExit, pmAddsNothing, where);
       }
     }
   }
