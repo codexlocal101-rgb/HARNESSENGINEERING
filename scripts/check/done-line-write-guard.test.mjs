@@ -4,6 +4,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync, execFileSync } from "node:child_process";
 import { dirname, join } from "node:path";
+import { win32 as win32Path } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   mkdtempSync,
@@ -1122,6 +1123,159 @@ cell(
     assert.equal(asked, 0);
     assert.equal(run2b(check, text, DONE_TEXT_2B, { identity }).r.ok, true);
     assert.equal(asked, 1, "no `..` after a prefix -> one reading");
+  },
+);
+
+// -- HYK-512 2b-4: the SECOND (dot-dot) reading ----------------------------------
+// 2c review round 1 found two branches of the second reading that no cell pinned in
+// report-style-guard (mutations R6 / R7); the same two branches of this hook were
+// not pinned either. Both cells use the injected platform / volume / resolver /
+// clock above, so they run the same on every OS, with no real clock or disk.
+// A spelling is built from parts (the drive and the separator are read from the
+// fake volume's own repo path), the way `(2b-CLI)` builds its Windows spellings.
+const SEP_2B = win32Path.sep;
+const DRIVE_2B = win32Path.parse(E_REPO).root.slice(0, 1);
+
+// <prefix head>\UNC\localhost\<drive>$\..\..\<tail>: Node's own fold lets the two
+// `..` erase host and share and lands on <prefix head>\UNC\<tail> (another host or
+// share than the one the text names first), which path-identity's own fold (it keeps
+// the head) does not see.
+function dotDotSpelling2b(...tail) {
+  return [
+    "",
+    "",
+    ".",
+    "UNC",
+    "localhost",
+    `${DRIVE_2B}$`,
+    "..",
+    "..",
+    ...tail,
+  ].join(SEP_2B);
+}
+
+// What the fold of dotDotSpelling2b(...tail) is, written by hand (measured with
+// Node's own path.win32.resolve: the head stays, host and share are replaced).
+function foldedSpelling2b(...tail) {
+  return ["", "", ".", "UNC", ...tail].join(SEP_2B);
+}
+
+// A drive letter the fake volume does not have (found by asking the volume).
+function absentDrive2b() {
+  const vol = volume2b();
+  return [..."ZYXWVUTSRQPONMLKJIHGFEDCBA"].find((letter) => {
+    try {
+      vol.statFn(`${letter}:${SEP_2B}`);
+      return false;
+    } catch {
+      return true;
+    }
+  });
+}
+
+cell(
+  "(2b-DD-unknown) the second (dot-dot) reading cannot place the folded text -> a DONE write is refused as rule B with a dot-dot: cause (another PC never asked, a drive that is not there); the same spelling without a DONE line keeps the old verdict",
+  (check) => {
+    const rows = [
+      [
+        "another PC",
+        dotDotSpelling2b("fileserver", "share", "x.md"),
+        "dot-dot:remote:unc-remote",
+      ],
+      [
+        "a drive that is not there",
+        dotDotSpelling2b("localhost", `${absentDrive2b()}$`, "data", "y.md"),
+        "dot-dot:unresolvable:ENOENT",
+      ],
+    ];
+    for (const [name, spelling, cause] of rows) {
+      const done = run2b(check, spelling, DONE_TEXT_2B);
+      assert.equal(done.r.ok, false, `${name}: ${done.r.reason}`);
+      assert.equal(done.r.enforce.rule, "B", name);
+      assert.equal(done.r.enforce.cause, cause, name);
+      assert.ok(cause.startsWith("dot-dot:"), name);
+      assert.ok(done.r.reason.includes(`(${cause})`), done.r.reason);
+      assert.ok(
+        done.vol.calls.every(
+          (c) => !/(?:[\\/]{2}|UNC[\\/])fileserver/i.test(c),
+        ),
+        `${name}: a remote host is never asked: ${done.vol.calls.join(" | ")}`,
+      );
+      const none = run2b(check, spelling, PLAIN_TEXT_2B);
+      assert.equal(none.r.ok, true, `${name}: ${none.r.reason}`);
+      assert.match(none.r.reason, OLD_WORDS_2B, name);
+      assert.equal(none.r.enforce, undefined, name);
+      assert.deepEqual(none.vol.calls, [], name);
+    }
+  },
+);
+
+cell(
+  "(2b-DD-budget) the second (dot-dot) reading is handed the budget that is LEFT (the whole budget minus what the first reading used; a third reading, minus both), and one that runs out of time is refused as timeout (rule B); a write without a DONE line asks nothing",
+  (check) => {
+    const answer = (ms, timedOut = false) => ({
+      inside: [],
+      outside: [],
+      anyLocal: true,
+      unlocal: null,
+      timedOut,
+      ms,
+    });
+    // a fresh stand-in resolver per write (it answers from `answers`, in order)
+    const run = (spelling, answers, content) => {
+      const seen = [];
+      const budgets = [];
+      const identity = {
+        resolveForEnforce(raw, o) {
+          seen.push(raw);
+          budgets.push(o.budgetMs);
+          return answers[seen.length - 1];
+        },
+      };
+      const { r } = run2b(check, spelling, content, {
+        identity,
+        identityOptions: { budgetMs: 200 },
+      });
+      return { seen, budgets, r };
+    };
+    const spelling = dotDotSpelling2b(
+      "localhost",
+      `${DRIVE_2B}$`,
+      "work",
+      "x.md",
+    );
+    const folded = foldedSpelling2b(
+      "localhost",
+      `${DRIVE_2B}$`,
+      "work",
+      "x.md",
+    );
+    assert.equal(folded, win32Path.resolve(spelling), "the hand-written fold");
+    // one folded text: the first reading used 150 ms, the second is handed 200 - 150
+    const one = run(spelling, [answer(150), answer(60, true)], DONE_TEXT_2B);
+    assert.deepEqual(one.seen, [spelling, folded]);
+    assert.deepEqual(one.budgets, [200, 50]);
+    assert.equal(one.r.ok, false, one.r.reason);
+    assert.equal(one.r.enforce.rule, "B");
+    assert.equal(one.r.enforce.cause, "timeout");
+    assert.equal(one.r.enforce.ms, 210);
+    assert.ok(one.r.reason.includes("(timeout)"), one.r.reason);
+    // two folded texts (as received, and with its trailing space cut): what the
+    // second reading used is taken off before the third one
+    const spaced = `${spelling} `;
+    const two = run(
+      spaced,
+      [answer(150), answer(30), answer(40, true)],
+      DONE_TEXT_2B,
+    );
+    assert.deepEqual(two.budgets, [200, 50, 20]);
+    assert.equal(two.r.ok, false, two.r.reason);
+    assert.equal(two.r.enforce.cause, "timeout");
+    assert.equal(two.r.enforce.ms, 220);
+    // no DONE line: nothing is asked at all
+    const none = run(spelling, [answer(0)], PLAIN_TEXT_2B);
+    assert.deepEqual(none.seen, []);
+    assert.equal(none.r.ok, true, none.r.reason);
   },
 );
 
