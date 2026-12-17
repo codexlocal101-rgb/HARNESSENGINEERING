@@ -1445,3 +1445,406 @@ test("patch doc: header table states the launcher's measured line endings, secti
   assert.ok(doc.includes("좌석 설정 파일 **주 규칙**"));
   assert.ok(doc.includes("이름의 PID 가 살아 있는 프로세스가 아닌"));
 });
+
+// =============================================================================
+// HYK-517-pm-seat-hook-1 (coder-task §2, owner ruling 2026-12-17 1120 §3 = A):
+// the optional `--pm-write-guard on|off` switch. Role PM + on appends
+// scripts/check/pm-guard.mjs as a refusing hook AFTER the mode's own hooks;
+// absent / off keeps every role x mode output byte-identical; on with any other
+// role is a usage error. Every expectation below is a literal written by hand.
+//
+// Platform notes (nothing here is skipped on any platform):
+//  - the child processes are `process.execPath` (generator) and one shell line
+//    per hook command, exactly like the existing V0/V1 table above;
+//  - the control-room / interpreter-folder paths are DERIVED from the constant
+//    pm-guard itself reads (CONTROL_ROOM_ROOT), never respelled here; the hook
+//    CLI only JUDGES those strings (string compare, no file is opened or
+//    written), so they are the same strings on Windows and on Linux;
+//  - no clock, no `.harness`, no real checkout state is read.
+// =============================================================================
+
+const { CONTROL_ROOM_ROOT } = await import("../check/pm-guard.mjs");
+
+const CMD_RECORDER = `node "${JUDGE}/scripts/check/worker-hook-shadow.mjs"`;
+const CMD_ROLE_GUARD = `node "${JUDGE}/scripts/check/role-guard.mjs" || exit 2`;
+const CMD_DONE_GUARD = `node "${JUDGE}/scripts/check/done-line-write-guard.mjs" || exit 2`;
+const CMD_PM_GUARD = `node "${JUDGE}/scripts/check/pm-guard.mjs" || exit 2`;
+const PM_ON = ["--pm-write-guard", "on"];
+const PM_OFF = ["--pm-write-guard", "off"];
+
+function commandsOf(file) {
+  const parsed = JSON.parse(readFileSync(file, "utf8"));
+  assert.equal(parsed.hooks.PreToolUse.length, 1);
+  assert.equal(parsed.hooks.PreToolUse[0].matcher, MATCHER);
+  assert.equal(parsed.disableAllHooks, false);
+  return parsed.hooks.PreToolUse[0].hooks.map((h) => {
+    assert.equal(h.type, "command");
+    assert.deepEqual(Object.keys(h), ["type", "command"]);
+    return h.command;
+  });
+}
+
+for (const role of ROLES) {
+  for (const mode of MODES) {
+    test(`pm-write-guard absent / off: role=${role} mode=${mode} -> file bytes, screen line and exit are the old ones`, () => {
+      const expectFile = `${JSON.stringify(expectedSettings(mode), null, 2)}\n`;
+      for (const [label, extra] of [
+        ["absent", []],
+        ["off", PM_OFF],
+      ]) {
+        const out = outPath(`pmwg-${label}-${role}-${mode}.json`);
+        const r = runCli([
+          ...cliArgs({ role, engine: "claude", mode, out }),
+          ...extra,
+        ]);
+        assert.equal(r.status, 0, `${label}: ${r.stderr}`);
+        assert.equal(r.stderr, "", label);
+        assert.equal(
+          r.stdout,
+          `worker-seat-settings: wrote ${out} (role=${role} mode=${mode} engine=claude)\n`,
+          `${label}: screen line unchanged (no pm-write-guard word)`,
+        );
+        assert.equal(readFileSync(out, "utf8"), expectFile, `${label}: bytes`);
+      }
+    });
+  }
+}
+
+for (const mode of MODES) {
+  test(`pm-write-guard on: role=PM mode=${mode} -> the mode's own hooks, then pm-guard as the LAST refusing hook`, () => {
+    const out = outPath(`pmwg-on-PM-${mode}.json`);
+    const r = runCli([
+      ...cliArgs({ role: "PM", engine: "claude", mode, out }),
+      ...PM_ON,
+    ]);
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(r.stderr, "");
+    assert.equal(
+      r.stdout,
+      `worker-seat-settings: wrote ${out} (role=PM mode=${mode} engine=claude pm-write-guard=on)\n`,
+    );
+    // shadow keeps its never-blocking recorder untouched; pm-guard is the one
+    // refusing hook in that mode (a deliberate block, not a recording).
+    const expected =
+      mode === "shadow"
+        ? [CMD_RECORDER, CMD_PM_GUARD]
+        : [CMD_ROLE_GUARD, CMD_DONE_GUARD, CMD_PM_GUARD];
+    assert.deepEqual(commandsOf(out), expected);
+    // and the file is the old file plus exactly that one command, nothing else
+    const old = expectedSettings(mode);
+    old.hooks.PreToolUse[0].hooks.push({
+      type: "command",
+      command: CMD_PM_GUARD,
+    });
+    assert.equal(
+      readFileSync(out, "utf8"),
+      `${JSON.stringify(old, null, 2)}\n`,
+    );
+  });
+}
+
+test("pm-write-guard on with CODER / REVIEW / VERIFY is a usage error in both modes (never silently ignored, no file), also for the codex engine", () => {
+  let n = 0;
+  for (const role of ["CODER", "REVIEW", "VERIFY"]) {
+    for (const mode of MODES) {
+      for (const engine of ENGINES) {
+        const out = outPath(`pmwg-bad-role-${n++}.json`);
+        const r = runCli([...cliArgs({ role, engine, mode, out }), ...PM_ON]);
+        const label = `${role}/${mode}/${engine}`;
+        assert.equal(r.status, 1, `${label}: ${r.stdout}${r.stderr}`);
+        assert.equal(r.stdout, "", label);
+        assert.match(
+          r.stderr,
+          /^usage: node scripts\/supervisor\/worker-seat-settings\.mjs /,
+          label,
+        );
+        assert.ok(
+          r.stderr.includes(
+            `worker-seat-settings: --pm-write-guard on is only for role PM (got role '${role}')\n`,
+          ),
+          `${label}: ${r.stderr}`,
+        );
+        assert.equal(existsSync(out), false, `${label}: no file`);
+      }
+    }
+  }
+});
+
+test("pm-write-guard: other values, a repeated or valueless flag are usage errors; PM + codex + on writes nothing and says what it always said", () => {
+  const base = (over = {}) =>
+    cliArgs({
+      role: "PM",
+      engine: "claude",
+      mode: "enforce",
+      out: outPath("pmwg-argerr.json"),
+      ...over,
+    });
+  const cases = [
+    [
+      "value maybe",
+      [...base(), "--pm-write-guard", "maybe"],
+      /unknown --pm-write-guard value 'maybe' \(known: on, off\)/,
+    ],
+    [
+      "value ON (case matters)",
+      [...base(), "--pm-write-guard", "ON"],
+      /unknown --pm-write-guard value 'ON'/,
+    ],
+    [
+      "empty value",
+      [...base(), "--pm-write-guard", ""],
+      /unknown --pm-write-guard value ''/,
+    ],
+    [
+      "value true",
+      [...base(), "--pm-write-guard", "true"],
+      /unknown --pm-write-guard value 'true'/,
+    ],
+    [
+      "given twice",
+      [...base(), ...PM_ON, ...PM_OFF],
+      /--pm-write-guard given twice/,
+    ],
+    [
+      "no value (last)",
+      [...base(), "--pm-write-guard"],
+      /--pm-write-guard needs a value/,
+    ],
+    [
+      "value is another flag",
+      [...base(), "--pm-write-guard", "--mode", "shadow"],
+      /--pm-write-guard needs a value/,
+    ],
+  ];
+  for (const [label, args, re] of cases) {
+    const r = runCli(args);
+    assert.equal(r.status, 1, `${label}: ${r.stdout}${r.stderr}`);
+    assert.match(r.stderr, re, label);
+    assert.equal(r.stdout, "", label);
+  }
+  assert.equal(existsSync(outPath("pmwg-argerr.json")), false);
+
+  const out = outPath("pmwg-codex.json");
+  for (const extra of [[], PM_OFF, PM_ON]) {
+    const r = runCli([
+      ...cliArgs({ role: "PM", engine: "codex", mode: "enforce", out }),
+      ...extra,
+    ]);
+    assert.equal(r.status, 0, r.stderr);
+    assert.equal(
+      r.stdout,
+      "worker-seat-settings: engine 'codex' reads no seat settings file -- no file written, seat hooks 0\n",
+    );
+    assert.equal(r.stderr, "");
+    assert.equal(existsSync(out), false);
+  }
+});
+
+test("pm-write-guard on needs pm-guard.mjs in the judge root (exit 1, no file); absent / off does not need it", () => {
+  const rootNoPm = path.join(sandbox, "pmwg-judge-root-without-pm-guard");
+  mkdirSync(path.join(rootNoPm, "scripts", "check"), { recursive: true });
+  for (const f of [
+    "role-guard.mjs",
+    "done-line-write-guard.mjs",
+    "worker-hook-shadow.mjs",
+  ]) {
+    writeFileSync(path.join(rootNoPm, "scripts", "check", f), "");
+  }
+  for (const mode of MODES) {
+    const out = outPath(`pmwg-nopm-on-${mode}.json`);
+    const r = runCli([
+      ...cliArgs({
+        role: "PM",
+        engine: "claude",
+        mode,
+        judgeRoot: rootNoPm,
+        out,
+      }),
+      ...PM_ON,
+    ]);
+    assert.equal(r.status, 1, `${mode}: ${r.stdout}${r.stderr}`);
+    assert.ok(
+      r.stderr.includes("judge root has no 'scripts/check/pm-guard.mjs'"),
+      r.stderr,
+    );
+    assert.equal(existsSync(out), false);
+    for (const extra of [[], PM_OFF]) {
+      const out2 = outPath(`pmwg-nopm-off-${mode}-${extra.length}.json`);
+      const ok = runCli([
+        ...cliArgs({
+          role: "PM",
+          engine: "claude",
+          mode,
+          judgeRoot: rootNoPm,
+          out: out2,
+        }),
+        ...extra,
+      ]);
+      assert.equal(ok.status, 0, ok.stderr);
+      assert.equal(existsSync(out2), true);
+    }
+  }
+});
+
+test("pm-write-guard on: a broken pm-guard script still refuses (exit 2) in BOTH modes; the shadow recorder next to it still never blocks", () => {
+  // `|| exit 2` is what turns a guard that cannot run (exit 1 = Claude's
+  // non-blocking error) into a block. In shadow mode that suffix must sit on
+  // pm-guard only.
+  const brokenRoot = path.join(sandbox, "pmwg-broken-judge-root");
+  mkdirSync(path.join(brokenRoot, "scripts", "check"), { recursive: true });
+  for (const f of [
+    "role-guard.mjs",
+    "done-line-write-guard.mjs",
+    "worker-hook-shadow.mjs",
+    "pm-guard.mjs",
+  ]) {
+    writeFileSync(
+      path.join(brokenRoot, "scripts", "check", f),
+      "this is not javascript (\n",
+    );
+  }
+  const payload = {
+    tool_name: "Write",
+    tool_input: { file_path: path.join(repoDir, "src", "a.mjs"), content: "x" },
+  };
+  for (const mode of MODES) {
+    const out = outPath(`pmwg-broken-${mode}.json`);
+    const g = runCli([
+      ...cliArgs({
+        role: "PM",
+        engine: "claude",
+        mode,
+        judgeRoot: brokenRoot,
+        out,
+      }),
+      ...PM_ON,
+    ]);
+    assert.equal(g.status, 0, g.stderr);
+    const cmds = commandsOf(out);
+    const pm = cmds[cmds.length - 1];
+    assert.equal(
+      pm,
+      `node "${brokenRoot.replace(/\\/g, "/")}/scripts/check/pm-guard.mjs" || exit 2`,
+    );
+    assert.equal(
+      runHookCommand(pm, { role: "PM", payload }).status,
+      2,
+      `${mode}: broken pm-guard must block`,
+    );
+    if (mode === "shadow") {
+      assert.notEqual(
+        runHookCommand(cmds[0], { role: "PM", payload }).status,
+        2,
+        "the recorder next to it must not block",
+      );
+    }
+  }
+});
+
+// ---- the synthetic PM seat: the generated hook commands, really run ----------
+
+// A synthetic main clone (a second git root, outside the seat's worktree) and a
+// synthetic user temp folder shaped like <home>/AppData/Local/Temp/claude.
+test("synthetic PM seat (pm-write-guard on): the hook commands taken from the generated file, run as PM in a synthetic worktree -- repo / main clone / interpreter folder refused, control room PM folder / STATUS.md / user temp claude folder allowed, other home folders refused", () => {
+  const mainCloneDir = path.join(sandbox, "pmwg-main-clone");
+  mkdirSync(mainCloneDir, { recursive: true });
+  execFileSync("git", ["init", "-q", mainCloneDir], {
+    stdio: "ignore",
+    env: cleanEnv(),
+  });
+  const userTemp = path.join(sandbox, "pmwg-home", "AppData", "Local", "Temp");
+  mkdirSync(path.join(userTemp, "claude", "sess"), { recursive: true });
+  const otherHome = path.join(sandbox, "pmwg-home", "Documents");
+  mkdirSync(otherHome, { recursive: true });
+  // derived from the constant pm-guard reads: the interpreter folder is the
+  // control room's sibling under the same parent (no drive letter respelled)
+  const interpDir = `${path.posix.dirname(CONTROL_ROOM_ROOT)}/통역/받는함`;
+
+  const locations = [
+    ["1 worktree repo file", path.join(repoDir, "src", "feature.mjs"), 2],
+    [
+      "2 main clone path",
+      path.join(mainCloneDir, "scripts", "check", "x.mjs"),
+      2,
+    ],
+    ["3 control room PM folder", `${CONTROL_ROOM_ROOT}/PM/relay/pm-task.md`, 0],
+    ["4 control room STATUS.md", `${CONTROL_ROOM_ROOT}/STATUS.md`, 0],
+    ["5 interpreter inbox", `${interpDir}/알림-합성.md`, 2],
+    [
+      "6 user temp claude folder",
+      path.join(userTemp, "claude", "sess", "note.md"),
+      0,
+    ],
+    ["7 other home folder", path.join(otherHome, "note.md"), 2],
+  ];
+
+  for (const mode of MODES) {
+    const out = outPath(`pmwg-seat-${mode}.json`);
+    const g = runCli([
+      ...cliArgs({ role: "PM", engine: "claude", mode, out }),
+      ...PM_ON,
+    ]);
+    assert.equal(g.status, 0, g.stderr);
+    const cmds = commandsOf(out);
+    // the command is taken as it stands in the file, never re-assembled
+    const pmCmd = cmds[cmds.length - 1];
+    assert.equal(pmCmd, CMD_PM_GUARD);
+    const extraEnv = {
+      TEMP: userTemp,
+      TMP: userTemp,
+      TMPDIR: userTemp,
+    };
+    for (const [label, filePath, expectExit] of locations) {
+      for (const tool of ["Write", "Edit"]) {
+        const payload = {
+          tool_name: tool,
+          tool_input:
+            tool === "Write"
+              ? { file_path: filePath, content: "x\n" }
+              : { file_path: filePath, old_string: "old", new_string: "new" },
+        };
+        const where = `${mode} ${label} ${tool}`;
+        const pm = runHookCommand(pmCmd, { role: "PM", payload, extraEnv });
+        assert.equal(
+          pm.status,
+          expectExit,
+          `${where}: pm-guard exit; ${pm.stderr}`,
+        );
+        if (expectExit === 2) {
+          const lines = pm.stderr.trim().split("\n");
+          assert.equal(lines.length, 1, `${where}: one stderr line`);
+          assert.ok(
+            lines[0].startsWith("pm-guard: PM may not write '"),
+            `${where}: ${lines[0]}`,
+          );
+        } else {
+          assert.equal(pm.stderr, "", `${where}: allowed -> silent`);
+        }
+        // what the seat feels = every hook of the matcher; any 2 blocks
+        const seatExit = v1Exit(cmds, { role: "PM", payload, extraEnv });
+        assert.equal(seatExit, expectExit, `${where}: whole seat exit`);
+      }
+    }
+  }
+});
+
+test("patch doc (HYK-517): proposal only -- states PROPOSED / not applied, names the switch, the flag-file candidate and who turns it on, carries no machine unit", () => {
+  const doc = readFileSync(
+    path.join(
+      REPO_ROOT,
+      "docs",
+      "control-room-patches",
+      "HYK-517-pm-seat-write-guard.md",
+    ),
+    "utf8",
+  );
+  assert.ok(doc.includes("PROPOSED · 적용 0"));
+  assert.ok(doc.includes("--pm-write-guard on"));
+  assert.ok(doc.includes("pm-write-guard.flag"));
+  assert.ok(doc.includes("한용"));
+  // not a machine-applied patch: no unit fence the apply tool could pick up
+  assert.equal(doc.includes("```control-room-patch-unit"), false);
+  assert.equal(doc.includes("```control-room-patch-revert"), false);
+  // and it does not pull the seat-proof canonical-sync registry in
+  assert.equal(doc.includes("Invoke-SeatProofGate"), false);
+});
