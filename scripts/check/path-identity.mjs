@@ -534,7 +534,7 @@ export function resolveForEnforce(raw, opts = {}) {
     protectedFiles: pick(opts.protectedFiles, PROTECTED_FILES.role),
   });
   ctx.enforceTrim = true;
-  const acc = { inside: [], anyLocal: false, unlocal: null };
+  const acc = { inside: [], anyLocal: false, unlocal: null, outside: [] };
   const done = (timedOut) => ({
     ...acc,
     timedOut,
@@ -559,7 +559,10 @@ export function resolveForEnforce(raw, opts = {}) {
 // One resolved candidate into the answer of resolveForEnforce (`acc`): a
 // candidate without a local identity sets `unlocal` (the first one is kept); a
 // local one that is inside the real root or is a protected file is listed once
-// per relative path.
+// per relative path. HYK-512 2c: a local candidate that is neither inside the
+// real root nor a protected file adds its real absolute path to `outside` (once
+// per path, candidate order) -- the one new field; a reader that does not know it
+// sees the same answer it always saw.
 function collectEnforceCandidate(c, acc) {
   if (c.kind !== "local") {
     acc.unlocal ??= c.reason ? `${c.kind}:${c.reason}` : c.kind;
@@ -567,7 +570,11 @@ function collectEnforceCandidate(c, acc) {
   }
   acc.anyLocal = true;
   const relative = c.member ?? (c.inside ? c.relative : null);
-  if (relative === null || acc.inside.some((e) => e.relative === relative)) {
+  if (relative === null) {
+    if (!acc.outside.includes(c.canonical)) acc.outside.push(c.canonical);
+    return;
+  }
+  if (acc.inside.some((e) => e.relative === relative)) {
     return;
   }
   acc.inside.push({
