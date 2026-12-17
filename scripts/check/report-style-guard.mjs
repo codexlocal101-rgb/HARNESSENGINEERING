@@ -13,8 +13,33 @@ import {
 // 표현은 미탐지. 훅 배선(.claude/settings.local.json) 전까지 무력(배선은 병합 후 ORCH가
 // 사람 승인 하에 self-config). 자세한 한계는 docs/enforcement-v1.md 참조.
 
+// HYK-512 slice 2c (ENFORCE; owner ruling 1020 section 7-2): the shared location
+// judgement of role-guard 2a / 2a-2 and done-line-write-guard 2b (resolveOutside =
+// path-identity's resolveForEnforce behind the same time budget, unlocalCause,
+// dotDotFolds, foldBudget) is read through ONE module handle, loaded lazily inside
+// try/catch like path-identity below: a copy of this file without role-guard.mjs
+// keeps loading, and a write the letters call "not watched" whose real location
+// cannot be read is judged as "unknown location" (= the content check), never let
+// through unchecked and never refused for that reason alone.
+let guardApi = null;
+try {
+  guardApi = await import("./role-guard.mjs");
+} catch {
+  guardApi = null;
+}
+
 const WRITE_TOOLS = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
 const TASK_FILENAME_RE = /-task\.md$/i;
+// The same three work documents by identity (dev+ino): another name for one of them
+// (hard link, short name, junction) is that file whatever its spelling. The list is
+// written here (not exported from path-identity.mjs) because this hook must keep
+// loading and judging with no path-identity.mjs next to it (cell S5): one more copy
+// of three names beats a second load path.
+const STYLE_FILES = [
+  ".harness/coder-task.md",
+  ".harness/review-task.md",
+  ".harness/verify-task.md",
+];
 
 function repoRoot() {
   try {
@@ -54,7 +79,14 @@ export function classifyWatchedPath(filePath, root) {
     return classifyRepoRelative(relative);
   }
 
-  const abs = normalizeAbsolute(filePath, hasRoot ? root : undefined);
+  return classifyAbsolute(filePath, hasRoot ? root : undefined);
+}
+
+// The absolute-path reading of classifyWatchedPath (control-room `PM/relay/*-task.md`
+// drops and `/memory/` directories, both outside the repo), taken out of it as it
+// was so that HYK-512 2c can read a REAL absolute location with the same rule.
+function classifyAbsolute(filePath, base) {
+  const abs = normalizeAbsolute(filePath, base);
   const absLower = abs.toLowerCase();
   const basename = abs.split("/").pop() ?? "";
 
@@ -133,8 +165,165 @@ export function matchSignatureB(content) {
   return { matched: false };
 }
 
+// ---------------------------------------------------------------------------
+// HYK-512 slice 2c (ENFORCE; owner ruling 1020 section 7-2). The letters said "not
+// a watched work document" -- that is the ONLY verdict this looks at again, and only
+// towards "check the content" (an old watched verdict never reaches here, a SKIP
+// that stays a SKIP keeps its words). The real location is read ONCE by the shared
+// judgement, like role-guard 2a / 2a-2 and done-line-write-guard 2b:
+//   * a candidate that really is inside the repo (or the same file, dev+ino, as a
+//     work document) is classified by its REAL relative path (classifyRepoRelative);
+//   * a candidate that really is outside the repo is classified by its REAL absolute
+//     path (classifyAbsolute: `PM/relay/*-task.md`, `/memory/`);
+//   * a candidate whose location is not known (remote, unresolvable, non-canonical),
+//     the time budget, an unavailable judgement, a `..` fold the text does not fix
+//     = "unknown location".
+// A real watched location or an unknown one gets the content check as it is today
+// (signatures A and B, untouched): nothing is refused for the location alone. A known
+// location that is not watched keeps the old SKIP.
+// ---------------------------------------------------------------------------
+
+// What a person reads for a location that cannot be read (`cause` = remote /
+// unresolvable:<r> / noncanonical:<r> / timeout / module-unavailable / dot-dot:<x>).
+function unknownWhere(cause, ms) {
+  return { unknown: true, cause, ms };
+}
+
+// The first candidate whose REAL location is a watched work document, or null.
+function realWatched(found) {
+  for (const entry of Array.isArray(found.inside) ? found.inside : []) {
+    const label =
+      typeof entry?.relative === "string"
+        ? classifyRepoRelative(entry.relative)
+        : null;
+    if (label) return { label, why: String(entry.why ?? "inside") };
+  }
+  for (const real of Array.isArray(found.outside) ? found.outside : []) {
+    const label = typeof real === "string" ? classifyAbsolute(real) : null;
+    if (label) return { label, why: "outside" };
+  }
+  return null;
+}
+
+// One answer of the resolver -> { located } (a watched location or "unknown") |
+// { spent } (read, and not watched). `via` = "" for the spelling as received,
+// "dot-dot" for the text Node's own fold makes of it (2a-2): the words of 2a for a
+// time-out / a module that is not there, the resolver's own word otherwise
+// (prefixed with `dot-dot:` for the second reading).
+function readAnswer(found, spentMs, via) {
+  if (found === null) {
+    return { located: unknownWhere("module-unavailable", spentMs) };
+  }
+  const used = spentMs + (Number(found.ms) || 0);
+  if (found.timedOut) return { located: unknownWhere("timeout", used) };
+  const hit = realWatched(found);
+  if (hit) {
+    const why = via === "" ? hit.why : `${hit.why}, ${via}`;
+    return { located: { label: hit.label, why, ms: used } };
+  }
+  const unlocal = guardApi.unlocalCause(found);
+  if (unlocal !== null) {
+    const cause = via === "" ? unlocal : `${via}:${unlocal}`;
+    return { located: unknownWhere(cause, used) };
+  }
+  // A resolver that answers without the outside field cannot say what an outside
+  // candidate is: the same as a location that is not known.
+  if (found.anyLocal && !Array.isArray(found.outside)) {
+    return { located: unknownWhere("outside-unavailable", used) };
+  }
+  return { spent: used };
+}
+
+// The second reading (2a-2): every text Node's own fold makes of a `..` after a
+// prefix head goes through the same resolver, behind what is left of the budget.
+// null = none of them is a watched location and each one is known.
+function readFolds({ folds, root, identity, options, identityOptions, spent }) {
+  let used = spent;
+  for (const text of folds.texts) {
+    const read = readAnswer(
+      guardApi.resolveOutside({
+        filePath: text,
+        root,
+        identity,
+        identityOptions: {
+          ...options,
+          budgetMs: Math.max(0, guardApi.foldBudget(identityOptions) - used),
+        },
+      }),
+      used,
+      "dot-dot",
+    );
+    if (read.located) return read.located;
+    used = read.spent;
+  }
+  return null;
+}
+
+// null = the location is known and not a watched work document (keep the old
+// SKIP). Otherwise { label, why } (a real watched location) or { unknown, cause }.
+// Same two readings as role-guard 2a / 2a-2: the spelling as received, then
+// (windows) the text Node's own fold makes of a `..` after a prefix head.
+function judgeLocation({ filePath, root, identity, identityOptions }) {
+  if (typeof guardApi?.resolveOutside !== "function") {
+    return unknownWhere("module-unavailable", 0);
+  }
+  try {
+    const options = {
+      ...identityOptions,
+      protectedFiles: identityOptions?.protectedFiles ?? STYLE_FILES,
+    };
+    const first = readAnswer(
+      guardApi.resolveOutside({
+        filePath,
+        root,
+        identity,
+        identityOptions: options,
+      }),
+      0,
+      "",
+    );
+    if (first.located) return first.located;
+    const folds = guardApi.dotDotFolds(
+      filePath,
+      identityOptions?.platform ?? process.platform,
+    );
+    if (folds === null) return null;
+    if (folds.undeterminable) {
+      return unknownWhere("dot-dot:fold-unknown", first.spent);
+    }
+    return readFolds({
+      folds,
+      root,
+      identity,
+      options,
+      identityOptions,
+      spent: first.spent,
+    });
+  } catch {
+    // a judgement that throws is a judgement that is not there
+    return unknownWhere("module-unavailable", 0);
+  }
+}
+
+// The 2c words added to the old sentence ("" = the letters said watched: the old
+// sentence, byte for byte).
+function locationWords(where, filePath) {
+  if (where === null) return "";
+  if (where.unknown) {
+    return ` -- HYK-512 2c: the letters call '${filePath}' not watched and its real location is not known (unknown-location:${where.cause}); the content is checked as for a watched path`;
+  }
+  return ` -- HYK-512 2c: the letters call '${filePath}' not watched, but it is another spelling of a watched ${where.label} path (${where.why})`;
+}
+
 // checkReportStyle의 SKIP/UNJUDGABLE 사전 판정만 분리(복잡도 분산 -- 판정 자체는 불변).
-function precheck({ toolName, filePath, toolInput, root }) {
+function precheck({
+  toolName,
+  filePath,
+  toolInput,
+  root,
+  identity,
+  identityOptions,
+}) {
   if (!WRITE_TOOLS.has(toolName)) {
     return {
       done: {
@@ -153,40 +342,61 @@ function precheck({ toolName, filePath, toolInput, root }) {
       },
     };
   }
-  const watched = classifyWatchedPath(filePath, root);
+  let watched = classifyWatchedPath(filePath, root);
+  // HYK-512 2c: only a path the letters call "not watched" is looked up by location.
+  let where = null;
   if (!watched) {
-    return {
-      done: {
-        status: "SKIP",
-        ok: true,
-        reason: `report-style-guard: '${filePath}' is not a watched work-document path; not checked`,
-      },
-    };
+    where = judgeLocation({ filePath, root, identity, identityOptions });
+    if (where === null) {
+      return {
+        done: {
+          status: "SKIP",
+          ok: true,
+          reason: `report-style-guard: '${filePath}' is not a watched work-document path; not checked`,
+        },
+      };
+    }
+    watched = where.unknown ? "unknown-location" : where.label;
   }
+  const words = locationWords(where, filePath);
   const content = toolInput?.content ?? toolInput?.new_string;
   if (typeof content !== "string") {
     return {
       done: {
         status: "UNJUDGABLE",
         ok: true,
-        reason: `report-style-guard: UNJUDGABLE -- watched path (${watched}) but no string content on tool_input (fail-open)`,
+        reason: `report-style-guard: UNJUDGABLE -- watched path (${watched}) but no string content on tool_input (fail-open)${words}`,
       },
     };
   }
-  return { watched, content };
+  return { watched, content, words };
 }
 
 // 순수 판정. status: SKIP(비대상/비Write) · UNJUDGABLE(입력 불확실, fail-open) ·
 // BLOCK(확정 매치) · PASS(대상이나 매치 없음).
+// `identity` / `identityOptions` are test seams of the HYK-512 2c location judgement
+// (a stand-in for the path-identity module / injected clock, stat, platform): the
+// hook CLI passes neither, and there is no environment switch. Only a path the
+// letters call "not watched" is ever looked up by location: a letters-watched path
+// keeps the old verdict and the old words, byte for byte.
 export function checkReportStyle({
   toolName,
   filePath,
   toolInput,
   repoRoot: root,
+  identity,
+  identityOptions,
 } = {}) {
-  const pre = precheck({ toolName, filePath, toolInput, root });
+  const pre = precheck({
+    toolName,
+    filePath,
+    toolInput,
+    root,
+    identity,
+    identityOptions,
+  });
   if (pre.done) return pre.done;
-  const { watched, content } = pre;
+  const { watched, content, words } = pre;
 
   const a = matchSignatureA(content);
   if (a.matched) {
@@ -194,7 +404,7 @@ export function checkReportStyle({
       status: "BLOCK",
       ok: false,
       signature: "A",
-      reason: `report-style-guard: BLOCK -- report-tone style guide leaking into ${watched} path '${filePath}' (signature A: ${a.detail})`,
+      reason: `report-style-guard: BLOCK -- report-tone style guide leaking into ${watched} path '${filePath}' (signature A: ${a.detail})${words}`,
     };
   }
   const b = matchSignatureB(content);
@@ -203,13 +413,13 @@ export function checkReportStyle({
       status: "BLOCK",
       ok: false,
       signature: "B",
-      reason: `report-style-guard: BLOCK -- report skeleton leaking into ${watched} path '${filePath}' (signature B: ${b.detail})`,
+      reason: `report-style-guard: BLOCK -- report skeleton leaking into ${watched} path '${filePath}' (signature B: ${b.detail})${words}`,
     };
   }
   return {
     status: "PASS",
     ok: true,
-    reason: `report-style-guard: PASS -- ${watched} path '${filePath}' carries no report-style signature`,
+    reason: `report-style-guard: PASS -- ${watched} path '${filePath}' carries no report-style signature${words}`,
   };
 }
 
