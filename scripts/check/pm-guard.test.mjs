@@ -1447,6 +1447,7 @@ test("(L12) HYK-517-1 a linux host, emulated (injected platform + a fake file sy
   const enoent = () => Object.assign(new Error("ENOENT"), { code: "ENOENT" });
   const identityOptions = {
     platform: "linux",
+    clock: () => 0,
     base: cwd,
     home: "/home/runner",
     hostNames: new Set(["localhost"]),
@@ -1507,4 +1508,122 @@ test("(L10) HYK-517-1 platform branches with hand-written expected values: a bac
       `trailing space: ${spaced.stderr}`,
     );
   });
+});
+
+// ---- HYK-517-pm-guard-empty-1: an answer with no real path is not an answer ----
+// The resolver can say "local" and still list no real path (`anyLocal: true`,
+// `outside: []`). Both checking loops then never run: before this piece that was
+// an allow. Every cell below injects a clock that never moves (no real clock) and
+// a stand-in resolver (no file of this machine is read, except the synthetic
+// temp folder that the temp-folder letters need).
+const EMPTY_CLOCK = { clock: () => 0 };
+const noRealPathRefusal = (filePath) =>
+  `pm-guard: PM may not write '${filePath}' — allow-list = control room (${CONTROL_ROOM_ROOT}) + scratchpad only — location unknown: no-real-path (HYK-517-1)`;
+const pmTool = (toolName, filePath, identity, identityOptions, env) =>
+  checkPmGuard({
+    role: "PM",
+    toolName,
+    filePath,
+    identity,
+    identityOptions: { ...EMPTY_CLOCK, ...identityOptions },
+    env: env ?? {
+      TEMP: "/nowhere-517",
+      TMP: "/nowhere-517",
+      TMPDIR: "/nowhere-517",
+    },
+  });
+
+test("(L13) HYK-517-pm-guard-empty-1 a resolver answer that is local but lists NO real path (anyLocal, outside []) = location unknown (no-real-path), refused: control-room letters and temp claude letters, Write and Edit, the exact words", () => {
+  withSyntheticTemp(({ claude, env }) => {
+    const tempFile = `${fwd(claude)}/sess/a.md`;
+    for (const tool of ["Write", "Edit"]) {
+      for (const [label, filePath] of [
+        ["control room letters", LETTERS_ALLOWED],
+        ["temp claude letters", tempFile],
+      ]) {
+        const empty = standInIdentity((text) =>
+          text === CONTROL_ROOM_ROOT ? located(REAL_ROOT) : located(),
+        );
+        const r = pmTool(tool, filePath, empty, undefined, env);
+        assert.equal(r.ok, false, `${tool} ${label}`);
+        assert.equal(r.reason, noRealPathRefusal(filePath), `${tool} ${label}`);
+        assert.equal(empty.asked.length, 2, "the root, then the target");
+      }
+    }
+  });
+});
+
+test("(L14) HYK-517-pm-guard-empty-1 the empty answer on ONE reading is enough to refuse: only the second reading (the folded text of a dot-dot spelling) is empty, or only the first one is", () => {
+  const spelled = `${CONTROL_ROOM_ROOT}/PM/../STATUS.md`;
+  const win = { platform: "win32" };
+  for (const emptyAt of [2, 3]) {
+    const identity = standInIdentity((text, n) =>
+      text === CONTROL_ROOM_ROOT
+        ? located(REAL_ROOT)
+        : n === emptyAt
+          ? located()
+          : located(`${REAL_ROOT}/STATUS.md`),
+    );
+    const r = pmTool("Write", spelled, identity, win);
+    assert.equal(r.ok, false, `empty at reading ${emptyAt}`);
+    assert.equal(r.reason, noRealPathRefusal(spelled), `reading ${emptyAt}`);
+  }
+});
+
+test("(L15) HYK-517-pm-guard-empty-1 control cells: a reading with a real path inside a root stays allowed (one reading, and both readings of a dot-dot spelling); the other refusals keep their own words", () => {
+  const spelled = `${CONTROL_ROOM_ROOT}/PM/../STATUS.md`;
+  const inside = (text) =>
+    text === CONTROL_ROOM_ROOT
+      ? located(REAL_ROOT)
+      : located(`${REAL_ROOT}/PM/a.md`);
+  const one = pmTool("Write", LETTERS_ALLOWED, standInIdentity(inside));
+  assert.deepEqual(one, {
+    ok: true,
+    reason: `pm-guard: PM write allowed for '${LETTERS_ALLOWED}'`,
+  });
+  const two = pmTool("Edit", spelled, standInIdentity(inside), {
+    platform: "win32",
+  });
+  assert.equal(two.ok, true, "both readings have a real path inside");
+  // The control room's own root answered empty: that closes only the control-room
+  // allow, with the cause it always had (not the new one).
+  const rootEmpty = pmTool(
+    "Write",
+    LETTERS_ALLOWED,
+    standInIdentity((text) =>
+      text === CONTROL_ROOM_ROOT ? located() : located(`${REAL_ROOT}/PM/a.md`),
+    ),
+  );
+  assert.equal(rootEmpty.ok, false);
+  assert.match(
+    rootEmpty.reason,
+    /location unknown: control-room-root:ambiguous/,
+  );
+  // A real path outside the roots and a non-answer keep their own words.
+  const outside = pmTool(
+    "Write",
+    LETTERS_ALLOWED,
+    standInIdentity((text) =>
+      text === CONTROL_ROOM_ROOT
+        ? located(REAL_ROOT)
+        : located("/real/repo/a.md"),
+    ),
+  );
+  assert.match(
+    outside.reason,
+    /real location outside the allow roots \(\/real\/repo\/a\.md\)/,
+  );
+  const unresolvable = pmTool(
+    "Write",
+    LETTERS_ALLOWED,
+    standInIdentity((text) =>
+      text === CONTROL_ROOM_ROOT
+        ? located(REAL_ROOT)
+        : { ...located(), anyLocal: false },
+    ),
+  );
+  assert.match(
+    unresolvable.reason,
+    /location unknown: unresolvable \(HYK-517-1\)$/,
+  );
 });
