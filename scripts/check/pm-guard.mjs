@@ -1,5 +1,5 @@
-import { readFileSync, realpathSync } from "node:fs";
-import { basename, dirname, isAbsolute } from "node:path";
+import { readFileSync, realpathSync, statSync } from "node:fs";
+import { basename, dirname, isAbsolute, win32 as win32Path } from "node:path";
 import { normalizeAbsolute } from "./path-normalize.mjs";
 
 const WRITE_TOOLS = new Set(["Edit", "Write", "MultiEdit", "NotebookEdit"]);
@@ -165,6 +165,214 @@ function isScratchpadPath(normalized, env) {
   return startsUnderScratchpad(real, root);
 }
 
+// ---------------------------------------------------------------------------
+// HYK-517 piece 1 (owner ruling 2026-12-17 1120 section 3 = A): the allow above
+// is decided by LETTERS only (a spelled control-room prefix, a temp-folder
+// spelling). A write the letters allow is now read once more by its REAL
+// location (path-identity's resolveForEnforce, the per-candidate `outside` list
+// HYK-512 2c added) and stays allowed only when EVERY candidate spelling is local
+// and lies inside one of the two allow roots: the control room's real root, or
+// `<this user's real temp root>/<scratchpad folder>/`. A candidate that lies
+// anywhere else (a junction or symlink into a repo, a hard-linked file, a
+// dot-dot that really leads out, a mixed set of candidates) or whose location is
+// not known (remote, unreadable, over the time budget, module missing) = refused.
+// A write the letters refuse is never looked at again (old refuse -> new allow
+// = 0). The refusal says the old words, then one added reason.
+// ---------------------------------------------------------------------------
+
+// Time budget of the whole location reading (root + target + dot-dot reading),
+// the same value path-identity's own shadow budget has (200 ms) unless the
+// injected options say otherwise.
+const LOCATION_BUDGET_FALLBACK_MS = 200;
+
+const oldRefusal = (filePath) =>
+  `pm-guard: PM may not write '${filePath}' — allow-list = control room (${CONTROL_ROOM_ROOT}) + scratchpad only`;
+
+const insideKey = (key, rootKey) =>
+  key === rootKey || key.startsWith(`${rootKey}/`);
+
+// A text whose `..` segments the writer folds before it opens the file: Node's
+// own win32 fold (not a fold rule of ours), windows only. null = nothing to read.
+function dotDotTexts(filePath, platform) {
+  if (platform !== "win32") return [];
+  return [...new Set([filePath, filePath.trim()])]
+    .filter((candidate) =>
+      candidate.replace(/\\/g, "/").split("/").includes(".."),
+    )
+    .map(nodeFold);
+}
+
+// What Node's own fold makes of the text (null = it throws).
+function nodeFold(candidate) {
+  try {
+    return win32Path.resolve(candidate);
+  } catch {
+    return null;
+  }
+}
+
+// The resolver's answer for one text (null = no usable answer: the module is
+// missing, has no resolveForEnforce, threw, or answered something that is not an
+// object). `spent` ms of the shared budget are already used.
+function askResolver(identity, text, identityOptions, spent) {
+  if (!identity || typeof identity.resolveForEnforce !== "function")
+    return null;
+  const budget =
+    identityOptions?.budgetMs ??
+    identity.SHADOW_BUDGET_MS ??
+    LOCATION_BUDGET_FALLBACK_MS;
+  try {
+    const found = identity.resolveForEnforce(text, {
+      ...identityOptions,
+      budgetMs: Math.max(0, budget - spent),
+    });
+    return found && typeof found === "object" ? found : null;
+  } catch {
+    return null;
+  }
+}
+
+// The one cause that makes an answer unusable for an allow (null = usable). No
+// repo root is handed to the resolver, so nothing can be `inside`: an answer that
+// lists one is not the answer asked for.
+function unusableCause(found) {
+  if (found.timedOut) return "timeout";
+  if (typeof found.unlocal === "string" && found.unlocal !== "") {
+    return found.unlocal;
+  }
+  if (!found.anyLocal) return "unresolvable";
+  if (!Array.isArray(found.outside)) return "outside-unavailable";
+  return Array.isArray(found.inside) && found.inside.length > 0
+    ? "unexpected-inside"
+    : null;
+}
+
+// -> { found, used } | { unknown: cause, used? } -- one text through the resolver,
+// the budget shared.
+function readLocation(identity, text, identityOptions, spent) {
+  const found = askResolver(identity, text, identityOptions, spent);
+  if (found === null) return { unknown: "module-unavailable" };
+  const used = spent + (Number(found.ms) || 0);
+  const cause = unusableCause(found);
+  return cause === null ? { found, used } : { unknown: cause, used };
+}
+
+// A file that exists and has more than one name (hard link) can be the same file
+// as one in a repo whatever its spelling; this guard does not know the repo, so a
+// multiply-named file is refused as "not known to be only here". A target that
+// does not exist yet (a PM's first write) or is not a file has no such name.
+function hardLinkCause(real, identityOptions) {
+  const stat = identityOptions?.statFn ?? statSync;
+  let st;
+  try {
+    st = stat(real, { bigint: true });
+  } catch {
+    return null;
+  }
+  if (!st || typeof st.isFile !== "function" || !st.isFile()) return null;
+  return Number(st.nlink) > 1 ? `hard-link:${Number(st.nlink)}` : null;
+}
+
+// The comparison key of a real path the resolver answered with. A backslash is a
+// separator only where the resolver ran as windows; elsewhere it is part of a
+// name (a different real file from the one the slashes would name).
+function identityKey(real, platform) {
+  const slashed = platform === "win32" ? real.replace(/\\/g, "/") : real;
+  return fold(slashed.replace(/\/+$/, ""));
+}
+
+// One real path against the two allow roots (already keyed).
+function insideAllowRoots(real, controlKey, scratchRootKey, platform) {
+  const key = identityKey(real, platform);
+  if (controlKey !== null && insideKey(key, controlKey)) return true;
+  return scratchRootKey !== null && startsUnderScratchpad(key, scratchRootKey);
+}
+
+// The real root of the control room (the constant, read through the same
+// resolver as the write) -> { key, cause, spent }. Not readable = key null and
+// ONLY the control-room allow closes; the temp-folder allow is a separate root
+// (HYK-512-pm-temp-1: null = closed).
+function controlRoot(identity, identityOptions, platform) {
+  const root = readLocation(identity, CONTROL_ROOM_ROOT, identityOptions, 0);
+  const single = root.found && root.found.outside.length === 1;
+  return {
+    key: single ? identityKey(root.found.outside[0], platform) : null,
+    cause: single ? null : `control-room-root:${root.unknown ?? "ambiguous"}`,
+    spent: root.used ?? 0,
+  };
+}
+
+// The spelled text, and the same text folded by Node's own win32 fold where the
+// spelling has a `..` (windows only), each read through the resolver:
+// -> { reals } (every candidate's real path) | { unknown: cause }.
+function readTargets(identity, filePath, identityOptions, platform, spent) {
+  const reals = [];
+  let used = spent;
+  for (const text of [filePath, ...dotDotTexts(filePath, platform)]) {
+    if (text === null) return { unknown: "dot-dot:fold-unknown" };
+    const read = readLocation(identity, text, identityOptions, used);
+    if (read.unknown) {
+      return {
+        unknown: text === filePath ? read.unknown : `dot-dot:${read.unknown}`,
+      };
+    }
+    used = read.used;
+    reals.push(...read.found.outside);
+  }
+  return { reals };
+}
+
+// -> { ok: true } | { ok: false, why: "outside" | "unknown", detail }
+function recheckLocation({ filePath, env, identity, identityOptions }) {
+  const platform = identityOptions?.platform ?? process.platform;
+  const unknown = (cause) => ({ ok: false, why: "unknown", detail: cause });
+  const control = controlRoot(identity, identityOptions, platform);
+  const tempRoot = resolveTempRoot(env);
+  const read = readTargets(
+    identity,
+    filePath,
+    identityOptions,
+    platform,
+    control.spent,
+  );
+  if (read.unknown) return unknown(read.unknown);
+
+  for (const real of read.reals) {
+    if (insideAllowRoots(real, control.key, tempRoot, platform)) continue;
+    // Not inside a root that could be read: when the control room's own root
+    // could not be read, that is the reason (this write may be the one it would
+    // have allowed); otherwise it is simply somewhere else.
+    if (control.cause !== null) return unknown(control.cause);
+    return { ok: false, why: "outside", detail: real };
+  }
+  for (const real of read.reals) {
+    const cause = hardLinkCause(real, identityOptions);
+    if (cause !== null) return unknown(cause);
+  }
+  return { ok: true };
+}
+
+// The verdict for a write the letters allow: allowed as is when no resolver is
+// given (`identity` undefined = the letters verdict alone), otherwise only when
+// the real location says so; the refusal is the old words plus one reason.
+function verdictAfterLetters({ filePath, env, identity, identityOptions }) {
+  const allowed = {
+    ok: true,
+    reason: `pm-guard: PM write allowed for '${filePath}'`,
+  };
+  if (identity === undefined) return allowed;
+  const located = recheckLocation({ filePath, env, identity, identityOptions });
+  if (located.ok) return allowed;
+  const because =
+    located.why === "outside"
+      ? `real location outside the allow roots (${located.detail})`
+      : `location unknown: ${located.detail}`;
+  return {
+    ok: false,
+    reason: `${oldRefusal(filePath)} — ${because} (HYK-517-1)`,
+  };
+}
+
 // PM-only PreToolUse guard: outside a PM session this is a no-op (other
 // roles are role-guard's concern). Inside a PM session, writes are
 // allow-listed to the control room + scratchpad, and Linear's write MCP
@@ -173,7 +381,22 @@ function isScratchpadPath(normalized, env) {
 // `env` (default: the real process environment) is where the user's temp root
 // is read from; tests inject a synthetic one. The hook entry point below never
 // passes it.
-export function checkPmGuard({ role, toolName, filePath, env = process.env }) {
+//
+// HYK-517-1: `identity` is the path-identity module (or a stand-in). Given
+// (the hook entry point always gives it: the module, or null when it could not be
+// loaded) a write the letters allow is read once more by its real location (see
+// the block above); `undefined` = the letters verdict alone, which is what the
+// pure helpers and the older cells of this file exercise. `identityOptions`
+// carries the test seams of the resolver (clock, budgetMs, platform, statFn,
+// realpathFn); the hook entry point never passes them.
+export function checkPmGuard({
+  role,
+  toolName,
+  filePath,
+  env = process.env,
+  identity,
+  identityOptions,
+}) {
   if (role !== "PM") {
     return { ok: true, reason: "pm-guard: not a PM session; not regulated" };
   }
@@ -198,13 +421,11 @@ export function checkPmGuard({ role, toolName, filePath, env = process.env }) {
 
   const normalized = normalizeAbsolute(filePath);
   if (isControlRoomPath(normalized) || isScratchpadPath(normalized, env)) {
-    return { ok: true, reason: `pm-guard: PM write allowed for '${filePath}'` };
+    // The letters allow it. Only this branch is read by real location.
+    return verdictAfterLetters({ filePath, env, identity, identityOptions });
   }
 
-  return {
-    ok: false,
-    reason: `pm-guard: PM may not write '${filePath}' — allow-list = control room (${CONTROL_ROOM_ROOT}) + scratchpad only`,
-  };
+  return { ok: false, reason: oldRefusal(filePath) };
 }
 
 const invokedDirectly =
@@ -230,10 +451,23 @@ if (invokedDirectly) {
   const toolInput = hookInput.tool_input || {};
   const filePath = toolInput.file_path || toolInput.notebook_path;
 
+  // HYK-517-1: the real location of a write the letters allow is read through
+  // path-identity. Loaded lazily inside try/catch (a missing or broken module =
+  // null = location unknown: only the allow closes, a copy of this file without it
+  // keeps loading).
+  let identity = null;
+  if (process.env.HARNESS_ROLE === "PM") {
+    try {
+      identity = await import("./path-identity.mjs");
+    } catch {
+      identity = null;
+    }
+  }
   const result = checkPmGuard({
     role: process.env.HARNESS_ROLE,
     toolName,
     filePath,
+    identity,
   });
   // HYK-512 slice 1 (shadow): verdict above is final; compute-only + record.
   // Loaded lazily inside try/catch (a missing/broken module never reaches the

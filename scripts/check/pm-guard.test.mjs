@@ -880,3 +880,631 @@ test("(T9) the real hook entry point reads the temp root from ITS environment: i
     );
   });
 });
+
+// ---------------------------------------------------------------------------
+// HYK-517 piece 1 (owner ruling 2026-12-17 1120 section 3 = A): a write the
+// LETTERS allow (spelled control room, temp-folder spelling) is read once more by
+// its REAL location and stays allowed only when every candidate spelling is local
+// and inside one of the two allow roots (the control room's real root, <real temp
+// root>/claude). Mixed or unknown location = refused; a write the letters refuse
+// is never looked at again. The cells below are new; the cells above are
+// untouched.
+//
+// How a synthetic control room reaches the real hook entry point: the same way the
+// installer does it -- a COPY of pm-guard.mjs (+ path-normalize.mjs, + path-
+// identity.mjs unless a cell wants it missing) in a sandbox folder whose one
+// `export const CONTROL_ROOM_ROOT = "...";` line is rewritten to the synthetic
+// folder (install.mjs substitutePmGuardControlRoom rewrites exactly that line).
+// No environment switch and no extra parameter is added to the hook for tests: a
+// guard whose allow root could be moved by its own environment would be a hole.
+// Every folder here is a mkdtemp folder (removed in `finally`, links first); no
+// real control-room, interpreter or repo file is written.
+// ---------------------------------------------------------------------------
+import { linkSync } from "node:fs";
+import * as realIdentity from "./path-identity.mjs";
+
+const CONTROL_ROOT_LINE = /^export const CONTROL_ROOM_ROOT = "[^"\n]*";$/m;
+
+function makeHookCopy(
+  top,
+  controlRoot,
+  { withIdentity = true, name = "hook-copy" } = {},
+) {
+  const dir = join(top, name, "scripts", "check");
+  mkdirSync(dir, { recursive: true });
+  const here = dirname(PM_GUARD_CLI);
+  const source = readFileSync(PM_GUARD_CLI, "utf8");
+  assert.match(source, CONTROL_ROOT_LINE, "the one substitutable line exists");
+  writeFileSync(
+    join(dir, "pm-guard.mjs"),
+    source.replace(
+      CONTROL_ROOT_LINE,
+      `export const CONTROL_ROOM_ROOT = "${fwd(controlRoot)}";`,
+    ),
+  );
+  copyFileSync(
+    join(here, "path-normalize.mjs"),
+    join(dir, "path-normalize.mjs"),
+  );
+  if (withIdentity) {
+    copyFileSync(
+      join(here, "path-identity.mjs"),
+      join(dir, "path-identity.mjs"),
+    );
+  }
+  return join(dir, "pm-guard.mjs");
+}
+
+function runHookCopy(script, { role = "PM", tool, filePath, env }) {
+  const childEnv = { ...process.env, ...env, HARNESS_ROLE: role };
+  delete childEnv[SHADOW_ENV];
+  if (role === undefined) delete childEnv.HARNESS_ROLE;
+  const toolInput =
+    tool === "Edit"
+      ? { file_path: filePath, old_string: "a", new_string: "b" }
+      : { file_path: filePath, content: "x" };
+  const r = spawnSync(process.execPath, [script], {
+    input: JSON.stringify({ tool_name: tool, tool_input: toolInput }),
+    encoding: "utf8",
+    env: childEnv,
+  });
+  return { status: r.status, stderr: r.stderr };
+}
+
+// The synthetic machine: <top>/ctrl (control room, with PM/), repo/ (a worktree),
+// main-clone/, interp/ (a sibling of the control room), home/, and the synthetic
+// temp root with its claude folder (from withSyntheticTemp). Links: ctrl/jx and
+// <claude>/jt are junctions into repo/; ctrl/PM/hl.txt is a hard link of
+// repo/hard.txt.
+function withPmMachine(fn) {
+  return withSyntheticTemp((m) => {
+    const { top, claude, link } = m;
+    const dirs = {
+      ctrl: join(top, "ctrl"),
+      repo: join(top, "repo"),
+      clone: join(top, "main-clone"),
+      interp: join(top, "interp", "받는함"),
+      home: join(top, "home", "Documents"),
+    };
+    mkdirSync(join(dirs.ctrl, "PM"), { recursive: true });
+    mkdirSync(join(dirs.repo, "src"), { recursive: true });
+    mkdirSync(join(dirs.clone, "src"), { recursive: true });
+    mkdirSync(dirs.interp, { recursive: true });
+    mkdirSync(dirs.home, { recursive: true });
+    writeFileSync(join(dirs.repo, "hard.txt"), "x");
+    link(dirs.repo, join(dirs.ctrl, "jx"));
+    link(dirs.repo, join(claude, "jt"));
+    // The other way round: repo-side names that really lead INTO an allow root.
+    // The letters refuse them today, and they must stay refused (old refuse ->
+    // new allow = 0).
+    link(dirs.ctrl, join(dirs.repo, "to-ctrl"));
+    link(claude, join(dirs.repo, "to-claude"));
+    linkSync(join(dirs.repo, "hard.txt"), join(dirs.ctrl, "PM", "hl.txt"));
+    const script = makeHookCopy(top, dirs.ctrl);
+    return fn({ ...m, ...dirs, script });
+  });
+}
+
+const PM_OLD_WORDS = (filePath) =>
+  `pm-guard: PM may not write '${filePath}' — allow-list = control room (`;
+
+test("(L1) HYK-517-1 hook CLI table, synthetic machine: control room PM folder / STATUS.md / temp claude stay allowed; repo, main clone, interpreter, home, junction into a repo (control room side and temp side), hard link, unknown host are refused -- Write and Edit", () => {
+  withPmMachine(({ ctrl, repo, clone, interp, home, claude, env, script }) => {
+    const c = fwd(ctrl);
+    const rows = [
+      // [label, spelled path, expected exit code]
+      ["1 worktree repo file", `${fwd(repo)}/src/feature.mjs`, 2],
+      ["2 main clone path", `${fwd(clone)}/src/feature.mjs`, 2],
+      ["3 control room PM folder", `${c}/PM/new/deeper/pm-task.md`, 0],
+      ["4 control room STATUS.md", `${c}/STATUS.md`, 0],
+      ["5 interpreter inbox", `${fwd(interp)}/알림-합성.md`, 2],
+      ["6 temp claude folder", `${fwd(claude)}/sess/a.md`, 0],
+      ["7 home, somewhere else", `${fwd(home)}/note.md`, 2],
+      [
+        "8a control-room spelling, real = repo (junction)",
+        `${c}/jx/src/new.md`,
+        2,
+      ],
+      [
+        "8b control-room spelling, real = repo (hard link)",
+        `${c}/PM/hl.txt`,
+        2,
+      ],
+      ["9a dot-dot that stays inside", `${c}/PM/../STATUS.md`, 0],
+      [
+        "9b dot-dot that leaves the control room",
+        `${c}/PM/../../repo/src/x.md`,
+        2,
+      ],
+      [
+        "11 temp claude spelling, real = repo (junction)",
+        `${fwd(claude)}/jt/src/new.md`,
+        2,
+      ],
+      ["12 unknown host (remote UNC)", "//no-such-host-517/share/x.md", 2],
+      [
+        "13a repo spelling, real = control room (stays refused)",
+        `${fwd(repo)}/to-ctrl/PM/x.md`,
+        2,
+      ],
+      [
+        "13b repo spelling, real = temp claude (stays refused)",
+        `${fwd(repo)}/to-claude/sess/x.md`,
+        2,
+      ],
+    ];
+    for (const tool of ["Write", "Edit"]) {
+      for (const [label, filePath, expected] of rows) {
+        const r = runHookCopy(script, { tool, filePath, env });
+        assert.equal(r.status, expected, `${tool} ${label}: ${r.stderr}`);
+        if (expected === 0) {
+          assert.equal(r.stderr, "", `${tool} ${label}: allow is silent`);
+        } else {
+          assert.ok(
+            r.stderr.startsWith(PM_OLD_WORDS(filePath)),
+            `${tool} ${label}: the refusal keeps the old words first: ${r.stderr}`,
+          );
+        }
+      }
+    }
+  });
+});
+
+test("(L2) HYK-517-1 a write the letters already refused keeps EXACTLY the old words; one the letters allowed and the real location refuses gets the old words + one reason", () => {
+  withPmMachine(({ ctrl, repo, claude, env, script }) => {
+    const c = fwd(ctrl);
+    const oldRefused = runHookCopy(script, {
+      tool: "Write",
+      filePath: `${fwd(repo)}/src/feature.mjs`,
+      env,
+    });
+    assert.equal(
+      oldRefused.stderr,
+      `${PM_OLD_WORDS(`${fwd(repo)}/src/feature.mjs`)}${fwd(ctrl)}) + scratchpad only\n`,
+      "old refusal: no added reason",
+    );
+    const viaJunction = runHookCopy(script, {
+      tool: "Write",
+      filePath: `${c}/jx/src/new.md`,
+      env,
+    });
+    const head = `${PM_OLD_WORDS(`${c}/jx/src/new.md`)}${fwd(ctrl)}) + scratchpad only — `;
+    assert.ok(viaJunction.stderr.startsWith(head), viaJunction.stderr);
+    assert.match(
+      viaJunction.stderr.slice(head.length),
+      /^real location outside the allow roots \(.+\) \(HYK-517-1\)\n$/,
+    );
+    // A temp-folder spelling whose real location is elsewhere (a junction out of
+    // the claude folder) was already refused by the letters branch itself
+    // (HYK-512-pm-temp-1 resolves the real location there): old words, nothing added.
+    const tempJunction = runHookCopy(script, {
+      tool: "Write",
+      filePath: `${fwd(claude)}/jt/src/new.md`,
+      env,
+    });
+    assert.equal(tempJunction.status, 2);
+    assert.ok(!/HYK-517-1/.test(tempJunction.stderr), tempJunction.stderr);
+  });
+});
+
+test("(L3) HYK-517-1 location unknown = refused, whatever the cause: the hook copy has no path-identity.mjs / a broken one -> every write the letters allow is refused (module-unavailable); the letters-refused ones keep the old words; a non-PM role is untouched", () => {
+  withSyntheticTemp(({ top, claude, env }) => {
+    const ctrl = join(top, "ctrl");
+    mkdirSync(join(ctrl, "PM"), { recursive: true });
+    const missing = makeHookCopy(top, ctrl, { withIdentity: false });
+    const allowedByLetters = [
+      `${fwd(ctrl)}/PM/a.md`,
+      `${fwd(claude)}/sess/a.md`,
+    ];
+    for (const filePath of allowedByLetters) {
+      const r = runHookCopy(missing, { tool: "Write", filePath, env });
+      assert.equal(r.status, 2, filePath);
+      assert.match(r.stderr, /location unknown: module-unavailable/);
+    }
+    const refusedByLetters = runHookCopy(missing, {
+      tool: "Write",
+      filePath: `${fwd(top)}/elsewhere/a.md`,
+      env,
+    });
+    assert.equal(refusedByLetters.status, 2);
+    assert.ok(!/HYK-517-1/.test(refusedByLetters.stderr), "old words only");
+    assert.equal(
+      runHookCopy(missing, {
+        role: "CODER",
+        tool: "Write",
+        filePath: `${fwd(ctrl)}/PM/a.md`,
+        env,
+      }).status,
+      0,
+      "not a PM session: not regulated",
+    );
+    // A broken module (throws at load) is the same as a missing one.
+    writeFileSync(
+      join(dirname(missing), "path-identity.mjs"),
+      "throw new Error('boom at load');",
+    );
+    const broken = runHookCopy(missing, {
+      tool: "Write",
+      filePath: `${fwd(ctrl)}/PM/a.md`,
+      env,
+    });
+    assert.equal(broken.status, 2);
+    assert.match(broken.stderr, /location unknown: module-unavailable/);
+  });
+});
+
+// ---- the verdict function with a stand-in resolver (no file system) ----------
+// `standIn` answers resolveForEnforce from a table keyed by the text it is asked
+// about; it records every text and the budget it was given.
+function standInIdentity(answers) {
+  const asked = [];
+  return {
+    asked,
+    resolveForEnforce(text, options) {
+      asked.push({ text, budgetMs: options.budgetMs });
+      const answer =
+        typeof answers === "function" ? answers(text, asked.length) : answers;
+      if (answer instanceof Error) throw answer;
+      return answer;
+    },
+  };
+}
+const REAL_ROOT = "/real/control-room";
+const located = (...outside) => ({
+  inside: [],
+  anyLocal: true,
+  unlocal: null,
+  outside,
+  timedOut: false,
+  ms: 1,
+});
+const LETTERS_ALLOWED = `${CONTROL_ROOM_ROOT}/PM/a.md`;
+const pmWith = (identity, identityOptions, filePath = LETTERS_ALLOWED, env) =>
+  checkPmGuard({
+    role: "PM",
+    toolName: "Write",
+    filePath,
+    identity,
+    identityOptions,
+    env: env ?? {
+      TEMP: "/nowhere-517",
+      TMP: "/nowhere-517",
+      TMPDIR: "/nowhere-517",
+    },
+  });
+
+test("(L4) HYK-517-1 the rule on the resolver's answer: every candidate local AND inside a root -> allow; one candidate outside (mixed), or a location not known (timeout, remote, unresolvable, no outside field, an inside answer, a throwing / missing module) -> refuse", () => {
+  const rootAnswer = located(REAL_ROOT);
+  const ask = (target) =>
+    standInIdentity((text) =>
+      text === CONTROL_ROOM_ROOT ? rootAnswer : target,
+    );
+  const verdict = (target, opts) => pmWith(ask(target), opts);
+
+  assert.equal(verdict(located(`${REAL_ROOT}/PM/a.md`)).ok, true, "inside");
+  assert.equal(
+    verdict(located(`${REAL_ROOT}/PM/a.md`, `${REAL_ROOT}/PM/b.md`)).ok,
+    true,
+    "two candidates, both inside",
+  );
+  const mixed = verdict(located(`${REAL_ROOT}/PM/a.md`, "/real/repo/a.md"));
+  assert.equal(mixed.ok, false, "mixed: one candidate in a repo");
+  assert.match(
+    mixed.reason,
+    /real location outside the allow roots \(\/real\/repo\/a\.md\)/,
+  );
+  assert.equal(
+    verdict(located(`${REAL_ROOT}-sibling/PM/a.md`)).ok,
+    false,
+    "a sibling folder whose name merely starts like the root",
+  );
+  const causes = [
+    [{ ...located(), timedOut: true }, "timeout"],
+    [{ ...located(), unlocal: "remote:unc-remote" }, "remote:unc-remote"],
+    [
+      { ...located(), unlocal: "noncanonical:trailing-dot-space" },
+      "noncanonical:trailing-dot-space",
+    ],
+    [{ ...located(), anyLocal: false }, "unresolvable"],
+    [
+      { inside: [], anyLocal: true, unlocal: null, timedOut: false, ms: 1 },
+      "outside-unavailable",
+    ],
+    [
+      {
+        ...located(`${REAL_ROOT}/PM/a.md`),
+        inside: [{ relative: "x", why: "inside" }],
+      },
+      "unexpected-inside",
+    ],
+    [null, "module-unavailable"],
+    [new Error("boom"), "module-unavailable"],
+  ];
+  for (const [answer, cause] of causes) {
+    const r = verdict(answer);
+    assert.equal(r.ok, false, cause);
+    assert.match(r.reason, new RegExp(`location unknown: ${cause}`), cause);
+  }
+  assert.equal(pmWith(null).ok, false, "no module");
+  assert.match(
+    pmWith(null).reason,
+    /location unknown: control-room-root:module-unavailable|location unknown: module-unavailable/,
+  );
+  assert.equal(pmWith({}).ok, false, "a module without resolveForEnforce");
+});
+
+test("(L5) HYK-517-1 a write the letters refuse is never read by location (old refuse -> new allow = 0); identity undefined = the letters verdict alone", () => {
+  const spy = standInIdentity(() => located(`${REAL_ROOT}/x`));
+  const refused = pmWith(spy, undefined, OTHER_REPO_FILE);
+  assert.equal(refused.ok, false);
+  assert.equal(
+    refused.reason,
+    `pm-guard: PM may not write '${OTHER_REPO_FILE}' — allow-list = control room (${CONTROL_ROOM_ROOT}) + scratchpad only`,
+    "old words, no added reason",
+  );
+  assert.equal(spy.asked.length, 0, "the resolver was not asked");
+  // Not a write tool / not PM / Linear: decided before the location is read.
+  const notWrite = checkPmGuard({
+    role: "PM",
+    toolName: "Read",
+    filePath: LETTERS_ALLOWED,
+    identity: spy,
+  });
+  assert.equal(notWrite.ok, true);
+  assert.equal(spy.asked.length, 0);
+  // Letters only (no identity given): the old verdict, byte for byte.
+  const lettersOnly = checkPmGuard({
+    role: "PM",
+    toolName: "Write",
+    filePath: LETTERS_ALLOWED,
+  });
+  assert.deepEqual(lettersOnly, {
+    ok: true,
+    reason: `pm-guard: PM write allowed for '${LETTERS_ALLOWED}'`,
+  });
+});
+
+test("(L6) HYK-517-1 the control room's real root unreadable closes ONLY the control-room allow: the temp-folder allow (a separate root) stays", () => {
+  withSyntheticTemp(({ claude, env }) => {
+    const target = `${fwd(claude)}/sess/a.md`;
+    const realTarget = realpathSync.native(join(claude, "sess"));
+    const answers = (text) =>
+      text === CONTROL_ROOM_ROOT
+        ? { ...located(), timedOut: true }
+        : text === target
+          ? located(`${fwd(realTarget)}/a.md`)
+          : located(`${REAL_ROOT}/PM/a.md`);
+    const temp = pmWith(standInIdentity(answers), undefined, target, env);
+    assert.equal(temp.ok, true, "temp claude write: allowed");
+    const control = pmWith(
+      standInIdentity(answers),
+      undefined,
+      LETTERS_ALLOWED,
+      env,
+    );
+    assert.equal(control.ok, false, "control room write: closed");
+    assert.match(control.reason, /location unknown: control-room-root:timeout/);
+  });
+});
+
+test("(L7) HYK-517-1 the time budget is shared by the root read, the target read and the dot-dot read, and runs on an injected clock (never the real one)", () => {
+  // The real resolver, an injected clock that moves 10 per reading, a 5 budget:
+  // the first checkpoint is already over budget -> timeout -> refused.
+  let now = 0;
+  const clock = () => {
+    now += 10;
+    return now;
+  };
+  const slow = pmWith(realIdentity, { clock, budgetMs: 5 });
+  assert.equal(slow.ok, false);
+  assert.match(slow.reason, /location unknown: timeout/);
+  // The budget the resolver is handed shrinks by what the earlier reads used.
+  const answers = (text) =>
+    text === CONTROL_ROOM_ROOT
+      ? { ...located(REAL_ROOT), ms: 60 }
+      : { ...located(`${REAL_ROOT}/PM/a.md`), ms: 30 };
+  const spy = standInIdentity(answers);
+  assert.equal(pmWith(spy, { budgetMs: 200 }).ok, true);
+  assert.deepEqual(
+    spy.asked.map((a) => a.budgetMs),
+    [200, 140],
+    "root read gets the whole budget, the target read what is left",
+  );
+  // A target read that used the whole rest of the budget is refused as a timeout.
+  const used = standInIdentity((text) =>
+    text === CONTROL_ROOM_ROOT
+      ? { ...located(REAL_ROOT), ms: 60 }
+      : { ...located(), timedOut: true, ms: 140 },
+  );
+  assert.match(
+    pmWith(used, { budgetMs: 200 }).reason,
+    /location unknown: timeout/,
+  );
+});
+
+test("(L8) HYK-517-1 dot-dot second reading (windows spelling folded by Node's own win32 fold): the folded text is read too and BOTH readings must be inside; elsewhere nothing extra is read", () => {
+  const spelled = `${CONTROL_ROOM_ROOT}/PM/../STATUS.md`;
+  const insideBoth = standInIdentity((text) =>
+    text === CONTROL_ROOM_ROOT
+      ? located(REAL_ROOT)
+      : located(`${REAL_ROOT}/x.md`),
+  );
+  assert.equal(pmWith(insideBoth, { platform: "win32" }, spelled).ok, true);
+  assert.equal(insideBoth.asked.length, 3, "root, spelled text, folded text");
+  assert.ok(
+    !/\.\./.test(insideBoth.asked[2].text),
+    "the third reading is the folded text",
+  );
+  const foldLeaves = standInIdentity((text, n) =>
+    text === CONTROL_ROOM_ROOT
+      ? located(REAL_ROOT)
+      : n === 2
+        ? located(`${REAL_ROOT}/x.md`)
+        : located("/real/repo/x.md"),
+  );
+  const refused = pmWith(foldLeaves, { platform: "win32" }, spelled);
+  assert.equal(refused.ok, false, "the folded reading leaves the control room");
+  assert.match(refused.reason, /real location outside the allow roots/);
+  const foldUnknown = standInIdentity((text, n) =>
+    text === CONTROL_ROOM_ROOT || n === 2
+      ? located(text === CONTROL_ROOM_ROOT ? REAL_ROOT : `${REAL_ROOT}/x.md`)
+      : { ...located(), unlocal: "unresolvable:EACCES" },
+  );
+  assert.match(
+    pmWith(foldUnknown, { platform: "win32" }, spelled).reason,
+    /location unknown: dot-dot:unresolvable:EACCES/,
+  );
+  const elsewhere = standInIdentity((text) =>
+    text === CONTROL_ROOM_ROOT
+      ? located(REAL_ROOT)
+      : located(`${REAL_ROOT}/x.md`),
+  );
+  assert.equal(pmWith(elsewhere, { platform: "linux" }, spelled).ok, true);
+  assert.equal(elsewhere.asked.length, 2, "not windows: no folded reading");
+});
+
+test("(L9) HYK-517-1 a hard-linked file (more than one name) is refused as not known to be only here; a new file, a directory and a single-name file are not", () => {
+  const answers = (text) =>
+    text === CONTROL_ROOM_ROOT
+      ? located(REAL_ROOT)
+      : located(`${REAL_ROOT}/PM/a.md`);
+  const stat = (over) => () => ({
+    isFile: () => true,
+    nlink: 1n,
+    ...over,
+  });
+  const run = (statFn) => pmWith(standInIdentity(answers), { statFn });
+  assert.equal(run(stat({})).ok, true, "one name");
+  const linked = run(stat({ nlink: 2n }));
+  assert.equal(linked.ok, false);
+  assert.match(linked.reason, /location unknown: hard-link:2/);
+  assert.equal(
+    run(stat({ nlink: 3n, isFile: () => false })).ok,
+    true,
+    "a directory",
+  );
+  assert.equal(
+    run(() => {
+      const e = new Error("no such file");
+      e.code = "ENOENT";
+      throw e;
+    }).ok,
+    true,
+    "a first write: the file does not exist yet",
+  );
+});
+
+test("(L11) HYK-517-1 the control room's REAL root is what counts, not the spelled constant: a hook copy whose constant is a link to the control room allows the real folder's files and still refuses a junction inside it that leads out", () => {
+  withPmMachine(({ top, ctrl, env, link }) => {
+    const alias = join(top, "ctrl-alias");
+    link(ctrl, alias);
+    const script = makeHookCopy(top, alias, { name: "hook-copy-alias" });
+    const a = fwd(alias);
+    const through = runHookCopy(script, {
+      tool: "Write",
+      filePath: `${a}/PM/via-alias.md`,
+      env,
+    });
+    assert.equal(
+      through.status,
+      0,
+      `spelled through the alias: ${through.stderr}`,
+    );
+    const real = runHookCopy(script, {
+      tool: "Write",
+      filePath: `${fwd(ctrl)}/PM/via-real.md`,
+      env,
+    });
+    assert.equal(
+      real.status,
+      2,
+      "the real folder's own spelling is not the constant's spelling: letters refuse",
+    );
+    const out = runHookCopy(script, {
+      tool: "Write",
+      filePath: `${a}/jx/src/new.md`,
+      env,
+    });
+    assert.equal(
+      out.status,
+      2,
+      `a junction inside it that leads out: ${out.stderr}`,
+    );
+    assert.match(out.stderr, /real location outside the allow roots/);
+  });
+});
+
+test("(L12) HYK-517-1 a linux host, emulated (injected platform + a fake file system where only the working folder chain exists, no file of this machine is touched): the constant's own spelling is read as the same folder and stays allowed; a backslash spelling is a different, single name there and is refused", () => {
+  const cwd = "/home/runner/work/h/h";
+  const chain = new Set([
+    "/",
+    "/home",
+    "/home/runner",
+    "/home/runner/work",
+    "/home/runner/work/h",
+    cwd,
+  ]);
+  const enoent = () => Object.assign(new Error("ENOENT"), { code: "ENOENT" });
+  const identityOptions = {
+    platform: "linux",
+    base: cwd,
+    home: "/home/runner",
+    hostNames: new Set(["localhost"]),
+    statFn: (p) => {
+      if (chain.has(p)) {
+        return { ino: 1n, dev: 1n, nlink: 1n, isFile: () => false };
+      }
+      throw enoent();
+    },
+    realpathFn: (p) => {
+      if (chain.has(p)) return p;
+      throw enoent();
+    },
+  };
+  const env = {
+    TMPDIR: "/nowhere-517",
+    TMP: "/nowhere-517",
+    TEMP: "/nowhere-517",
+  };
+  const verdict = (filePath) =>
+    checkPmGuard({
+      role: "PM",
+      toolName: "Write",
+      filePath,
+      env,
+      identity: realIdentity,
+      identityOptions,
+    });
+  assert.equal(verdict(`${CONTROL_ROOM_ROOT}/STATUS.md`).ok, true);
+  assert.equal(verdict(`${CONTROL_ROOM_ROOT}/PM/relay/pm-task.md`).ok, true);
+  const backslashed = `${CONTROL_ROOM_ROOT.replace(/\//g, "\\")}\\PM\\relay\\pm-task.md`;
+  const refused = verdict(backslashed);
+  assert.equal(
+    refused.ok,
+    false,
+    "a backslash is a name character on this host",
+  );
+  assert.match(refused.reason, /real location outside the allow roots/);
+});
+
+test("(L10) HYK-517-1 platform branches with hand-written expected values: a backslash-spelled control-room path is allowed where the backslash is a separator (windows) and refused where it is a name character (elsewhere: the raw spelling then lies under the working folder = a mixed candidate set); a trailing-space name is refused on windows (not a canonical name) and allowed elsewhere (an ordinary name)", () => {
+  withPmMachine(({ ctrl, env, script }) => {
+    const backslashed = `${ctrl.replace(/[\\/]/g, "\\")}\\PM\\x.md`;
+    const r = runHookCopy(script, {
+      tool: "Write",
+      filePath: backslashed,
+      env,
+    });
+    assert.equal(r.status, WIN ? 0 : 2, `backslash spelling: ${r.stderr}`);
+    const spaced = runHookCopy(script, {
+      tool: "Write",
+      filePath: `${fwd(ctrl)}/PM/x.md `,
+      env,
+    });
+    assert.equal(
+      spaced.status,
+      WIN ? 2 : 0,
+      `trailing space: ${spaced.stderr}`,
+    );
+  });
+});

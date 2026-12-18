@@ -98,8 +98,8 @@
         }
       ],
       "hyk267_layer_note": "This matcher (and pm-guard.mjs's own LINEAR_WRITE_TOOL_RE) is the 2nd-layer, name-matching defense, principled-incomplete by construction -- it only lists mcp__ prefixes for connectors known today (linear-server, claude_ai_Linear as of HYK-273/HYK-267). The 1st layer is keeping the session's MCP config empty at launch so no mcp__* tool exists to call; that layer lives in the session's launch line, not in this manifest, and this checker cannot verify it. Do not read a passing selfcheck against this matcher as 'Linear writes are blocked' -- read it as 'the connectors we know about today are blocked.'",
-      "expected_bad": "HARNESS_ROLE=PM writes inside the repo or a non-control-room path, or calls a save_/create_/delete_ tool under mcp__linear-server__ or mcp__claude_ai_Linear__ -> exit 2",
-      "expected_good": "HARNESS_ROLE=PM writes inside the control room / scratchpad -> exit 0",
+      "expected_bad": "HARNESS_ROLE=PM writes inside the repo or a non-control-room path, or calls a save_/create_/delete_ tool under mcp__linear-server__ or mcp__claude_ai_Linear__, or writes a path whose SPELLING is the control room / scratchpad but whose REAL location (junction, symlink, hard-linked file, mixed candidate spellings) is not wholly inside the control room's real root or <real temp root>/<scratchpad folder>/, or whose real location is not known (remote, unreadable, over the time budget, path-identity.mjs missing) (HYK-517-1) -> exit 2",
+      "expected_good": "HARNESS_ROLE=PM writes inside the control room / scratchpad and its real location is inside one of those two roots -> exit 0",
       "hyk512_shadow_note": "HYK-512 slice 1: the expected behavior above (exit code, stdout, stderr) is unchanged. For HARNESS_ROLE=PM only, after the verdict is final the entry point also computes a location+identity judgement (scripts/check/path-identity.mjs) and, only when env HARNESS_PATH_SHADOW_LOG is set, appends a divergence / timeout line -- see the path-shadow entry.",
       "failure_exit": 2,
       "uncertain_exit": 0,
