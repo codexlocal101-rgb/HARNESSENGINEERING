@@ -317,6 +317,10 @@ function readTargets(identity, filePath, identityOptions, platform, spent) {
       };
     }
     used = read.used;
+    // HYK-517-pm-guard-empty-1: an answer that lists no real path says nothing
+    // about where this spelling lands, and both checking loops would never run on
+    // it (an allow by default). One reading without a real path = location unknown.
+    if (read.found.outside.length === 0) return { unknown: "no-real-path" };
     reals.push(...read.found.outside);
   }
   return { reals };
