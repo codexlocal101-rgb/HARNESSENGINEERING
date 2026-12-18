@@ -1381,3 +1381,81 @@ test("the module exposes no path that writes except the guarded recorder", async
     "shapeOf",
   ]);
 });
+
+// ------------------------------------- HYK-512 slice 2c: the `outside` field
+// ONE field added to the answer of resolveForEnforce: the real absolute path of
+// every candidate that is local and is neither inside the real root nor a protected
+// file (once per path, candidate order). The report-style guard reads it to classify
+// the real location of a spelling the letters call "not watched" (`PM/relay/*-task.md`
+// drops, `/memory/` folders). Every other field is what it was (hand-written below).
+describe("resolveForEnforce (slice 2c): the outside field", () => {
+  const frozen = { clock: () => 0 };
+
+  test("a local path outside the repo -> outside = [its real absolute path]; the other fields are what slice 2a said", () => {
+    const { r } = resolve("D:\\elsewhere\\x.txt", winFs(), frozen);
+    assert.deepEqual(r, {
+      inside: [],
+      anyLocal: true,
+      unlocal: null,
+      outside: ["D:\\elsewhere\\x.txt"],
+      timedOut: false,
+      ms: 0,
+    });
+  });
+
+  test("a path inside the repo, a member (hard link) of a protected file -> outside stays empty; the old fields are unchanged", () => {
+    const inside = resolve("C:\\repo\\src\\a.js", winFs(), frozen).r;
+    assert.deepEqual(inside, {
+      inside: [{ relative: "src/a.js", why: "inside" }],
+      anyLocal: true,
+      unlocal: null,
+      outside: [],
+      timedOut: false,
+      ms: 0,
+    });
+    const member = resolve("C:\\repo\\hard.md", winFs(), frozen).r;
+    assert.deepEqual(member, {
+      inside: [
+        { relative: ".harness/review.md", why: "member:.harness/review.md" },
+      ],
+      anyLocal: true,
+      unlocal: null,
+      outside: [],
+      timedOut: false,
+      ms: 0,
+    });
+  });
+
+  test("a remote UNC has no local identity -> outside empty (and still not one stat call)", () => {
+    const { r, fs } = resolve(
+      "\\\\fileserver\\share\\sub\\x.txt",
+      winFs(),
+      frozen,
+    );
+    assert.deepEqual(r.outside, []);
+    assert.equal(r.anyLocal, false);
+    assert.equal(r.unlocal, "remote:unc-remote");
+    assert.deepEqual(fs.calls, []);
+  });
+
+  test("candidates that land on the same real path are listed ONCE: a trailing-space spelling and a stream spelling of one outside file", () => {
+    for (const raw of [
+      "D:\\elsewhere\\x.txt ",
+      "D:\\elsewhere\\x.txt::$DATA",
+    ]) {
+      const { r } = resolve(raw, winFs(), frozen);
+      assert.deepEqual(r.outside, ["D:\\elsewhere\\x.txt"], raw);
+      assert.equal(r.anyLocal, true, raw);
+      assert.equal(typeof r.unlocal, "string", raw);
+    }
+  });
+
+  test("a time-out answer still carries the field (an array)", () => {
+    let t = 0;
+    const { r } = resolve("D:\\elsewhere\\x.txt", winFs(), {
+      clock: () => (t += 1000),
+    });
+    assert.equal(r.timedOut, true);
+    assert.deepEqual(r.outside, []);
+  });
+});
