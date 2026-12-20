@@ -5340,6 +5340,28 @@ function appendBlockedRejectStreakFailureLine({
   }
 }
 
+// HYK-515 (책임자 판정 2026-12-20 1422 7-1 · «표지 뒤 기본 꺼짐»): 관제실 표지
+// `reject-streak-stopped-key.flag` 가 «있을 때만» 정지 종결 반려가 결과 파일 지문
+// (sha256)을 원장 항목에 남기고, 같은 for: 로 본문이 다른 둘째 정지 반려를 +1 로 센다.
+// 표지 읽기는 이 파일에서 하지 않는다 -- 새 import(pm-guard 의 CONTROL_ROOM_ROOT)가
+// 4파일 고정 목록을 늘리게 되므로, relay 쪽 소비 입구(scripts/relay/relay-consume.mjs)가
+// 표지를 읽어 이 결선 자리에 불리언 하나만 내려보낸다(receiptAuthEnforceDefaults 선례).
+// 기본 = 빈 객체(미결선 = 꺼짐 · 옛 CLI 직접 실행은 옛 판과 바이트 동일).
+let rejectStreakStoppedKeyDefaults = Object.freeze({});
+export function configureRejectStreakStoppedKeyDefaults(next = {}) {
+  const previous = rejectStreakStoppedKeyDefaults;
+  rejectStreakStoppedKeyDefaults = Object.freeze({ ...next });
+  return previous;
+}
+
+// 켜졌을 때만 `{ resultFingerprint }` 한 칸을, 꺼졌으면 «빈 객체» 를 돌려준다(꺼짐에서
+// 기록기 호출 인자에 그 키가 아예 없다).
+function stoppedKeyRecordExtras(resultContent) {
+  return rejectStreakStoppedKeyDefaults.on === true
+    ? { resultFingerprint: computeResultFingerprint(resultContent) }
+    : {};
+}
+
 function recordBlockedRejectStreakIfApplicable({
   role,
   resultContent,
@@ -5370,6 +5392,7 @@ function recordBlockedRejectStreakIfApplicable({
       ledgerPath: blockedLedgerPath,
       reviewTaskId,
       reviewDroppedAt,
+      ...stoppedKeyRecordExtras(resultContent),
     });
     if (recorded.attempted && recorded.ok) console.log(recorded.reason);
     else if (recorded.attempted) {

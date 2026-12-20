@@ -787,9 +787,23 @@ function isNonEmptyString(value) {
   return typeof value === "string" && value.length > 0;
 }
 
+function attachResultFingerprint(entry, resultFingerprint) {
+  if (isNonEmptyString(resultFingerprint))
+    entry.result_fingerprint = resultFingerprint;
+}
+
 export function applyOutcome(
   ledger,
-  { issueId, taskId, verdict, at, doneAt, reviewTaskId, reviewDroppedAt },
+  {
+    issueId,
+    taskId,
+    verdict,
+    at,
+    doneAt,
+    reviewTaskId,
+    reviewDroppedAt,
+    resultFingerprint,
+  },
 ) {
   const issues = { ...(ledger?.issues ?? {}) };
   const prev = issues[issueId] ?? { streak: 0, history: [] };
@@ -806,6 +820,10 @@ export function applyOutcome(
   if (isNonEmptyString(reviewTaskId)) entry.review_task_id = reviewTaskId;
   if (isNonEmptyString(reviewDroppedAt))
     entry.review_dropped_at = reviewDroppedAt;
+  // HYK-515: 결과 파일 지문(sha256) -- «값이 있을 때만» 적는다. 호출자(정지 종결
+  // 갈래)가 관제실 표지가 켜졌을 때만 값을 넘기므로 꺼짐에서는 이 키가 원장에
+  // 한 번도 안 생긴다(옛 항목 모양 그대로 · 바이트 같다).
+  attachResultFingerprint(entry, resultFingerprint);
   issues[issueId] = {
     streak,
     history: [...(prev.history ?? []), entry],
@@ -894,20 +912,67 @@ function sameReviewRoundDuplicate(ledger, outcome, round) {
   };
 }
 
-export function computeRecord({
-  reviewText,
-  ledger,
-  at,
-  reviewTaskId,
-  reviewDroppedAt,
-}) {
-  const outcome = parseReviewOutcome(reviewText);
+// HYK-515 (관제실 표지 reject-streak-stopped-key.flag 가 켜졌을 때만 지문이
+// 넘어온다): 정지 종결(BLOCKED · NEEDS_INPUT)은 DONE 줄이 없어 done_at 이 null 이다.
+// 같은 for: 로 정지 반려가 연속 두 번 오면 아래 옛 중복 블록(null === null)이 둘째를
+// 삼켜 계수가 1 에 머문다(HYK-514 «정직 한계»). 이 함수는 «직전 항목과 for: ·
+// verdict 같음 ∧ 양쪽 done_at null ∧ 양쪽 결과 파일 지문이 있고 서로 다름» 일 때만
+// 참이다 -- 본문이 다른 둘째 정지 반려. 같은 결과 파일 재소비(지문 같음)나 지문 없는
+// 옛 항목 뒤는 거짓이라 옛 중복 블록의 몫으로 남는다.
+// ⚠️ computeRecord 의 옛 중복 블록 지역 변수를 쓰지 않고 스스로 원장을 다시 읽는다
+// (그 블록을 지운 변이가 이 분기를 크래시로 바꾸지 않게 -- sameReviewRoundDuplicate 선례).
+function isDistinctStoppedRejection(ledger, outcome, resultFingerprint) {
+  if (!isNonEmptyString(resultFingerprint)) return false;
+  const existing = ledger?.issues?.[outcome.issueId];
+  const last = existing?.history?.[existing.history.length - 1];
+  return isDistinctStoppedAfter(last, outcome, resultFingerprint);
+}
+
+function isDistinctStoppedAfter(last, outcome, resultFingerprint) {
+  return (
+    !!last &&
+    isNonEmptyString(last.result_fingerprint) &&
+    last.result_fingerprint !== resultFingerprint &&
+    last.task_id === outcome.taskId &&
+    last.verdict === outcome.verdict &&
+    (last.done_at ?? null) === null &&
+    (outcome.doneAt ?? null) === null
+  );
+}
+
+// computeRecord 의 «옛 중복 블록 앞» 두 갈래를 한 자리에 모은 도우미(복잡도 상한 때문에
+// 뽑았다): 판정 불가면 그 실패 결과를, HYK-515 새 갈래(본문이 다른 둘째 정지 반려)면
+// 새 항목을 덧붙인 결과를, 둘 다 아니면 null(→ 옛 중복 블록으로 이어진다).
+function recordBeforeLegacyDuplicate({ outcome, ...rest }) {
   if (!outcome.ok)
     return {
       ok: false,
       reason: outcome.reason,
       reasonCode: outcome.reasonCode,
     };
+  if (!isDistinctStoppedRejection(rest.ledger, outcome, rest.resultFingerprint))
+    return null;
+  return recordOrRepeatInSameReviewRound({ outcome, ...rest });
+}
+
+export function computeRecord({
+  reviewText,
+  ledger,
+  at,
+  reviewTaskId,
+  reviewDroppedAt,
+  resultFingerprint,
+}) {
+  const outcome = parseReviewOutcome(reviewText);
+  const before = recordBeforeLegacyDuplicate({
+    outcome,
+    ledger,
+    at,
+    reviewTaskId,
+    reviewDroppedAt,
+    resultFingerprint,
+  });
+  if (before) return before;
 
   const existing = ledger?.issues?.[outcome.issueId];
   const lastEntry = existing?.history?.[existing.history.length - 1];
@@ -937,6 +1002,7 @@ export function computeRecord({
     at,
     reviewTaskId,
     reviewDroppedAt,
+    resultFingerprint,
   });
 }
 
@@ -949,6 +1015,7 @@ function recordOrRepeatInSameReviewRound({
   at,
   reviewTaskId,
   reviewDroppedAt,
+  resultFingerprint,
 }) {
   const sameRoundRepeat = sameReviewRoundDuplicate(ledger, outcome, {
     reviewTaskId,
@@ -964,6 +1031,7 @@ function recordOrRepeatInSameReviewRound({
     doneAt: outcome.doneAt,
     reviewTaskId,
     reviewDroppedAt,
+    resultFingerprint,
   });
   return withCrossIssueNote(
     {
@@ -1068,6 +1136,7 @@ export function recordRejectStreakFromResultText({
   at,
   reviewTaskId,
   reviewDroppedAt,
+  resultFingerprint,
 }) {
   if (!isReviewFamilyRole(role)) {
     return {
@@ -1112,6 +1181,7 @@ export function recordRejectStreakFromResultText({
     at: at || formatNowLocal(),
     reviewTaskId,
     reviewDroppedAt,
+    resultFingerprint,
   });
   if (!computed.ok) {
     return {

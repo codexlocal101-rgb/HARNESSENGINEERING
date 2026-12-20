@@ -48,6 +48,14 @@ import {
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const RELAY_HANDSHAKE_PATH = join(HERE, "relay-handshake.mjs");
+// HYK-515: 관제실 표지 reject-streak-stopped-key.flag 가 켜져도 이 파일의 «표지 꺼짐
+// 기준 칸» 이 바뀌지 않게 자식 env 에 «없는 합성 경로» 를 고정 주입한다(칸 · 단언 ·
+// 입력 · 기대값은 무변 -- 이 인자 줄만이 515 의 손길이다).
+const STOPPED_KEY_OFF_FLAG_PATH = join(
+  tmpdir(),
+  "hyk514-stopped-key-off",
+  "absent.flag",
+);
 
 const ISSUE = "HYK-9514";
 const ROUND_ID = "HYK-9514-review-1";
@@ -128,7 +136,13 @@ function consume({ roleFile, harnessDir, cwd, dirsToNormalize }) {
   const res = spawnSync(
     process.execPath,
     [RELAY_HANDSHAKE_PATH, roleFile, harnessDir],
-    { encoding: "utf8", cwd, env: isolatedChildEnv() },
+    {
+      encoding: "utf8",
+      cwd,
+      env: isolatedChildEnv({
+        REJECT_STREAK_STOPPED_KEY_FLAG_PATH: STOPPED_KEY_OFF_FLAG_PATH,
+      }),
+    },
   );
   assert.equal(res.error, undefined, `spawn must succeed: ${res.error}`);
   assert.notEqual(res.status, null, "process must not be signal-killed");
