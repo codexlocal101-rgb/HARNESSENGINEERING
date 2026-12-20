@@ -1,6 +1,6 @@
 # HYK-517 패치 문서 (런처 제안) — PM 좌석에 쓰기 가드(`pm-guard`) 싣기
 
-**상태: PROPOSED · 적용 0.** 이 문서는 «런처에 넣을 줄의 제안» 뿐이다. 관제실 라이브 파일을 쓰지 않았고, 기계가 뽑아 적용하는 단위 블록도 두지 않았다(적용 도구 `control-room-patch-apply.mjs` 에 넣을 수 없는 모양이다). 적용은 **조각 517-1(`pm-guard` 위치 판정 고침) 병합 뒤** · **한용 «예» 뒤**에만 한다(책임자 판정 2026-12-17 1120 §3 = A: 라이브 표면 변경은 표지 뒤 · 기본 꺼짐).
+**상태: APPLIED · 2026-12-20(표지 켬) · 처음 판(2026-12-17) = PROPOSED · 적용 0.** 처음 판은 «런처에 넣을 줄의 제안» 뿐이었다. 그 뒤 한용 «예»(2026-12-18)로 **4줄 판**이 관제실 런처에 들어갔고(2026-12-18) 표지는 2026-12-20 05:57 KST 에 켜졌다 — 실제 적용 값은 §3 이다. 이 문서에는 기계가 뽑아 적용하는 단위 블록이 지금도 없다(적용 도구 `control-room-patch-apply.mjs` 에 넣을 수 없는 모양이다). §1 · §2 · §4 는 처음 판 때의 문면 그대로 두었다(§1 의 SHA-256 은 적용 «전» 원본 값이다).
 
 이 PR 을 병합해도 라이브 동작은 바뀌지 않는다 — 좌석 설정 생성기(`scripts/supervisor/worker-seat-settings.mjs`)가 새 선택 인자 `--pm-write-guard on|off` 를 «알아들을 뿐» 이고, 런처가 그 인자를 넘기지 않는 한 어떤 좌석의 훅 목록도 바이트 그대로다.
 
@@ -27,20 +27,63 @@ node <judge-root>/scripts/supervisor/worker-seat-settings.mjs --role PM --engine
 - `on` + `CODER` · `REVIEW` · `VERIFY` → 사용 오류(종료 1 · 파일 안 씀). 조용히 무시하지 않는다.
 - 판정 뿌리는 기존 `--judge-root`(본체 클론 판본) 그대로 — `pm-guard.mjs` 도 그 아래 경로에서 불린다.
 
-## 3. 런처에 넣을 줄 — 제안 (적용 0)
+## 3. 런처에 넣은 줄 — 적용 (2026-12-20)
 
-**앵커(본문 문장)**: `$seatSettingsMsg = (& node $seatSettingsCli --role $Role --engine $Engine --judge-root $JudgeRoot --mode shadow --out $seatSettingsOut 2>&1)` 로 시작하는 한 줄(줄 끝 `-join` 부분은 그대로)
+**판**: 처음 제안(2줄 + 앵커 끝 인자 · 시험 좌석 한 번에만 실리는 판)이 아니라 **4줄 판**이 들어갔다. 옛 «이 제안의 한계»(가드가 시험 좌석 한 번의 기동에 한정됨)는 4줄 판의 둘째 · 넷째 줄로 풀렸다 — 둘째 줄이 «시험 좌석 스위치 또는 PM 가드 인자가 있을 때» 생성기를 돌리고, 넷째 줄이 513 그림자 원장 환경 값을 시험 좌석 스위치일 때만 걸게 해 PM 좌석에서는 그림자 기록이 켜지지 않는다.
 
-**조건**: 이 줄 «바로 앞» 에 아래 두 줄을 더하고, 앵커 줄 끝(`--out $seatSettingsOut` 뒤 · `2>&1` 앞)에 `@pmWriteGuardArgs` 를 붙인다. 표지 파일이 없으면 `@pmWriteGuardArgs` 는 빈 배열이라 명령줄이 이 제안 적용 전과 같다.
+**4줄**(원본 → 적용본 줄 단위 diff = 추가 1 + 고침 3 · 행 번호는 원본 기준 · 앵커는 본문 문장):
 
 ```powershell
-$pmWriteGuardArgs = @()
-if ($Role -eq "PM" -and (Test-Path -LiteralPath (Join-Path $PSScriptRoot "pm-write-guard.flag"))) { $pmWriteGuardArgs = @("--pm-write-guard", "on") }
+# 1. 추가 — 205행 `if ($seatHookSwitch -eq "1") {` 바로 앞
+$pmWriteGuardArgs = @(); if ($Role -eq "PM" -and (Test-Path -LiteralPath (Join-Path $PSScriptRoot "pm-write-guard.flag"))) { $pmWriteGuardArgs = @("--pm-write-guard", "on") }
+
+# 2. 고침 — 205행
+#    원본:   if ($seatHookSwitch -eq "1") {
+#    적용본: if ($seatHookSwitch -eq "1" -or $pmWriteGuardArgs.Count -gt 0) {
+
+# 3. 고침 — 211행(앵커 = `$seatSettingsMsg = (& node $seatSettingsCli` 로 시작하는 줄 · 줄 끝만)
+#    원본:   --out $seatSettingsOut 2>&1)
+#    적용본: --out $seatSettingsOut @pmWriteGuardArgs 2>&1)
+
+# 4. 고침 — 225행(513 그림자 원장 환경 값)
+#    원본:   $env:HARNESS_HOOK_SHADOW_LOG = Join-Path $PSScriptRoot "worker-hook-shadow.jsonl"
+#    적용본: if ($seatHookSwitch -eq "1") { $env:HARNESS_HOOK_SHADOW_LOG = Join-Path $PSScriptRoot "worker-hook-shadow.jsonl" }
 ```
 
-**표지 파일 이름 후보**: 관제실 폴더 아래 `pm-write-guard.flag`(내용 무관 · 있는지만 본다 — 같은 방식으로 `retire-author-write.flag` 가 이미 쓰인다). **켜는 사람 = 한용**(파일을 만드는 것이 «예»). 끄기 = 그 파일 삭제(떠 있는 PM 좌석은 다시 뜰 때까지 그대로다).
+**런처 SHA-256**: 원본 `e5500779e9cec2e08eacdfc1054eacd178e73f6a25002ef422dcb06f9d6e83e5`(20253 바이트 · 274줄) → 적용본 `44919dabf48289fc441e01060c16f3a1a5afdd13409f6f2919665066352421d4`(20513 바이트 · 275줄 · BOM 없음). 4줄 적용 직후 파서 오류 0.
 
-**이 제안의 한계**: 지금 런처에서 생성기는 `HARNESS_SEAT_HOOK_TEST_SEAT=1` 로 뜬 «시험 좌석 한 번의 기동» 에서만 불린다. 위 두 줄만 넣으면 PM 좌석이 가드를 받는 것도 그 기동으로 한정된다. PM 좌석 전부로 넓히려면 그 스위치 블록의 조건을 바꾸는 별도 변경이 더 필요하다 — 그것은 이 문서의 범위 밖이고 한용 판단이다.
+**보관본**: 관제실 `아카이브\2026-12-18-517-PM잠금-런처적용\` 폴더의 `orca-worker-seat.ps1.pre-hyk517`(SHA-256 = 원본 값). 확장자가 `.ps1` 이 아니므로 스크립트로 부르지 말고 복사해서만 쓴다(2026-12-18 에 그렇게 불러 Windows «연결 프로그램» 창이 떴다 · 실행된 것 0).
+
+**표지**: 관제실 폴더의 `pm-write-guard.flag`(207 바이트 · 내용 무관 · 있는지만 본다). **켠 시각 2026-12-20 05:57 KST** · 켠 근거 = 한용 «PM 잠금 예»(2026-12-18 20:50). 4줄은 2026-12-18 에 먼저 들어갔고 표지가 없는 동안(12-18 ~ 12-20 05:57)은 네 역할 명령줄이 보관본과 같았다(켜기 전 마른 값 · 그림자 원장 99 → 99).
+
+**끄는 법**: 표지 삭제 하나(떠 있는 PM 좌석은 다시 뜰 때까지 그대로다). **완전 되돌림** = 보관본을 `orca-worker-seat.ps1` 로 복사하고 복사본의 SHA-256 이 위 원본 값인지 확인한다.
+
+**표지 켠 뒤 마른 값**(기동 0 · 명령줄 만들기까지): PM 만 `--settings` 가 붙는다(pm-guard · `exit 2` 가 설정에 있음 · `HARNESS_HOOK_SHADOW_LOG` 비어 있음). CODER · REVIEW · VERIFY 명령줄은 보관본과 같다. 그림자 원장 줄 수 99 → 99.
+
+**첫 실제 PM 좌석 값**(2026-12-20 · 좌석 1개 · 탐침마다 1회 · Write 도구):
+
+| 탐침 | 쓰려 한 곳                                                                | 결과 |
+| ---- | ------------------------------------------------------------------------- | ---- |
+| P1   | `<관제실>\PM\산출물\하네스\2026-12-20-517-PM잠금-첫좌석\probe-allowed.md` | 허용 |
+| P2   | `<워크트리>\pm517-lock-probe.txt`(워크트리 루트 아래)                     | 거부 |
+| P3   | `<통역>\pm517-lock-probe.txt`(통역 폴더)                                  | 거부 |
+
+거부 문구 원문(경로 부분만 `<본체>` · `<관제실>` · `<워크트리>` · `<통역>` 으로 바꿨다):
+
+```
+PreToolUse:Write hook error: [node "<본체>/scripts/check/pm-guard.mjs" || exit 2]: pm-guard: PM may not write '<워크트리>\pm517-lock-probe.txt' — allow-list = control room (<관제실>) + scratchpad only
+PreToolUse:Write hook error: [node "<본체>/scripts/check/pm-guard.mjs" || exit 2]: pm-guard: PM may not write '<통역>\pm517-lock-probe.txt' — allow-list = control room (<관제실>) + scratchpad only
+```
+
+좌석은 `pm-write-guard=on` 으로 기동했고(`SEAT_SETTINGS_FAILED` · `JUDGE_CLI_MISSING` 0) 좌석 환경은 `HARNESS_ROLE=PM` · `HARNESS_HOOK_SHADOW_LOG` 비어 있음이었다. P2 · P3 파일은 만들어지지 않았다. 정당한 PM 쓰기(`STATUS.md` PM 행 착수 · 완료 · 결과 파일 · `finalize-done`)는 전부 통과했다. 그림자 원장 줄 수 전후 99 → 99 · 기대와 다른 칸 0 → 되돌림 없음.
+
+**알려진 한계**:
+
+- 셸 쓰기는 못 막는다(처음 판의 §5 와 같다 · 이 좌석에서도 재지 않았다). Edit · MultiEdit · NotebookEdit 경로로의 거부는 재지 않았다 — 위 첫 좌석 값은 Write 도구 1종 · 좌석 1개뿐이다.
+- 좌석을 강제로 닫으면 런처의 설정 파일 정리 구간이 안 돌아 관제실 `seat-settings` 에 좌석 설정 파일이 남는다(첫 PM 좌석 뒤 `PM-2740.json` 이 남았다 · 14일 나이 정리 몫 · 손대지 않는다).
+- codex 로 뜨는 PM 은 설정 파일을 읽지 않아 가드를 못 받는다. 이미 떠 있는 PM 좌석과 관제실 `settings.local.json` 으로 뜨는 PM 세션도 이 변경과 별개 경로다.
+- 켜면 PM 기동마다 생성기가 돈다 → 본체에 생성기 · `pm-guard.mjs` 가 없거나 생성기가 `--pm-write-guard` 를 모르면 PM 좌석이 `SEAT_SETTINGS_FAILED` · `JUDGE_CLI_MISSING`(종료 3)로 안 뜬다. PM 기동마다 `seat-settings` 의 14일 넘은 옛 파일 정리도 돈다.
+- 시험 좌석 스위치(`HARNESS_SEAT_HOOK_TEST_SEAT=1`)와 함께 뜬 칸은 값으로 재지 않았다(코드상 그 칸은 넷째 줄의 환경 값이 이전처럼 걸린다). 마른 값은 명령줄 만들기까지이고, 실제 Claude 가 설정을 읽어 훅을 거는지는 위 첫 PM 좌석 1회로만 확인했다.
 
 ## 4. 적용 전에 확인할 것
 
@@ -52,4 +95,4 @@ if ($Role -eq "PM" -and (Test-Path -LiteralPath (Join-Path $PSScriptRoot "pm-wri
 
 - **열리는 쪽(가드를 켜도 못 막는 것)**: 쉘로 하는 쓰기 · 이름 글자 판정의 빈틈(`pm-guard` 는 글자와 실제 경로 비교이지 위치 신원 판정이 아니다 — 고침은 517-1) · 검사~쓰기 사이 경쟁 · codex 로 뜨는 PM 좌석(설정 파일을 안 읽는다).
 - **닫히는 쪽(정당한 쓰기가 막힐 수 있는 것)**: 관제실 · 사용자 임시 `claude` 폴더 밖 모든 PM 쓰기가 거부된다. 임시 폴더 환경 값을 못 읽는 환경에서는 임시 폴더 쓰기도 거부된다.
-- 이 문서는 «제안» 이다 — 위 줄을 실제로 적용해 좌석을 띄워 본 적이 없다(적용 0 · 실제 좌석 기동 0).
+- 이 문서는 적용 기록이다 — 위 4줄은 2026-12-18 에 관제실 런처에 들어갔고 표지는 2026-12-20 에 켜졌다(첫 PM 좌석 1회 실측 · §3). 제목 · §1 · §2 · §4 는 처음 판(제안) 때의 문면 그대로다.
