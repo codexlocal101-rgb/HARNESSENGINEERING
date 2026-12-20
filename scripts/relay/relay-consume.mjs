@@ -54,9 +54,14 @@ import {
   AUTH_SHADOW_DEFAULT_TIMEOUT_MS,
   configureAuthShadowDefaults,
   configureReceiptAuthEnforceDefaults,
+  configureRejectStreakStoppedKeyDefaults,
   judgeReceiptAuthEnforceFlag,
   runRelayHandshakeCli,
 } from "../check/relay-handshake.mjs";
+// HYK-515: 표지 기본 경로의 «관제실 루트» 는 글자로 적지 않고 pm-guard.mjs 의
+// CONTROL_ROOM_ROOT(설치기가 대상마다 한 줄을 바꿔 쓰는 상수)에서만 파생한다
+// (retirement-gate-author.mjs 와 같은 출처).
+import { CONTROL_ROOM_ROOT } from "../check/pm-guard.mjs";
 import {
   createDispatchAuthLookup,
   createOrcaExecFn,
@@ -93,6 +98,38 @@ export function wireReceiptAuthEnforce({
         existsFn,
         readFn,
       }),
+  });
+}
+
+// HYK-515 (책임자 판정 2026-12-20 1422 7-1 · 표지 뒤 기본 꺼짐): 관제실 표지
+// `reject-streak-stopped-key.flag` 가 «있을 때만» 정지 종결(BLOCKED · NEEDS_INPUT) 검토
+// 반려가 결과 파일 지문을 원장에 남기고 «본문이 다른 둘째 정지 반려» 를 +1 로 센다.
+// 표지 내용은 읽지 않는다(있으면 켬 · 없으면 꺼짐). 표지 자리 = env 가 비어 있지 않으면
+// env(시험 주입 전용 · 런처 · CI · 설치 틀 어디에도 결선하지 않는다), 아니면 관제실 루트
+// 아래 기본 경로. ⛔이 입구는 표지를 만들거나 지우지 않는다(켜기 = 한용 명시 예 뒤).
+export const STOPPED_KEY_FLAG_ENV = "REJECT_STREAK_STOPPED_KEY_FLAG_PATH";
+export const STOPPED_KEY_FLAG_DEFAULT_PATH = `${CONTROL_ROOM_ROOT}/reject-streak-stopped-key.flag`;
+
+export function resolveStoppedKeyFlagPath(env = process.env) {
+  const fromEnv = env?.[STOPPED_KEY_FLAG_ENV];
+  return typeof fromEnv === "string" && fromEnv.length > 0
+    ? fromEnv
+    : STOPPED_KEY_FLAG_DEFAULT_PATH;
+}
+
+// 표지 «존재» 검사 -- 확인하다 던지면(권한 · 경로 형식) «없음» 으로 접는다(꺼짐이 안전측).
+export function isStoppedKeyFlagOn(env = process.env, existsFn = existsSync) {
+  try {
+    return existsFn(resolveStoppedKeyFlagPath(env)) === true;
+  } catch {
+    return false;
+  }
+}
+
+// 표지 판정을 코어에 결선한다. 반환 = 이전 기본값(시험이 되돌리는 용).
+export function wireRejectStreakStoppedKey({ env, existsFn } = {}) {
+  return configureRejectStreakStoppedKeyDefaults({
+    on: isStoppedKeyFlagOn(env, existsFn),
   });
 }
 
@@ -143,6 +180,7 @@ export function runRelayConsume(argv = process.argv) {
   }
   wireAuthShadowLookup();
   wireReceiptAuthEnforce({ trustedLedgerPath: parsed.trustedLedgerPath });
+  wireRejectStreakStoppedKey();
   runRelayHandshakeCli();
 }
 
