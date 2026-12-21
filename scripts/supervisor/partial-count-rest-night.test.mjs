@@ -211,6 +211,7 @@ test("R1 설계 표본 12-16 ~ 12-18 세 밤 -- 세 밤 모두 증거가 맞물�
   const filled = {
     firstTickAtMs: nowMs,
     windowStartMs: kst(D18, "21:43:31"),
+    githubKnown: true,
   };
   const scope = scopeOf(lines, nowMs, restInput({ today: filled }));
   assert.equal(scope.days, 1, "12-18 하나");
@@ -515,7 +516,7 @@ function sleptScope({
     restInput({
       markers,
       sleeps,
-      today: { firstTickAtMs: nowMs, windowStartMs },
+      today: { firstTickAtMs: nowMs, windowStartMs, githubKnown: true },
     }),
   );
 }
@@ -607,7 +608,7 @@ test("R9 이틀 연속 잔 날(줄 없는 날 둘) -- 구멍 0 이면 둘 다 �
   const rest = (windowStartMs) =>
     restInput({
       sleeps,
-      today: { firstTickAtMs: nowMs, windowStartMs },
+      today: { firstTickAtMs: nowMs, windowStartMs, githubKnown: true },
     });
   const lines = [LINE16(), LINE17(), LINE18()];
   const open = scopeOf(lines, nowMs, rest(kst(D18, "21:43:31")));

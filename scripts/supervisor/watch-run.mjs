@@ -3455,6 +3455,8 @@ async function runPartialCountStepCore({
       ...options,
       confirmedZeroStreakLine: daily.streakLine,
       machineScopeDailyLines: daily.dailyLines,
+      // HYK-519-window-catchup-1 -- 오늘 일별 상태(어제까지의 목록별 덮음 구간 이어받음) · 앞 날 줄 마지막 회차는 위 일별 줄에서 읽는다 -- GitHub 목록 따라잡기 재료.
+      githubCatchUpState: daily.state ?? null,
       // HYK-255-night-rest-1 -- 쉼 입력 수집 결선(게으름 · 설정 v4 켬일 때만 보고 단계가 부른다).
       machineScopeRest: buildMachineScopeRestSource({
         inboxDir: options?.inboxDir ?? null,
