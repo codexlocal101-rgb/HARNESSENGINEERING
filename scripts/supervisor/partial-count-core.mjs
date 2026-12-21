@@ -1682,8 +1682,16 @@ export const isLowDayHandling = (v) => LOW_DAY_HANDLING_VALUES.has(v);
 // 그날 줄들 -> 기계 계수 사유 목록 [{text, low}](없으면 []). low = true 가 «적은 날 사유»(배달 정수 < 기준 · 0 포함) 하나뿐이고 나머지는 전부 끊김 사유.
 // 줄이 하나일 때만 배달 · 마지막 회차를 본다(줄 없음 · 줄 중복은 그 사유가 이미 끊김).
 // 사유 순서 = 기존 사유 -> 배달 -> 마지막 회차. 사유 문면에 « — »(보고 줄 구분자)를 쓰지 않는다.
-function machineScopeDayReasons(entries, criteria) {
-  const reasons = breakReasonsForDay(entries).map((text) => ({
+// HYK-255-night-rest-1 -- 세 번째 인자 restView(없으면 지금과 같다 = 옛 판과 같은 사유 · 같은 순서): 쉼으로 풀린 공백을 뺀 «남는 공백» 사유로 바꾸고,
+// 그날 꼬리 간격이 쉼이면 «마지막 회차 컷» 사유도 뺀다(그날은 밤 정리 시각까지만 본다).
+function baseBreakReasons(entries, restView) {
+  return restView && entries?.length === 1
+    ? restAdjustedBreakReasons(entries[0], restView)
+    : breakReasonsForDay(entries);
+}
+
+function machineScopeDayReasons(entries, criteria, restView = null) {
+  const reasons = baseBreakReasons(entries, restView).map((text) => ({
     text,
     low: false,
   }));
@@ -1700,7 +1708,11 @@ function machineScopeDayReasons(entries, criteria) {
   }
   const lastTickAtMs = entries[0].lastTickAtMs;
   const cutoffMin = parseKstClockMinutes(lastTickCutoffKst);
-  if (Number.isFinite(lastTickAtMs) && cutoffMin !== null) {
+  if (
+    Number.isFinite(lastTickAtMs) &&
+    cutoffMin !== null &&
+    restView?.tailExplained !== true
+  ) {
     const msOfKstDay =
       (((lastTickAtMs + KST_OFFSET_MS) % DAY_MS) + DAY_MS) % DAY_MS;
     if (msOfKstDay < cutoffMin * 60 * 1000) {
@@ -1721,6 +1733,455 @@ function classifyMachineScopeDay(reasons, lowDayHandling) {
   return lowDayHandling === LOW_DAY_HANDLING.SKIP ? "skip" : "break";
 }
 
+// ---------------------------------------------------------------------------
+// HYK-255-night-rest-1 (한용 «1안» #20261220-1737 · 책임자 판정 2026-12-20 1920 §1~§5) -- «밤 정리 뒤 PC 가 잔 시간 = 쉬는 시간». 순수 함수들(I/O 0 · 시계 인자).
+//   쉼 = 세 증거가 «모두» 맞물린 공백 하나(= 마지막 회차 → 다음 첫 회차 사이)뿐이다:
+//     ⓐ 받는함 «밤 정리 끝» 표지(파일 이름 날짜 = 수정 날짜 · 같은 날 둘이면 늦은 것) -- 그 공백의 첫 절전 «전» 에 끝났을 것
+//     ⓑ 전원 기록의 절전 구간(절전 진입 → 깨어남) -- 하나 이상
+//     ⓒ 계수기 공백 가장자리 맞물림 -- 깨어 있던 토막(마지막 회차 → 첫 절전 · 깸 → 다음 절전 · 마지막 깸 → 다음 첫 회차)마다 ≤ 설정 분 값(합계가 아니다)
+//   하나라도 없으면 그 공백은 지금처럼 끊김. 쉼은 «공백 사유(관측 공백)» 와 «마지막 회차 컷 사유» 만 푼다 -- 정리 뒤 ㄴ 사건(사람 손) · 수집기 실패 · 배달 값은 그대로 센다(판정 1920 §3 · §4).
+//   하루 통째로 잔 날(일별 줄 없는 날이 쉼 공백 안에 든 날) = GitHub 24시간 창 구멍 0 일 때만 건너뜀(일한 날에도 끊김에도 더하지 않음) · 구멍이 있으면 끊김(판정 1920 §2).
+//   쉼 입력(rest)이 없으면(설정 v3 · v4 끔) 이 블록은 아무것도 하지 않는다 -- 사유 · 보고 줄이 옛 판과 바이트 같다. 분 값 · 시작 날짜는 설정에서만 온다(코드에 글자 없음).
+// ---------------------------------------------------------------------------
+
+// 받는함 «밤 정리 끝» 표지 후보 -- 파일 이름에 이 낱말이 든 것만(이름 꼴이지 문턱이 아니다).
+export const WRAP_UP_MARKER_KEYWORD = "밤 정리 끝";
+const WRAP_UP_NAME_DAY_RE = /^(\d{4}-\d{2}-\d{2})-/;
+
+// Windows 전원 기록 -- 절전 진입(Kernel-Power 42) · 깨어남(Power-Troubleshooter 1). 깨어남의 정본은 Power-Troubleshooter 1 이다(재개 107 은 기록 시점이 어긋난다).
+export const POWER_EVENT = Object.freeze({
+  SLEEP: Object.freeze({
+    provider: "Microsoft-Windows-Kernel-Power",
+    id: 42,
+  }),
+  WAKE: Object.freeze({
+    provider: "Microsoft-Windows-Power-Troubleshooter",
+    id: 1,
+  }),
+});
+
+export const REST_CAUSE = Object.freeze({
+  REST: "rest",
+  UNREADABLE: "unreadable",
+  BAD_INPUT: "bad-input",
+  NO_SLEEP: "no-sleep",
+  NO_MARKER: "no-marker",
+  SLEEP_BEFORE_MARKER: "sleep-before-marker",
+  AWAKE_TOO_LONG: "awake-too-long",
+});
+
+function wrapUpMarkerOf(entry) {
+  const name = typeof entry?.name === "string" ? entry.name : "";
+  const atMs = entry?.mtimeMs;
+  const m = WRAP_UP_NAME_DAY_RE.exec(name);
+  if (!m || !name.includes(WRAP_UP_MARKER_KEYWORD)) return null;
+  if (!Number.isFinite(atMs) || !isCalendarDay(m[1])) return null;
+  // 이름 날짜 ≠ 수정 날짜(KST) = 무시(복사 · 이동 · 손질로 시각이 어긋난 파일을 표지로 믿지 않는다 · R14).
+  return kstDayOf(atMs) === m[1] ? { day: m[1], atMs, name } : null;
+}
+
+// 받는함 파일 목록 [{name, mtimeMs}] -> 표지 [{day, atMs, name}](날마다 «늦은 것» 하나 · 시각 오름차순). 순수 함수.
+export function pickWrapUpMarkers(entries) {
+  const latestByDay = new Map();
+  for (const entry of Array.isArray(entries) ? entries : []) {
+    const marker = wrapUpMarkerOf(entry);
+    const kept = marker ? latestByDay.get(marker.day) : null;
+    if (marker && (!kept || marker.atMs > kept.atMs)) {
+      latestByDay.set(marker.day, marker);
+    }
+  }
+  return [...latestByDay.values()].sort((a, b) => a.atMs - b.atMs);
+}
+
+const XML_EVENT_RE = /<Event[\s>][\s\S]*?<\/Event>/g;
+const XML_PROVIDER_RE = /<Provider\b[^>]*?\bName\s*=\s*(["'])(.*?)\1/;
+const XML_EVENT_ID_RE = /<EventID\b[^>]*>\s*(\d+)\s*<\/EventID>/;
+const XML_TIME_RE = /<TimeCreated\b[^>]*?\bSystemTime\s*=\s*(["'])(.*?)\1/;
+
+// wevtutil 의 SystemTime «2026-12-16T11:19:49.1234567Z»(소수 7자리) -> epoch ms. 소수는 3자리로 자른다. 못 읽으면 null.
+function parseSystemTimeMs(text) {
+  const m = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(?:\.(\d+))?Z$/.exec(
+    String(text ?? ""),
+  );
+  if (!m) return null;
+  const ms = Date.parse(`${m[1]}.${(m[2] ?? "").padEnd(3, "0").slice(0, 3)}Z`);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+function powerEventKind(provider, id) {
+  if (provider === POWER_EVENT.SLEEP.provider && id === POWER_EVENT.SLEEP.id) {
+    return "sleep";
+  }
+  if (provider === POWER_EVENT.WAKE.provider && id === POWER_EVENT.WAKE.id) {
+    return "wake";
+  }
+  return null;
+}
+
+// wevtutil `/f:xml` 출력 -> {events: [{kind: "sleep"|"wake", atMs}](시각 오름차순), malformed}. 절전 · 깨어남이 아닌 사건은 건너뛴다(셈 0).
+// 모양이 깨진 사건(시각 · Id · 공급자를 못 읽음)은 malformed 로 센다 -- 조용히 버리지 않는다. 순수 함수.
+export function parseSleepEventsXml(xmlText) {
+  const events = [];
+  let malformed = 0;
+  for (const block of String(xmlText ?? "").match(XML_EVENT_RE) ?? []) {
+    const provider = XML_PROVIDER_RE.exec(block)?.[2] ?? null;
+    const id = Number(XML_EVENT_ID_RE.exec(block)?.[1]);
+    const atMs = parseSystemTimeMs(XML_TIME_RE.exec(block)?.[2]);
+    if (provider === null || !Number.isInteger(id) || atMs === null) {
+      malformed += 1;
+      continue;
+    }
+    const kind = powerEventKind(provider, id);
+    if (kind) events.push({ kind, atMs });
+  }
+  events.sort((a, b) => a.atMs - b.atMs);
+  return { events, malformed };
+}
+
+// 절전 · 깨어남 사건 -> 절전 구간 [{startMs, endMs}] + 짝 없는 사건 수. 절전 진입 다음에 «깨어남» 이 와야 한 구간이다.
+// 깨어남 없이 절전이 또 오면 앞 절전은 끝을 모르니 버린다(짝 없음) · 절전 없는 깨어남도 버린다 -- 끝을 모르는 잠을 쉼으로 세지 않는다. 순수 함수.
+export function pairSleepIntervals(events) {
+  const intervals = [];
+  let unpaired = 0;
+  let openAtMs = null;
+  const sorted = [...(Array.isArray(events) ? events : [])]
+    .filter((e) => Number.isFinite(e?.atMs))
+    .sort((a, b) => a.atMs - b.atMs);
+  for (const e of sorted) {
+    if (e.kind === "sleep") {
+      if (openAtMs !== null) unpaired += 1;
+      openAtMs = e.atMs;
+    } else if (e.kind === "wake" && openAtMs === null) {
+      unpaired += 1;
+    } else if (e.kind === "wake") {
+      if (e.atMs > openAtMs)
+        intervals.push({ startMs: openAtMs, endMs: e.atMs });
+      else unpaired += 1;
+      openAtMs = null;
+    }
+  }
+  if (openAtMs !== null) unpaired += 1;
+  return { intervals, unpaired };
+}
+
+// 공백 [fromMs, toMs] 안에 든 절전 구간(경계로 자른다 · 길이 0 은 버린다) 오름차순.
+function clipSleepsTo(sleeps, fromMs, toMs) {
+  return (Array.isArray(sleeps) ? sleeps : [])
+    .filter((s) => Number.isFinite(s?.startMs) && Number.isFinite(s?.endMs))
+    .map((s) => ({
+      startMs: Math.max(s.startMs, fromMs),
+      endMs: Math.min(s.endMs, toMs),
+    }))
+    .filter((s) => s.endMs > s.startMs)
+    .sort((a, b) => a.startMs - b.startMs);
+}
+
+// 깨어 있던 토막 길이들 -- 마지막 회차 → 첫 절전 · 깸 → 다음 절전 · 마지막 깸 → 다음 첫 회차.
+function awakeSegmentsMs(inside, fromMs, toMs) {
+  const segments = [];
+  let cursor = fromMs;
+  for (const s of inside) {
+    segments.push(s.startMs - cursor);
+    cursor = s.endMs;
+  }
+  segments.push(toMs - cursor);
+  return segments;
+}
+
+function restVerdict(rest, cause, extra = {}) {
+  return { rest, cause, ...extra };
+}
+
+// 표지 ⓐ -- 마지막 회차의 날 0시 ~ 첫 절전 시작 사이에 끝난 표지가 있어야 한다(정리 «전» 절전 = 쉼 아님 · 며칠 전 표지로 오늘 잠을 쉼으로 세지 않는다).
+function markerCauseOf({ markers, fromMs, firstSleepStartMs }) {
+  const dayStartMs = kstDayStartMs(kstDayOf(fromMs));
+  const sameDay = (Array.isArray(markers) ? markers : []).filter(
+    (m) => Number.isFinite(m?.atMs) && m.atMs >= dayStartMs,
+  );
+  if (sameDay.length === 0) return REST_CAUSE.NO_MARKER;
+  return sameDay.some((m) => m.atMs <= firstSleepStartMs)
+    ? null
+    : REST_CAUSE.SLEEP_BEFORE_MARKER;
+}
+
+// 쉼 판정(순수 함수 · 시계 인자) -- 공백 [fromMs(마지막 회차), toMs(다음 첫 회차)] 한 구간이 세 증거로 모두 맞물리면 {rest: true}.
+//   markers = pickWrapUpMarkers 결과 · sleeps = pairSleepIntervals 의 intervals · maxAwakeMs = 깨어 있던 토막 한 개의 상한(설정 분 값 -> ms · 코드에 글자 없음).
+export function judgeRestInterval({
+  fromMs,
+  toMs,
+  markers,
+  sleeps,
+  maxAwakeMs,
+}) {
+  const valid =
+    Number.isFinite(fromMs) &&
+    Number.isFinite(toMs) &&
+    toMs > fromMs &&
+    Number.isFinite(maxAwakeMs) &&
+    maxAwakeMs > 0;
+  if (!valid) return restVerdict(false, REST_CAUSE.BAD_INPUT);
+  const inside = clipSleepsTo(sleeps, fromMs, toMs);
+  if (inside.length === 0) return restVerdict(false, REST_CAUSE.NO_SLEEP);
+  const markerCause = markerCauseOf({
+    markers,
+    fromMs,
+    firstSleepStartMs: inside[0].startMs,
+  });
+  if (markerCause) return restVerdict(false, markerCause);
+  const segments = awakeSegmentsMs(inside, fromMs, toMs);
+  const longest = Math.max(...segments);
+  return longest > maxAwakeMs
+    ? restVerdict(false, REST_CAUSE.AWAKE_TOO_LONG, {
+        awakeSegmentsMs: segments,
+      })
+    : restVerdict(true, REST_CAUSE.REST, { awakeSegmentsMs: segments });
+}
+
+// 쉼 증거를 모을 시작 시각(저장소 밖 값 0 · 코드 글자 0) -- 시작 날짜 «앞» 마지막 줄의 마지막 회차가 속한 날 0시(그 줄이 없으면 시작 날짜 전날 0시).
+// 시작 날짜 첫날의 여는 간격이 그 줄에서 시작하므로 그 앞 절전 · 표지는 필요 없다. 순수 함수.
+export function restEvidenceSinceMs({ lines, fromDay }) {
+  const before = (Array.isArray(lines) ? lines : [])
+    .filter(
+      (l) =>
+        l?.schema === DAILY_SCHEMA &&
+        DAY_RE.test(String(l.day)) &&
+        l.day < fromDay &&
+        Number.isFinite(l.lastTickAtMs),
+    )
+    .sort((a, b) => (a.day < b.day ? -1 : 1));
+  const last = before[before.length - 1];
+  return last
+    ? kstDayStartMs(kstDayOf(last.lastTickAtMs))
+    : kstDayStartMs(addKstDays(fromDay, -1));
+}
+
+// 오늘 상태 -> 「다음 첫 회차」 경계 {firstTickAtMs, windowStartMs} | null. 오늘 첫 회차가 이미 기록됐으면 그 값 · 이번 회차가 오늘 첫 회차(회차 0)면 지금과 지금 창 시작.
+// 어제 줄(방금 마감)의 꼬리 간격과 잔 날의 GitHub 창 구멍을 잰다. 오늘 상태를 모르면 null(쉼 판정 불가 = 옛 규칙). 순수 함수.
+export function restTodayBoundary({ state, nowMs, windowMs }) {
+  if (!Number.isFinite(nowMs) || !Number.isFinite(windowMs)) return null;
+  if (!state || state.day !== kstDayOf(nowMs) || !isCount(state.ticks)) {
+    return null;
+  }
+  if (state.ticks === 0) {
+    return { firstTickAtMs: nowMs, windowStartMs: nowMs - windowMs };
+  }
+  if (!Number.isFinite(state.firstTickAtMs)) return null;
+  return {
+    firstTickAtMs: state.firstTickAtMs,
+    windowStartMs: Number.isFinite(state.firstWindowStartMs)
+      ? state.firstWindowStartMs
+      : state.firstTickAtMs - windowMs,
+  };
+}
+
+// 계산용 쉼 문맥 -- rest 가 없으면 null(= 옛 판 그대로). 증거를 못 읽었으면(markers · sleeps null) 쉼 0 + 판독 불가 사유.
+function buildRestContext(rest, byDay) {
+  if (!rest || typeof rest !== "object") return null;
+  const ev = rest.evidence ?? {};
+  return {
+    fromDay: rest.fromDay,
+    maxAwakeMs: Number(rest.maxAwakeMinutes) * 60 * 1000,
+    markers: Array.isArray(ev.markers) ? ev.markers : null,
+    sleeps: Array.isArray(ev.sleeps) ? ev.sleeps : null,
+    unreadable: uniqueStrings(ev.unreadable),
+    today: rest.today ?? null,
+    byDay,
+    days: [...byDay.keys()].sort(),
+  };
+}
+
+function judgeRestFor(ctx, fromMs, toMs) {
+  if (ctx.markers === null || ctx.sleeps === null) {
+    return restVerdict(false, REST_CAUSE.UNREADABLE);
+  }
+  return judgeRestInterval({
+    fromMs,
+    toMs,
+    markers: ctx.markers,
+    sleeps: ctx.sleeps,
+    maxAwakeMs: ctx.maxAwakeMs,
+  });
+}
+
+// 이웃 줄(줄이 하나인 날만 · 줄 중복 날은 «쓸 수 없음» 이지 건너뛰어 더 먼 줄을 쓰지 않는다).
+function neighborLineOf(ctx, day, direction) {
+  const candidates = ctx.days.filter((d) =>
+    direction < 0 ? d < day : d > day,
+  );
+  if (candidates.length === 0) return { exists: false, line: null };
+  const nearest =
+    direction < 0 ? candidates[candidates.length - 1] : candidates[0];
+  const entries = ctx.byDay.get(nearest);
+  return { exists: true, line: entries?.length === 1 ? entries[0] : null };
+}
+
+function prevLastTickOf(ctx, day) {
+  const { line } = neighborLineOf(ctx, day, -1);
+  return Number.isFinite(line?.lastTickAtMs) ? line.lastTickAtMs : null;
+}
+
+// 다음 첫 회차 경계 -- 다음 줄이 있으면 그 줄의 첫 회차 · 창 시작 · 없으면 오늘 상태(그날이 어제일 때). 못 쓰면 null.
+function nextBoundaryOf(ctx, day) {
+  const { exists, line } = neighborLineOf(ctx, day, 1);
+  if (exists) {
+    if (!Number.isFinite(line?.firstTickAtMs)) return null;
+    return {
+      firstTickAtMs: line.firstTickAtMs,
+      windowStartMs: Number.isFinite(line.windowStartMs)
+        ? line.windowStartMs
+        : null,
+    };
+  }
+  const today = ctx.today;
+  if (!Number.isFinite(today?.firstTickAtMs)) return null;
+  if (kstDayOf(today.firstTickAtMs) <= day) return null;
+  return {
+    firstTickAtMs: today.firstTickAtMs,
+    windowStartMs: Number.isFinite(today.windowStartMs)
+      ? today.windowStartMs
+      : null,
+  };
+}
+
+// 그날 줄의 «공백이 센 간격 두 개»(여는 간격 · 꼬리 간격) -- 20분 초과 간격만 공백으로 센다(rolloverDailyState 와 같은 기준). 간격마다 {ms: 그날 몫, verdict}.
+function dayGapIntervals(ctx, day, line) {
+  const dayStartMs = kstDayStartMs(day);
+  const parts = [];
+  const prevLast = prevLastTickOf(ctx, day);
+  if (
+    prevLast !== null &&
+    Number.isFinite(line.firstTickAtMs) &&
+    line.firstTickAtMs - prevLast > DAILY_COVERAGE_GAP_MS
+  ) {
+    parts.push({
+      tail: false,
+      ms: line.firstTickAtMs - dayStartMs,
+      verdict: judgeRestFor(ctx, prevLast, line.firstTickAtMs),
+    });
+  }
+  const next = nextBoundaryOf(ctx, day);
+  if (
+    next &&
+    Number.isFinite(line.lastTickAtMs) &&
+    next.firstTickAtMs - line.lastTickAtMs > DAILY_COVERAGE_GAP_MS
+  ) {
+    parts.push({
+      tail: true,
+      ms: dayStartMs + DAY_MS - line.lastTickAtMs,
+      verdict: judgeRestFor(ctx, line.lastTickAtMs, next.firstTickAtMs),
+    });
+  }
+  return parts;
+}
+
+// 그날 줄의 쉼 풀이 -> {explainedCount, explainedMs, tailExplained, notes} | null(손댈 것 없음 · 줄 모양을 못 믿음).
+// 쉼으로 푼 간격의 «그날 몫» 을 줄의 공백 합계에서 뺐을 때 남는 값이 앞뒤가 맞아야 한다(남는 구간 0 ⇔ 남는 ms 0) -- 안 맞으면 «아무것도 풀지 않는다»(보수).
+function remainingGapsConsistent(gaps, resolved, explainedMs) {
+  const remainingCount = gaps.count - resolved.length;
+  const remainingMs = gaps.totalMs - explainedMs;
+  return (
+    remainingCount >= 0 &&
+    (remainingCount === 0 ? remainingMs === 0 : remainingMs > 0)
+  );
+}
+
+function restViewOfLine(ctx, day, line) {
+  const gaps = line?.coverageGaps;
+  if (!gaps || !isCount(gaps.count) || !Number.isFinite(gaps.totalMs)) {
+    return null;
+  }
+  const parts = dayGapIntervals(ctx, day, line);
+  const resolved = parts.filter((p) => p.verdict.rest);
+  const explainedMs = resolved.reduce((sum, p) => sum + p.ms, 0);
+  const notes = [];
+  const usable =
+    resolved.length > 0 && remainingGapsConsistent(gaps, resolved, explainedMs);
+  if (usable) notes.push(`쉼 ${resolved.length}구간 제외`);
+  if (parts.some((p) => p.verdict.cause === REST_CAUSE.UNREADABLE)) {
+    notes.push(`쉼 판정 불가 ${ctx.unreadable.join("·")}`.trim());
+  }
+  return {
+    explainedCount: usable ? resolved.length : 0,
+    explainedMs: usable ? explainedMs : 0,
+    tailExplained: usable && resolved.some((p) => p.tail),
+    notes,
+  };
+}
+
+// 쉼으로 푼 공백을 뺀 끊김 사유(문면 · 순서는 breakReasonsForDay 그대로). 남는 공백 사유 뒤에 «(쉼 N구간 제외)» 를 덧붙인다.
+function restAdjustedBreakReasons(line, view) {
+  const gaps = line.coverageGaps;
+  const remaining = isCount(gaps?.count) ? gaps.count - view.explainedCount : 0;
+  const adjusted =
+    view.explainedCount > 0
+      ? {
+          ...line,
+          coverageGaps: {
+            count: remaining,
+            totalMs: gaps.totalMs - view.explainedMs,
+          },
+        }
+      : line;
+  const gapText = `관측 공백 ${remaining}구간`;
+  const suffix = view.notes.length > 0 ? `(${view.notes.join(" · ")})` : "";
+  return breakReasonsForDay([adjusted]).map((text) =>
+    text === gapText && suffix !== "" ? `${text}${suffix}` : text,
+  );
+}
+
+// «시간 분» 문면 -- 8시간 14분 59초 = «8시간 15분»(분 단위 반올림).
+function formatHoleDuration(ms) {
+  const minutes = Math.round(ms / 60000);
+  const hours = Math.floor(minutes / 60);
+  return hours > 0 ? `${hours}시간 ${minutes % 60}분` : `${minutes}분`;
+}
+
+// 줄 없는 날 -> 하루 통째로 잔 날 판정. 쉼 공백 안에 든 날이어야 한다(앞 줄 · 다음 첫 회차 둘 다 있고 그 사이가 세 증거로 맞물림).
+// GitHub 24시간 창 구멍 = 다음 첫 회차의 창 시작 - 앞 줄의 마지막 회차(창 끝) -- 0 이하(구멍 없음)면 건너뜀 · 양수면 끊김 · 창 시작을 모르면 끊김.
+// 증거가 안 맞으면 null(= 옛 규칙 «줄 없음»).
+function sleptDayOutcome(ctx, day) {
+  const prevLast = prevLastTickOf(ctx, day);
+  const next = nextBoundaryOf(ctx, day);
+  if (prevLast === null || !next) return null;
+  if (!judgeRestFor(ctx, prevLast, next.firstTickAtMs).rest) return null;
+  if (!Number.isFinite(next.windowStartMs)) {
+    return {
+      reasons: [{ text: "잔 동안 GitHub 창 구멍 판독 불가", low: false }],
+    };
+  }
+  const holeMs = next.windowStartMs - prevLast;
+  if (holeMs > 0) {
+    return {
+      reasons: [
+        {
+          text: `잔 동안 GitHub 창 구멍 ${formatHoleDuration(holeMs)}`,
+          low: false,
+        },
+      ],
+    };
+  }
+  return { reasons: [], slept: true };
+}
+
+// 그날 한 칸의 판정 재료 -> {reasons, slept?}. 쉼 문맥이 없거나 시작 날짜 «앞» 날이면 옛 규칙 그대로(되짚어 세기 없음 · 판정 1920 §5).
+function scopeDayOutcome({ capped, byDay, day, criteria, ctx }) {
+  if (capped) return { reasons: [{ text: "줄 없음", low: false }] };
+  const entries = byDay.get(day);
+  if (!ctx || day < ctx.fromDay) {
+    return { reasons: machineScopeDayReasons(entries, criteria) };
+  }
+  if (!entries) {
+    return (
+      sleptDayOutcome(ctx, day) ?? {
+        reasons: machineScopeDayReasons(entries, criteria),
+      }
+    );
+  }
+  const view =
+    entries.length === 1 ? restViewOfLine(ctx, day, entries[0]) : null;
+  return { reasons: machineScopeDayReasons(entries, criteria, view) };
+}
+
 export function computeMachineScope({
   lines,
   nowMs,
@@ -1731,40 +2192,62 @@ export function computeMachineScope({
   // 기본 = break(건너뜀 이전 동작 · 모르면 보수 쪽). 보고 결선은 설정 값을 넘긴다(설정을 못 읽으면 이 함수까지 오지 않는다 = UNKNOWN).
   lowDayHandling = LOW_DAY_HANDLING.BREAK,
   lowDayHandlingChangedOn = null,
+  // HYK-255-night-rest-1 -- 쉼 입력(없으면 null = 옛 판과 같다). {fromDay, maxAwakeMinutes, evidence: {markers, sleeps, unreadable}, today}.
+  rest = null,
 }) {
   const byDay = groupDailyLinesByDay(lines);
   const toDay = addKstDays(kstDayOf(nowMs), -1);
   const criteria = { minDeliveredPerDay, lastTickCutoffKst };
+  const ctx = buildRestContext(rest, byDay);
   let day = toDay;
   let days = 0;
   let skippedDays = 0;
+  let sleptDays = 0;
   let fromDay = null;
   for (;;) {
     // 안전 상한: 줄 없는 날은 반드시 끊김이라 센 날 + 건너뛴 날이 줄 있는 날 수를 넘을 수 없다 -- 그 불변식이 깨져도 무한 루프가 되지 않는다.
-    const reasons =
-      days + skippedDays > byDay.size
-        ? [{ text: "줄 없음", low: false }]
-        : machineScopeDayReasons(byDay.get(day), criteria);
-    const kind = classifyMachineScopeDay(reasons, lowDayHandling);
+    // (잔 날은 줄이 없는 날이지만 앞 줄이 있어야 서므로 이 상한과 어긋나지 않는다 · 앞 줄이 없어지는 날에서 반드시 끊긴다.)
+    const outcome = scopeDayOutcome({
+      capped: days + skippedDays > byDay.size,
+      byDay,
+      day,
+      criteria,
+      ctx,
+    });
+    const kind = outcome.slept
+      ? "slept"
+      : classifyMachineScopeDay(outcome.reasons, lowDayHandling);
     if (kind === "break") {
       return {
         known: true,
         met: days >= observationDays,
         days,
         skippedDays,
-        // 달력 기간 = 마지막 끊김 다음 날 ~ 어제(일한 날 · 건너뛴 날 모두 포함). 센 날 + 건너뛴 날 0 = 기간 없음.
+        // 달력 기간 = 마지막 끊김 다음 날 ~ 어제(일한 날 · 건너뛴 날 · 잔 날 모두 포함). 센 날 + 건너뛴 날 + 잔 날 0 = 기간 없음.
         fromDay,
-        toDay: days + skippedDays > 0 ? toDay : null,
+        toDay: days + skippedDays + sleptDays > 0 ? toDay : null,
         observationDays,
         minDeliveredPerDay,
         lastTickCutoffKst,
         criterionChangedOn,
         lowDayHandling,
         lowDayHandlingChangedOn,
-        lastBreak: { day, reasons: reasons.map((r) => r.text) },
+        lastBreak: { day, reasons: outcome.reasons.map((r) => r.text) },
+        ...(ctx
+          ? {
+              sleptDays,
+              rest: {
+                on: true,
+                fromDay: ctx.fromDay,
+                maxAwakeMinutes: rest.maxAwakeMinutes,
+                unreadable: ctx.unreadable,
+              },
+            }
+          : {}),
       };
     }
-    if (kind === "skip") skippedDays += 1;
+    if (kind === "slept") sleptDays += 1;
+    else if (kind === "skip") skippedDays += 1;
     else days += 1;
     fromDay = day;
     day = addKstDays(day, -1);
@@ -1781,6 +2264,19 @@ function renderSkipSegment(scope) {
   return isSkipOn(scope)
     ? ` · 건너뛴 날 ${scope.skippedDays}일(배달 ${scope.minDeliveredPerDay}건 미만 · 끊김 사유 0 · 연속을 더하지도 끊지도 않음)`
     : "";
+}
+
+// HYK-255-night-rest-1 -- 쉼 규칙이 «켜진» 줄(scope.rest 가 있을 때만)에만 잔 날 · 규칙 토막을 싣는다. 꺼진 줄(v3 · v4 끔)은 옛 줄 모양 그대로.
+function renderRestSegment(scope) {
+  if (scope.rest?.on !== true) return "";
+  const unreadable =
+    scope.rest.unreadable.length > 0
+      ? ` · 쉼 입력 판독 불가: ${scope.rest.unreadable.join("·")}`
+      : "";
+  return (
+    ` · 잔 날 ${scope.sleptDays}일(하루 통째로 잔 날 · GitHub 창 구멍 0 일 때만 · 연속을 더하지도 끊지도 않음)` +
+    ` · 밤 정리 뒤 쉼 규칙 켜짐(${scope.rest.fromDay}부터 · 받는함 표지 ∧ 전원 기록 절전 ∧ 깨어 있던 토막마다 ≤ ${scope.rest.maxAwakeMinutes}분 · 정리 뒤 사람 손 · 수집 실패는 그대로 셈)${unreadable}`
+  );
 }
 
 function renderScopeTail(scope) {
@@ -1802,14 +2298,14 @@ export function renderMachineScopeLine(scope) {
     return `${MACHINE_SCOPE_LINE_PREFIX}UNKNOWN(${scope?.reason ?? "사유 미상"})`;
   }
   const range =
-    scope.days + (scope.skippedDays ?? 0) > 0
+    scope.days + (scope.skippedDays ?? 0) + (scope.sleptDays ?? 0) > 0
       ? `${scope.fromDay}~${scope.toDay}`
       : "없음";
   const brk = scope.lastBreak;
   return (
     `${MACHINE_SCOPE_LINE_PREFIX}${scope.met ? "충족" : "미충족"} — ` +
     `일한 날 ${scope.days}일 / 기준 ${scope.observationDays}일(배달(24시간 창) ≥ ${scope.minDeliveredPerDay}건 · 마지막 회차 ≥ ${scope.lastTickCutoffKst} KST · 끊김 사유 0)` +
-    `${renderSkipSegment(scope)} · 달력 기간 ${range} · 마지막 끊김 ${brk.day} ${brk.reasons.join(", ")} — ` +
+    `${renderSkipSegment(scope)}${renderRestSegment(scope)} · 달력 기간 ${range} · 마지막 끊김 ${brk.day} ${brk.reasons.join(", ")} — ` +
     renderScopeTail(scope)
   );
 }
@@ -1899,6 +2395,10 @@ export function computeQualification({ machineScope, kinds } = {}) {
     observationDays: machineScope.observationDays,
     minDeliveredPerDay: machineScope.minDeliveredPerDay,
     criterionChangedOn: machineScope.criterionChangedOn,
+    // HYK-255-night-rest-1 -- 쉼 규칙이 켜진 범위 기준에서만 잔 날 수를 싣는다(꺼진 범위 기준 = 옛 판과 같은 값 모양).
+    ...(machineScope.rest?.on === true
+      ? { sleptDays: machineScope.sleptDays ?? 0 }
+      : {}),
     total: kinds.length,
     preventionProof,
     partialScope,
@@ -1919,8 +2419,11 @@ export function renderQualificationLine(qualification) {
   const skipSegment = isSkipOn(q)
     ? ` · 건너뛴 날 ${q.skippedDays}일 · 달력 기간 ${q.fromDay}~${q.toDay}`
     : "";
+  const sleptSegment = Number.isInteger(q.sleptDays)
+    ? ` · 잔 날 ${q.sleptDays}일(쉼 규칙 · 달력 기간 ${q.fromDay}~${q.toDay})`
+    : "";
   return (
-    `${ONE_C_QUALIFICATION_PREFIX}부분 있음 — 기계 계수 범위 기준 충족(일한 날 ${q.days}일 / 기준 ${q.observationDays}일${skipSegment} · 배달(24시간 창) ≥ ${q.minDeliveredPerDay}건 · 기준 변경 ${q.criterionChangedOn}) · ` +
+    `${ONE_C_QUALIFICATION_PREFIX}부분 있음 — 기계 계수 범위 기준 충족(일한 날 ${q.days}일 / 기준 ${q.observationDays}일${skipSegment}${sleptSegment} · 배달(24시간 창) ≥ ${q.minDeliveredPerDay}건 · 기준 변경 ${q.criterionChangedOn}) · ` +
     `알려진 못 세는 종류 ${q.total} = 예방 증명 ${q.preventionProof} / 부분 범위 ${q.partialScope} / 정의상 제외 ${q.excluded} · 범위 밖은 영구 부분 · «ㄴ=0» 판정 아님`
   );
 }

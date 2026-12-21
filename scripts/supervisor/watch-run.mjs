@@ -63,6 +63,7 @@ import {
   existsSync,
   readdirSync,
   realpathSync,
+  statSync,
 } from "node:fs";
 import path from "node:path";
 // HYK-493-memory-reopen-1 (coder-task.md §1 "ORCH 관측" · §2 product_scope ⓘ):
@@ -83,9 +84,13 @@ import {
 // 새 파일 의존 0 -- 설치 목록 변경 불필요).
 import {
   DAILY_SCHEMA,
+  WRAP_UP_MARKER_KEYWORD,
   computeConfirmedZeroStreak,
   dailyFailureTick,
+  pairSleepIntervals,
   parseDailyLines,
+  parseSleepEventsXml,
+  pickWrapUpMarkers,
   recordDailyTick,
   renderConfirmedZeroStreakLine,
   rolloverDailyState,
@@ -3265,6 +3270,144 @@ function logPartialCountDailyNotes({
   }
 }
 
+// ---------------------------------------------------------------------------
+// HYK-255-night-rest-1 (판정 2026-12-20 1920 §1) -- «밤 정리 뒤 잔 시간 = 쉬는 시간» 의 쉼 입력 수집. 설정이 v4 켬일 때만 부분 계수 보고 단계(runPartialCountOnce)가
+// 이 수집을 «불러 온다»(collect 는 게으르다 -- 설정 v3 · v4 끔이면 이 파일의 수집 함수가 한 번도 불리지 않는다 · 새 자식 프로세스 0 · 받는함 읽기 0).
+//   받는함 = 파일 이름에 «밤 정리 끝» 이 든 파일의 이름 · 수정 시각(내용은 읽지 않는다 · 경로는 --inbox-dir 인자 -- 코드에 경로 글자 없음).
+//   전원 기록 = Windows 이벤트 로그의 절전 진입(42) · 깨어남 사건(wevtutil · 시간 제한 · 주입 가능한 포트). Windows 가 아니면 · 못 읽으면 «판독 불가» -- 쉼 0.
+// 포트(ports): {readdirFn, statFn, readPowerLogFn} -- 시험이 주입한다(실제 받는함 · 실제 전원 기록 읽기 0).
+// ---------------------------------------------------------------------------
+
+// wevtutil 한 번 호출의 시간 제한(감시 회차를 붙들지 않는다 -- 넘으면 «판독 불가») · 출력 상한.
+const REST_POWER_LOG_TIMEOUT_MS = 15_000;
+const REST_POWER_LOG_MAX_BUFFER_BYTES = 16 * 1024 * 1024;
+
+// 절전 진입(42) · 깨어남(1) 사건만 시각 하한부터 -- 공급자는 읽는 쪽(core parseSleepEventsXml)이 걸러낸다.
+export function buildPowerLogQueryArgs(sinceMs) {
+  const since = new Date(sinceMs).toISOString();
+  return [
+    "qe",
+    "System",
+    `/q:*[System[(EventID=42 or EventID=1) and TimeCreated[@SystemTime>='${since}']]]`,
+    "/f:xml",
+    "/rd:false",
+  ];
+}
+
+// 전원 기록 읽기 포트의 기본 구현 -- 반환 {ok:true, xml} | {ok:false, reason}. 던지지 않는다.
+export function createPowerLogPort({
+  execFileFn = execFileSync,
+  platform = process.platform,
+  timeoutMs = REST_POWER_LOG_TIMEOUT_MS,
+} = {}) {
+  return ({ sinceMs }) => {
+    if (platform !== "win32") {
+      return {
+        ok: false,
+        reason: "전원 기록 읽기는 Windows 전용(wevtutil 없음)",
+      };
+    }
+    if (!Number.isFinite(sinceMs)) {
+      return { ok: false, reason: "전원 기록 시작 시각 없음" };
+    }
+    try {
+      const xml = execFileFn("wevtutil", buildPowerLogQueryArgs(sinceMs), {
+        encoding: "utf8",
+        timeout: timeoutMs,
+        maxBuffer: REST_POWER_LOG_MAX_BUFFER_BYTES,
+        windowsHide: true,
+      });
+      return { ok: true, xml: String(xml ?? "") };
+    } catch (err) {
+      return { ok: false, reason: errMessage(err).split("\n")[0] };
+    }
+  };
+}
+
+// 받는함 -> 표지 목록 | null(못 읽음). 이름에 키워드가 든 파일의 수정 시각만 본다(파일마다 stat 실패는 그 파일만 건너뜀 -- 표지가 줄어드는 쪽 = 보수).
+function readWrapUpEntries({ inboxDir, readdirFn, statFn }) {
+  if (typeof inboxDir !== "string" || inboxDir === "") {
+    return { ok: false, reason: "받는함 경로 없음" };
+  }
+  let names;
+  try {
+    names = readdirFn(inboxDir);
+  } catch (err) {
+    return { ok: false, reason: `받는함 읽기 실패(${errMessage(err)})` };
+  }
+  const entries = [];
+  for (const name of names) {
+    if (!String(name).includes(WRAP_UP_MARKER_KEYWORD)) continue;
+    try {
+      entries.push({
+        name,
+        mtimeMs: statFn(path.join(inboxDir, name)).mtimeMs,
+      });
+    } catch {
+      // 이 파일만 표지에서 빠진다(쉼이 줄어드는 쪽).
+    }
+  }
+  return { ok: true, entries };
+}
+
+// 전원 기록 읽기 -> 절전 구간 | null(판독 불가). 깨진 사건이 하나라도 있으면 «일부 판독 불가» 로 보고 통째로 못 믿는다(어느 사건을 잃었는지 모른다).
+async function readSleepIntervalsFrom({ readPowerLogFn, sinceMs, nowMs }) {
+  let result;
+  try {
+    result = await readPowerLogFn({ sinceMs, nowMs });
+  } catch (err) {
+    return { ok: false, reason: `전원 기록 읽기 예외(${errMessage(err)})` };
+  }
+  if (!result?.ok) {
+    return {
+      ok: false,
+      reason: `전원 기록 판독 불가(${result?.reason ?? "사유 미상"})`,
+    };
+  }
+  const parsed = parseSleepEventsXml(result.xml);
+  if (parsed.malformed > 0) {
+    return {
+      ok: false,
+      reason: `전원 기록 일부 판독 불가(깨진 사건 ${parsed.malformed}건)`,
+    };
+  }
+  return { ok: true, intervals: pairSleepIntervals(parsed.events).intervals };
+}
+
+// 쉼 입력 수집 -> {markers, sleeps, unreadable} -- 못 읽은 증거는 null + 사유(core 가 쉼 0 · «쉼 판정 불가» 로 읽는다).
+export async function collectRestEvidence({
+  inboxDir,
+  sinceMs,
+  nowMs,
+  readdirFn = readdirSync,
+  statFn = statSync,
+  readPowerLogFn = createPowerLogPort(),
+}) {
+  const unreadable = [];
+  const inbox = readWrapUpEntries({ inboxDir, readdirFn, statFn });
+  if (!inbox.ok) unreadable.push(inbox.reason);
+  const power = await readSleepIntervalsFrom({
+    readPowerLogFn,
+    sinceMs,
+    nowMs,
+  });
+  if (!power.ok) unreadable.push(power.reason);
+  return {
+    markers: inbox.ok ? pickWrapUpMarkers(inbox.entries) : null,
+    sleeps: power.ok ? power.intervals : null,
+    unreadable,
+  };
+}
+
+// 보고 단계 옵션 machineScopeRest -- {today: 오늘 일별 상태, collect}. collect 는 보고 단계가 «설정 v4 켬» 을 확인한 뒤에만 부른다.
+export function buildMachineScopeRestSource({ inboxDir, today, ports = {} }) {
+  return {
+    today,
+    collect: ({ sinceMs, nowMs }) =>
+      collectRestEvidence({ inboxDir, sinceMs, nowMs, ...ports }),
+  };
+}
+
 // runPartialCountStepCore -- 원래 `runPartialCountStep`의 본문 그 자체
 // (기본값 해석을 뺀 나머지, HYK-255-watch-wire-3). 모든 파라미터는 이미
 // 해석된 값이며 기본값을 갖지 않는다(complexity를 늘리지 않는다) --
@@ -3287,6 +3430,7 @@ async function runPartialCountStepCore({
   notifyDir,
   admissionLedgerPath,
   appendFn,
+  restPorts,
 }) {
   const daily = beginPartialCountDaily({
     watchDir,
@@ -3311,6 +3455,12 @@ async function runPartialCountStepCore({
       ...options,
       confirmedZeroStreakLine: daily.streakLine,
       machineScopeDailyLines: daily.dailyLines,
+      // HYK-255-night-rest-1 -- 쉼 입력 수집 결선(게으름 · 설정 v4 켬일 때만 보고 단계가 부른다).
+      machineScopeRest: buildMachineScopeRestSource({
+        inboxDir: options?.inboxDir ?? null,
+        today: daily.state ?? null,
+        ports: restPorts,
+      }),
     },
     notifyDir,
   });
@@ -3407,6 +3557,7 @@ export async function runPartialCountStep({
   notifyDir,
   admissionLedgerPath,
   appendFn,
+  restPorts,
 }) {
   const resolved = resolvePartialCountStepDefaults({
     watchDir,
@@ -3426,6 +3577,7 @@ export async function runPartialCountStep({
     notifyDir,
     admissionLedgerPath,
     appendFn,
+    restPorts,
     ...resolved,
   });
 }
