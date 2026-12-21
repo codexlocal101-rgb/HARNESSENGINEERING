@@ -3800,7 +3800,7 @@ function githubDailyColumn(state) {
   return { value: githubIdsInRange(state).length, gap: undefined };
 }
 
-// 이 회차의 덮음 구간 · 사건 시각을 오늘 상태에 더한다(지난 3일보다 오래된 것은 버린다). 칸 없는 회차 값 = 변화 없음.
+// 이 회차의 덮음 구간 · 사건 시각을 오늘 상태에 더한다(덮음 구간 = 지난 3일보다 오래된 것은 버린다 · 사건 시각 = min(지금 - 3일, 그날 범위 시작) 앞은 버린다). 칸 없는 회차 값 = 변화 없음.
 function mergeGithubTick(base, t, nowMs) {
   const keep = nowMs - 3 * DAY_MS;
   const cover = {};
@@ -3810,12 +3810,21 @@ function mergeGithubTick(base, t, nowMs) {
     if (span) spans.push([span.startMs, span.endMs]);
     cover[key] = mergeGithubSpans(spans).filter(([, e]) => e >= keep);
   }
+  // HYK-519-window-catchup-2 (검토 1R P1) -- 사건 시각 보존 하한 = min(지금 - 3일, 그날 범위 시작). 약 3일 닿는 잠(금 밤 → 월)에서 깬 날 범위 시작 R 은
+  // 지금 - 3일 보다 앞일 수 있다 -- 그때 범위 «안» 사건의 시각을 3일 뒤에 지우면 «덮었다 + 사건 0» 으로 마감된다(githubIdsInRange 는 시각 모르는 식별자를
+  // 범위 밖으로 친다). 범위 안 사건 시각은 그날 마감까지 지킨다. 평일(창 표기 = 첫 회차 - 24시간)은 범위 시작이 지금 - 3일 보다 늦어 하한 무변.
+  const dayStartMs = githubDayRange({
+    firstWindowStartMs:
+      base.ticks > 0 ? base.firstWindowStartMs : t.windowStartMs,
+    firstTickAtMs: base.ticks > 0 ? base.firstTickAtMs : nowMs,
+  }).startMs;
+  const itemKeep = Math.min(keep, dayStartMs);
   const items = {};
   for (const [id, ms] of Object.entries({
     ...(base.githubItemAtMs ?? {}),
     ...(t.githubItemAtMs ?? {}),
   })) {
-    if (ms >= keep) items[id] = ms;
+    if (ms >= itemKeep) items[id] = ms;
   }
   return { githubListCover: cover, githubItemAtMs: items };
 }

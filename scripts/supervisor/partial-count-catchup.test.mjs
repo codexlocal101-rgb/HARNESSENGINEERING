@@ -1140,3 +1140,156 @@ test("호출 수 무변: 따라잡는 깬 회차도 회차당 목록 호출 ≤ 
 test("목록 키 이름 점검(헛시험 방지): 시험의 세 목록 이름이 프로덕션 GITHUB_LIST_KEYS 와 같다", () => {
   assert.deepEqual([...core.GITHUB_LIST_KEYS], KEYS);
 });
+
+// ===========================================================================================================================
+// HYK-519-window-catchup-2 (검토 1R P1) -- 약 3일 닿는 잠에서 잔 구간 사건이 깬 날 3일 보존 가지치기에 시각이 지워져 «0(앎)» 으로 접히던 구멍.
+//   수리 = 오늘 상태의 사건 시각 보존 하한을 min(지금 - 3일, 그날 범위 시작) 으로 -- 범위 안 사건의 시각은 그날 마감까지 지킨다(평일은 하한 무변).
+//   ⛔기대값은 전부 손으로 적은 값(사건 수 · 시각) · 시계는 +09:00 명시 · 합성 응답 · 실제 GitHub 0.
+// ===========================================================================================================================
+const lineOfDay = (sim, day) => sim.lines.find((l) => l.day === day);
+
+test("C13 금 밤 → 월 같은 3일 닿는 잠: 잔 구간(금 23:00) 대화 댓글이 월 23:45 회차에도 월 줄에 1 로 남는다 -- 월 줄 0 으로 접히지 않는다 · 금 15:00 닫힌 PR 은 범위 앞이라 안 센다", async () => {
+  const FRI = "2026-12-18";
+  const MON = "2026-12-21";
+  const world = [
+    ev("closedPr", kst(FRI, "15:00:00")),
+    ev("issueComment", kst(FRI, "23:00:00")),
+  ];
+  const ticks = [
+    ...every(FRI, "21:15:00", "22:00:00"), // 금 마지막 회차 22:00
+    ...every(MON, "09:00:00", "23:45:00"), // 깸 09:00(공백 59시간) ~ 23:45 15분 간격 -- 금 23:00 + 72시간 = 월 23:00 뒤 회차 포함
+    kst("2026-12-22", "00:05:00"), // 날이 바뀌어 월 줄이 마감된다
+  ];
+  const sim = await simulate({ world, ticks, evidence: SLEEP_EVIDENCE });
+  const wake = sim.out.slice(4); // 월 09:00 부터 -- 09:00 = 0 · 23:00 = 56 · 23:45 = 59
+  assert.equal(wake.length, 61);
+  assert.equal(
+    wake[0].state.firstWindowStartMs,
+    kst(FRI, "21:00:00"),
+    "창 표기 = 금 21:00(R = 마지막 회차 - 60분)",
+  );
+  // 월 09:15 부터 칸 1(금 23:00 댓글을 R 부터 읽어 셈) -- 월 23:00 이후 회차(월 23:45)에서도 1 이어야 한다(옛: 0).
+  assert.equal(wake[1].state.githubHumanActions, 1);
+  assert.equal(wake[56].state.githubHumanActions, 1, "월 23:00 회차");
+  assert.equal(
+    wake[59].state.githubHumanActions,
+    1,
+    "월 23:45 회차(금 23:00 + 72시간 뒤)",
+  );
+  assert.equal(wake[59].state.githubHumanActionsGap, undefined);
+  // 사건 시각이 상태에 남아 있다(금 23:00 대화 댓글).
+  assert.equal(
+    Object.values(wake[59].state.githubItemAtMs).includes(kst(FRI, "23:00:00")),
+    true,
+    "잔 구간 사건의 시각이 3일 보존에 지워지지 않는다",
+  );
+  // 마감 줄(월) = 1 -- 0(앎)도 null 도 아니다.
+  assert.equal(lineOfDay(sim, MON).githubHumanActions, 1);
+  assert.equal(lineOfDay(sim, MON).githubHumanActionsGap, undefined);
+});
+
+test("C13 72시간 잠(목 21:00 마지막 → 일 21:00 깸): 잔 구간 사건 A(첫날 21:30)는 깬 날 3일 경계(+72시간 = 21:30) 뒤 회차 21:45 에도 남고 · 대조 사건 B(잔 날 10:00)와 함께 마감 2", async () => {
+  const DA = "2026-12-14";
+  const DB = "2026-12-16";
+  const WAKE = "2026-12-17";
+  const world = [
+    ev("closedPr", kst(DA, "15:00:00")),
+    ev("issueComment", kst(DA, "21:30:00")),
+    ev("issueComment", kst(DB, "10:00:00")),
+  ];
+  const ticks = [
+    ...every(DA, "20:15:00", "21:00:00"),
+    ...every(WAKE, "21:00:00", "21:45:00"), // 깸 21:00 · 21:15 · 21:30 · 21:45
+    kst("2026-12-18", "00:05:00"),
+  ];
+  const sim = await simulate({ world, ticks, evidence: SLEEP_EVIDENCE });
+  const wake = sim.out.slice(4);
+  assert.equal(wake.length, 5);
+  assert.equal(wake[1].state.githubHumanActions, 2, "21:15 -- 사건 A · B");
+  assert.equal(
+    wake[3].state.githubHumanActions,
+    2,
+    "21:45 -- A 가 3일 경계 뒤에도 남는다(옛: 1)",
+  );
+  assert.equal(lineOfDay(sim, WAKE).githubHumanActions, 2);
+});
+
+test("C13 대조: 잔 날(10:00)에만 사건이 있는 72시간 잠 = 마감 1 -- 3일 경계 안 사건은 옛 판과 같다", async () => {
+  const world = [ev("issueComment", kst("2026-12-16", "10:00:00"))];
+  const ticks = [
+    ...every("2026-12-14", "20:15:00", "21:00:00"),
+    ...every("2026-12-17", "21:00:00", "21:45:00"),
+    kst("2026-12-18", "00:05:00"),
+  ];
+  const sim = await simulate({ world, ticks, evidence: SLEEP_EVIDENCE });
+  assert.equal(lineOfDay(sim, "2026-12-17").githubHumanActions, 1);
+});
+
+test("C13 순수: 오늘 상태의 사건 시각 보존 하한 = min(지금 - 3일, 그날 범위 시작) -- 범위 안 사건은 3일 뒤에도 지키고 범위 앞 · 평일 상태의 3일 앞 사건은 옛 판대로 버린다", () => {
+  const now = kst("2026-12-21", "23:45:00");
+  const cover = (startMs) => ({
+    closedPrs: [[startMs, now - 15 * MIN]],
+    issueComments: [[startMs, now - 15 * MIN]],
+    reviewComments: [[startMs, now - 15 * MIN]],
+  });
+  const tickOf = () => ({
+    githubHumanActions: 0,
+    githubListCover: Object.fromEntries(
+      KEYS.map((k) => [k, { startMs: now - 30 * MIN, endMs: now }]),
+    ),
+    githubItemAtMs: {},
+    confirmedEventIds: [],
+    collectorFails: [],
+  });
+  // (1) 따라잡은 날: 창 표기 = 금 21:00(월 23:45 - 72시간 = 금 23:45 보다 앞).
+  const windowStart = kst("2026-12-18", "21:00:00");
+  const catchUpState = {
+    schema: core.DAILY_STATE_SCHEMA,
+    day: "2026-12-21",
+    firstTickAtMs: kst("2026-12-21", "09:00:00"),
+    lastTickAtMs: now - 15 * MIN,
+    firstWindowStartMs: windowStart,
+    ticks: 3,
+    gapCount: 0,
+    gapTotalMs: 0,
+    githubListCover: cover(windowStart),
+    githubItemAtMs: {
+      before: kst("2026-12-18", "20:30:00"), // 범위 시작 앞 -- 버린다
+      sleptSpan: kst("2026-12-18", "23:00:00"), // 범위 안 · 지금 - 72시간 앞 -- 지킨다(수리)
+      fresh: kst("2026-12-21", "20:00:00"),
+    },
+  };
+  const kept = core.recordDailyTick({
+    state: catchUpState,
+    nowMs: now,
+    tick: tickOf(),
+    concurrentActive: 0,
+  });
+  assert.deepEqual(Object.keys(kept.githubItemAtMs).sort(), [
+    "fresh",
+    "sleptSpan",
+  ]);
+  // (2) 평일 상태: 창 표기 = 첫 회차 - 24시간 -> 하한 = 지금 - 3일 그대로(옛 판과 같음).
+  const weekdayStart = kst("2026-12-20", "08:00:00");
+  const weekdayState = {
+    ...catchUpState,
+    firstTickAtMs: kst("2026-12-21", "08:00:00"),
+    firstWindowStartMs: weekdayStart,
+    githubListCover: cover(weekdayStart),
+    githubItemAtMs: {
+      stale: kst("2026-12-18", "23:00:00"), // 지금 - 72시간(금 23:45) 앞 -- 버린다
+      edge: kst("2026-12-18", "23:45:00"), // 정확히 경계 -- 지킨다(옛: ms >= keep)
+      fresh: kst("2026-12-21", "20:00:00"),
+    },
+  };
+  const weekday = core.recordDailyTick({
+    state: weekdayState,
+    nowMs: now,
+    tick: tickOf(),
+    concurrentActive: 0,
+  });
+  assert.deepEqual(Object.keys(weekday.githubItemAtMs).sort(), [
+    "edge",
+    "fresh",
+  ]);
+});
