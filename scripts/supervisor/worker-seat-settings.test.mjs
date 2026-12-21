@@ -322,6 +322,52 @@ function runHookCommand(command, { role, payload, extraEnv }) {
   return r;
 }
 
+// HYK-517-seat-test-flaky-1: pm-guard reads the real location of a write the
+// letters allow inside a 200 ms budget of its own (path-identity
+// SHADOW_BUDGET_MS) and refuses a write whose location it could not read in
+// time ("location unknown: timeout"). The budget is measured inside the child
+// (about 1-3 ms on the machine that measured it), but a child that is stalled
+// for 200 ms once -- a loaded CI box -- turns an allowed row into that refusal
+// for one run. The child cannot be handed a clock or a budget (that would be a
+// new door in the guard), so the TEST runs an ALLOWED row again, at most
+// LOCATION_TIMEOUT_RETRIES more times, and only when the refusal is exactly the
+// one-line pm-guard refusal whose cause is the time-out. Any other refusal, a
+// non-2 exit, and every row that is EXPECTED to be refused run once.
+const LOCATION_TIMEOUT_RETRIES = 3;
+const PM_REFUSAL_PREFIX = "pm-guard: PM may not write '";
+const LOCATION_TIMEOUT_TAIL =
+  /location unknown: (?:control-room-root:|dot-dot:)?timeout \(HYK-517-1\)$/;
+
+function isLocationTimeoutRefusal(r) {
+  if (r.status !== 2) return false;
+  const lines = r.stderr.trim().split("\n");
+  return (
+    lines.length === 1 &&
+    lines[0].startsWith(PM_REFUSAL_PREFIX) &&
+    LOCATION_TIMEOUT_TAIL.test(lines[0])
+  );
+}
+
+// A hook command on a row that is EXPECTED to be allowed (exit 0).
+function runHookCommandAllowRow(command, row) {
+  let r = runHookCommand(command, row);
+  for (
+    let again = 0;
+    again < LOCATION_TIMEOUT_RETRIES && isLocationTimeoutRefusal(r);
+    again += 1
+  ) {
+    r = runHookCommand(command, row);
+  }
+  return r;
+}
+
+// The one entry the pm-guard cells use: only an allowed row gets the retry.
+function runPmHook(command, row, expectExit) {
+  return expectExit === 0
+    ? runHookCommandAllowRow(command, row)
+    : runHookCommand(command, row);
+}
+
 // Claude runs every hook of a matcher and blocks when any exits 2.
 function v1Exit(commands, row) {
   let exit = 0;
@@ -1762,6 +1808,40 @@ function assertWholeSeat(cmds, run, expectExit, pmAddsNothing, where) {
   assert.equal(seatExit, expected, `${where}: whole seat exit ${rule}`);
 }
 
+// HYK-517-seat-test-flaky-1: the same question as assertWholeSeat for a row that
+// is EXPECTED to be allowed (exit 0), every hook run through the allowed-row
+// retry (only pm-guard's one-line time-out refusal can match it). The exit rule
+// is v1Exit's: any 2 blocks, another non-zero exit must not hide.
+function v1ExitAllowRow(commands, row) {
+  let exit = 0;
+  for (const command of commands) {
+    const r = runHookCommandAllowRow(command, row);
+    if (r.status === 2) exit = 2;
+    else if (r.status !== 0) exit = r.status;
+  }
+  return exit;
+}
+
+// The one entry the synthetic PM seat cell uses: a row expected to be refused
+// keeps assertWholeSeat as it was; only an allowed row gets the retry.
+function assertWholeSeatOf(cmds, run, expectExit, pmAddsNothing, where) {
+  if (expectExit === 0) {
+    assertWholeSeatAllowRow(cmds, run, pmAddsNothing, where);
+  } else {
+    assertWholeSeat(cmds, run, expectExit, pmAddsNothing, where);
+  }
+}
+
+function assertWholeSeatAllowRow(cmds, run, pmAddsNothing, where) {
+  const row = { role: "PM", ...run };
+  const seatExit = v1ExitAllowRow(cmds, row);
+  const expected =
+    pmAddsNothing === true ? v1ExitAllowRow(cmds.slice(0, -1), row) : 0;
+  const rule =
+    pmAddsNothing === true ? "= seat without pm-guard" : "= expected";
+  assert.equal(seatExit, expected, `${where}: whole seat exit ${rule}`);
+}
+
 // A synthetic main clone (a second git root, outside the seat's worktree) and a
 // synthetic user temp folder shaped like <home>/AppData/Local/Temp/claude.
 test("synthetic PM seat (pm-write-guard on): the hook commands taken from the generated file, run as PM in a synthetic worktree -- repo / main clone / interpreter folder refused, control room PM folder / STATUS.md / user temp claude folder allowed, other home folders refused", () => {
@@ -1824,7 +1904,8 @@ test("synthetic PM seat (pm-write-guard on): the hook commands taken from the ge
               : { file_path: filePath, old_string: "old", new_string: "new" },
         };
         const where = `${mode} ${label} ${tool}`;
-        const pm = runHookCommand(pmCmd, { role: "PM", payload, extraEnv });
+        const run = { payload, extraEnv };
+        const pm = runPmHook(pmCmd, { role: "PM", ...run }, expectExit);
         assert.equal(
           pm.status,
           expectExit,
@@ -1840,14 +1921,235 @@ test("synthetic PM seat (pm-write-guard on): the hook commands taken from the ge
         } else {
           assert.equal(pm.stderr, "", `${where}: allowed -> silent`);
         }
-        const run = { payload, extraEnv };
-        assertWholeSeat(cmds, run, expectExit, pmAddsNothing, where);
+        assertWholeSeatOf(cmds, run, expectExit, pmAddsNothing, where);
       }
     }
   }
 });
 
-test("patch doc (HYK-517): proposal only -- states PROPOSED / not applied, names the switch, the flag-file candidate and who turns it on, carries no machine unit", () => {
+// ---- HYK-517-seat-test-flaky-1: the 200 ms location budget, made to fire ----
+//
+// The synthetic PM seat cell above runs the real pm-guard as a child, and the
+// child cannot be handed a clock or a budget. So the budget is made to fire from
+// OUTSIDE: a preload (NODE_OPTIONS --require, a test-side seam that already
+// exists in Node) sleeps -- no CPU -- inside realpathSync.native, which
+// path-identity's location reading goes through, for the first
+// HYK517_SLOW_RUNS pm-guard processes of a row. The runs are counted in a marker
+// file. Nothing here reads a clock, `.harness` or the real checkout state.
+const SLOW_LOCATION_PRELOAD = [
+  '"use strict";',
+  'const fs = require("node:fs");',
+  'const path = require("node:path");',
+  "const marker = process.env.HYK517_SLOW_MARKER;",
+  'if (marker && path.basename(String(process.argv[1] || "")) === "pm-guard.mjs") {',
+  "  let runs = 0;",
+  '  try { runs = Number(fs.readFileSync(marker, "utf8")) || 0; } catch { runs = 0; }',
+  "  runs += 1;",
+  "  fs.writeFileSync(marker, String(runs));",
+  "  if (runs <= Number(process.env.HYK517_SLOW_RUNS || 0)) {",
+  "    const real = fs.realpathSync.native;",
+  "    const gate = new Int32Array(new SharedArrayBuffer(4));",
+  "    fs.realpathSync.native = function slow(...args) {",
+  "      Atomics.wait(gate, 0, 0, Number(process.env.HYK517_SLOW_MS || 250));",
+  "      return real.apply(this, args);",
+  "    };",
+  "  }",
+  "}",
+].join("\n");
+
+// A stand-in for pm-guard that counts its runs and, for the first FAKE_FAIL_RUNS
+// of them, writes the one-line refusal with the cause FAKE_CAUSE and ends with
+// exit code FAKE_EXIT. The refusal wording is a hand-written literal.
+const FAKE_PM_GUARD = [
+  'import { readFileSync, writeFileSync } from "node:fs";',
+  "const file = process.env.FAKE_COUNT;",
+  "let runs = 0;",
+  'try { runs = Number(readFileSync(file, "utf8")) || 0; } catch { runs = 0; }',
+  "runs += 1;",
+  "writeFileSync(file, String(runs));",
+  "if (runs <= Number(process.env.FAKE_FAIL_RUNS)) {",
+  "  const q = String.fromCharCode(39);",
+  "  const dash = String.fromCharCode(0x2014);",
+  "  const where = `${q}x${q} ${dash} allow-list = control room (R) + scratchpad only ${dash}`;",
+  "  process.stderr.write(`pm-guard: PM may not write ${where} ${process.env.FAKE_CAUSE} (HYK-517-1)\\n`);",
+  "  process.exitCode = Number(process.env.FAKE_EXIT);",
+  "}",
+].join("\n");
+
+function slowLocationFixture() {
+  const dir = path.join(sandbox, "pmwg-slow-location");
+  const userTemp = path.join(dir, "home", "AppData", "Local", "Temp");
+  mkdirSync(path.join(userTemp, "claude", "sess"), { recursive: true });
+  const preload = path.join(dir, "slow-location.cjs");
+  writeFileSync(preload, SLOW_LOCATION_PRELOAD);
+  const marker = path.join(dir, "pm-guard-runs.txt");
+  const brokenRoot = path.join(dir, "broken-judge-root");
+  mkdirSync(path.join(brokenRoot, "scripts", "check"), { recursive: true });
+  writeFileSync(
+    path.join(brokenRoot, "scripts", "check", "pm-guard.mjs"),
+    "this is not javascript (\n",
+  );
+  const extraEnv = {
+    TEMP: userTemp,
+    TMP: userTemp,
+    TMPDIR: userTemp,
+    NODE_OPTIONS: `--require "${preload.replace(/\\/g, "/")}"`,
+    HYK517_SLOW_MARKER: marker,
+    HYK517_SLOW_RUNS: "1",
+    HYK517_SLOW_MS: "250",
+  };
+  const rowFor = (filePath) => ({
+    role: "PM",
+    payload: {
+      tool_name: "Write",
+      tool_input: { file_path: filePath, content: "x\n" },
+    },
+    extraEnv,
+  });
+  const runs = () => Number(readFileSync(marker, "utf8"));
+  const fresh = () => rmSync(marker, { force: true });
+  const brokenCmd = `node "${brokenRoot.replace(/\\/g, "/")}/scripts/check/pm-guard.mjs" || exit 2`;
+  return { userTemp, rowFor, runs, fresh, brokenCmd };
+}
+
+test("a slow location reading (the first pm-guard run of a row is over its 200 ms budget): the raw run is refused as a time-out and every allowed row still ends allowed", () => {
+  const { userTemp, rowFor, runs, fresh } = slowLocationFixture();
+  // the temp row: the 200 ms branch is really reached (raw run), and the allowed
+  // row ends allowed after exactly one more run
+  const tempFile = path.join(userTemp, "claude", "sess", "note.md");
+  fresh();
+  const raw = runHookCommand(CMD_PM_GUARD, rowFor(tempFile));
+  assert.equal(
+    isLocationTimeoutRefusal(raw),
+    true,
+    `${raw.status} ${raw.stderr}`,
+  );
+  assert.equal(runs(), 1);
+  fresh();
+  const again = runPmHook(CMD_PM_GUARD, rowFor(tempFile), 0);
+  assert.equal(again.status, 0, again.stderr);
+  assert.equal(again.stderr, "");
+  assert.equal(runs(), 2);
+
+  // the control-room rows: allowed whether or not this platform's reading of the
+  // drive-letter text reaches the sleeping call (one run or one retry)
+  for (const spelled of [
+    `${CONTROL_ROOM_ROOT}/PM/relay/pm-task.md`,
+    `${CONTROL_ROOM_ROOT}/STATUS.md`,
+  ]) {
+    fresh();
+    const r = runPmHook(CMD_PM_GUARD, rowFor(spelled), 0);
+    assert.equal(r.status, 0, `${spelled}: ${r.stderr}`);
+    assert.equal(r.stderr, "", spelled);
+    assert.ok(runs() === 1 || runs() === 2, `${spelled}: runs ${runs()}`);
+  }
+});
+
+test("a slow location reading: a row expected to be refused still ends refused and a broken pm-guard still exits 2, each run once", () => {
+  const { rowFor, runs, fresh, brokenCmd } = slowLocationFixture();
+  // a row expected to be refused: refused by the letters, run once, no time-out
+  fresh();
+  const refused = runPmHook(
+    CMD_PM_GUARD,
+    rowFor(path.join(repoDir, "src", "feature.mjs")),
+    2,
+  );
+  assert.equal(refused.status, 2);
+  assert.equal(isLocationTimeoutRefusal(refused), false);
+  assert.ok(refused.stderr.startsWith(PM_REFUSAL_PREFIX), refused.stderr);
+  assert.equal(runs(), 1);
+
+  // a pm-guard that cannot run: still exit 2, run once
+  fresh();
+  const broken = runPmHook(
+    brokenCmd,
+    rowFor(path.join(repoDir, "src", "a.mjs")),
+    2,
+  );
+  assert.equal(broken.status, 2);
+  assert.equal(runs(), 1);
+});
+
+// [label, refusal cause, runs that refuse, exit of a refusing run, expected exit
+//  of the ROW, runs expected in all, final exit expected] -- every value is
+// written by hand; the cause texts are the refusal wording, not derived.
+const UNKNOWN = "location unknown:";
+const RETRY_CELLS = [
+  ["time-out once, then allowed", `${UNKNOWN} timeout`, 1, 2, 0, 2, 0],
+  ["time-out three times, then allowed", `${UNKNOWN} timeout`, 3, 2, 0, 4, 0],
+  ["time-out on every run: bounded", `${UNKNOWN} timeout`, 99, 2, 0, 4, 2],
+  [
+    "control-room-root time-out",
+    `${UNKNOWN} control-room-root:timeout`,
+    1,
+    2,
+    0,
+    2,
+    0,
+  ],
+  ["dot-dot time-out", `${UNKNOWN} dot-dot:timeout`, 1, 2, 0, 2, 0],
+  ["time-out on a refused row", `${UNKNOWN} timeout`, 99, 2, 2, 1, 2],
+  ["time-out line but exit 1", `${UNKNOWN} timeout`, 99, 1, 0, 1, 1],
+  ["no-real-path", `${UNKNOWN} no-real-path`, 99, 2, 0, 1, 2],
+  ["hard-link", `${UNKNOWN} hard-link:2`, 99, 2, 0, 1, 2],
+  ["unresolvable", `${UNKNOWN} unresolvable`, 99, 2, 0, 1, 2],
+  ["module-unavailable", `${UNKNOWN} module-unavailable`, 99, 2, 0, 1, 2],
+  [
+    "root unresolvable",
+    `${UNKNOWN} control-room-root:unresolvable`,
+    99,
+    2,
+    0,
+    1,
+    2,
+  ],
+  [
+    "real location outside",
+    "real location outside the allow roots (/x/y)",
+    99,
+    2,
+    0,
+    1,
+    2,
+  ],
+  ["ends like it only", `${UNKNOWN} not-a-timeout`, 99, 2, 0, 1, 2],
+  ["starts like it only", `${UNKNOWN} timeouts`, 99, 2, 0, 1, 2],
+];
+
+test("the allowed-row retry runs again only the one-line pm-guard refusal that names the time-out, at most 3 more times; any other refusal, a non-2 exit and every row expected to be refused run once", () => {
+  const dir = path.join(sandbox, "pmwg-retry-fake");
+  mkdirSync(dir, { recursive: true });
+  const fake = path.join(dir, "fake-pm-guard.mjs");
+  writeFileSync(fake, FAKE_PM_GUARD);
+  const count = path.join(dir, "runs.txt");
+  const cmd = `node "${fake.replace(/\\/g, "/")}"`;
+  const payload = {
+    tool_name: "Write",
+    tool_input: { file_path: path.join(repoDir, "src", "a.mjs"), content: "x" },
+  };
+  for (const [
+    label,
+    cause,
+    failRuns,
+    exit,
+    expectExit,
+    runsIn,
+    finalExit,
+  ] of RETRY_CELLS) {
+    rmSync(count, { force: true });
+    const extraEnv = {
+      FAKE_COUNT: count,
+      FAKE_FAIL_RUNS: String(failRuns),
+      FAKE_EXIT: String(exit),
+      FAKE_CAUSE: cause,
+    };
+    const r = runPmHook(cmd, { role: "PM", payload, extraEnv }, expectExit);
+    assert.equal(r.status, finalExit, `${label}: final exit; ${r.stderr}`);
+    assert.equal(Number(readFileSync(count, "utf8")), runsIn, `${label}: runs`);
+  }
+});
+
+test("patch doc (HYK-517): applied 2026-12-20 -- keeps the PROPOSED / not applied history line, names the switch, the flag-file candidate and who turns it on, carries no machine unit", () => {
   const doc = readFileSync(
     path.join(
       REPO_ROOT,
