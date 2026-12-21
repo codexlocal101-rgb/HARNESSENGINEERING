@@ -120,6 +120,8 @@ import {
   computeQualification,
   renderQualificationLine,
   renderDeclarationScopeLines,
+  restEvidenceSinceMs,
+  restTodayBoundary,
   isLowDayHandling,
   isUncountableHandling,
   UNCOUNTABLE_HANDLING,
@@ -1660,10 +1662,50 @@ export async function readGithubBotLogins({ git, botAccountsPath }) {
 export const DEFAULT_MACHINE_SCOPE_PATH =
   "scripts/supervisor/partial-count-machine-scope.json";
 const MACHINE_SCOPE_SCHEMA = "partial-count-machine-scope/v3";
+// HYK-255-night-rest-1 -- v4(밤 정리 뒤 쉼 켬): v3 의 7칸 + restAfterWrapUp(true | false) + restAfterWrapUpFrom(«YYYY-MM-DD» · 그 날부터 새 규칙 · 앞날은 옛 규칙) +
+//   restMaxAwakeMinutes(깨어 있던 토막 한 개의 상한 분 값). v3 = 쉼 꺼짐(지금 거동 · 새 수집 0 회). v4 모양 오류 = 읽기 실패(UNKNOWN) -- 기본값 대체 0.
+//   restAfterWrapUp 이 false 인 v4 도 «꺼짐» 이다(수집 0 회 · v3 과 같은 거동).
+const MACHINE_SCOPE_SCHEMA_V4 = "partial-count-machine-scope/v4";
 
 const isPositiveInteger = (v) => Number.isInteger(v) && v > 0;
 
-// 설정 파일 본문 -> {ok:true, observationDays, minDeliveredPerDay, lastTickCutoffKst, criterionChangedOn, lowDayHandling, lowDayHandlingChangedOn} | {ok:false, reason}.
+// v3 · v4 가 공유하는 일곱 칸이 모양에 맞는가(스키마 이름은 호출자가 본다).
+function machineScopeBaseWellFormed(parsed) {
+  return (
+    isPositiveInteger(parsed.observationDays) &&
+    isPositiveInteger(parsed.minDeliveredPerDay) &&
+    parseKstClockMinutes(parsed.lastTickCutoffKst) !== null &&
+    isCalendarDay(parsed.criterionChangedOn) &&
+    isLowDayHandling(parsed.lowDayHandling) &&
+    isCalendarDay(parsed.lowDayHandlingChangedOn)
+  );
+}
+
+// v4 의 쉼 세 칸이 모양에 맞는가.
+function machineScopeRestWellFormed(parsed) {
+  return (
+    typeof parsed.restAfterWrapUp === "boolean" &&
+    isCalendarDay(parsed.restAfterWrapUpFrom) &&
+    isPositiveInteger(parsed.restMaxAwakeMinutes)
+  );
+}
+
+// 옛 사유 문면은 v3 · 모르는 스키마에 «한 글자도 바꾸지 않고» 그대로 둔다(옛 판과 같은 바이트). v4 모양 오류만 새 문면.
+function machineScopeSchemaFailure(isV4) {
+  if (isV4) {
+    return {
+      ok: false,
+      reason: `스키마 불일치(${MACHINE_SCOPE_SCHEMA_V4} · v3 의 7칸 + restAfterWrapUp 는 불리언 · restAfterWrapUpFrom 은 «YYYY-MM-DD» · restMaxAwakeMinutes 는 양의 정수)`,
+    };
+  }
+  return {
+    ok: false,
+    reason: `스키마 불일치(${MACHINE_SCOPE_SCHEMA} · observationDays · minDeliveredPerDay 는 양의 정수 · lastTickCutoffKst 는 «HH:MM» · criterionChangedOn · lowDayHandlingChangedOn 은 «YYYY-MM-DD» · lowDayHandling 은 skip | break)`,
+  };
+}
+
+// 설정 파일 본문 -> {ok:true, observationDays, minDeliveredPerDay, lastTickCutoffKst, criterionChangedOn, lowDayHandling, lowDayHandlingChangedOn, rest} | {ok:false, reason}.
+// rest = null(v3 · v4 끔) | {fromDay, maxAwakeMinutes}(v4 켬).
 function parseMachineScopeConfig(text) {
   let parsed;
   try {
@@ -1671,20 +1713,13 @@ function parseMachineScopeConfig(text) {
   } catch (err) {
     return { ok: false, reason: `JSON 깨짐: ${err.message}` };
   }
+  const isV3 = parsed?.schema_version === MACHINE_SCOPE_SCHEMA;
+  const isV4 = parsed?.schema_version === MACHINE_SCOPE_SCHEMA_V4;
   const wellFormed =
-    parsed?.schema_version === MACHINE_SCOPE_SCHEMA &&
-    isPositiveInteger(parsed.observationDays) &&
-    isPositiveInteger(parsed.minDeliveredPerDay) &&
-    parseKstClockMinutes(parsed.lastTickCutoffKst) !== null &&
-    isCalendarDay(parsed.criterionChangedOn) &&
-    isLowDayHandling(parsed.lowDayHandling) &&
-    isCalendarDay(parsed.lowDayHandlingChangedOn);
-  if (!wellFormed) {
-    return {
-      ok: false,
-      reason: `스키마 불일치(${MACHINE_SCOPE_SCHEMA} · observationDays · minDeliveredPerDay 는 양의 정수 · lastTickCutoffKst 는 «HH:MM» · criterionChangedOn · lowDayHandlingChangedOn 은 «YYYY-MM-DD» · lowDayHandling 은 skip | break)`,
-    };
-  }
+    (isV3 || isV4) &&
+    machineScopeBaseWellFormed(parsed) &&
+    (!isV4 || machineScopeRestWellFormed(parsed));
+  if (!wellFormed) return machineScopeSchemaFailure(isV4);
   return {
     ok: true,
     observationDays: parsed.observationDays,
@@ -1693,6 +1728,13 @@ function parseMachineScopeConfig(text) {
     criterionChangedOn: parsed.criterionChangedOn,
     lowDayHandling: parsed.lowDayHandling,
     lowDayHandlingChangedOn: parsed.lowDayHandlingChangedOn,
+    rest:
+      isV4 && parsed.restAfterWrapUp
+        ? {
+            fromDay: parsed.restAfterWrapUpFrom,
+            maxAwakeMinutes: parsed.restMaxAwakeMinutes,
+          }
+        : null,
   };
 }
 
@@ -1846,6 +1888,47 @@ async function readUncountableKindsConfig({ git, uncountableKindsPath }) {
 // 종류 설정은 «기준 충족» 일 때만 읽는다 -- 미충족 · UNKNOWN 이면 자격은 어차피 «없음» 이라 읽기 실패 진단이 매 회차 소음이 되지 않는다.
 // HYK-255-p2d-nonecause-1 -- «없음» 원인은 core 의 순수 함수(computeQualification -> qualificationNoneCause)가 고른다: 기준 미충족 · 종류 설정 읽기 실패는 이 결선이 그 값을 줄로 렌더해 넘긴다.
 // -> {machineScopeLine?, qualificationLine?, qualificationDiagLine?}
+// HYK-255-night-rest-1 -- 쉼 입력(설정이 v4 켬일 때만 · v3 · v4 끔 = null = 수집 호출 0 회). restSource = {today: 오늘 일별 상태 | null, collect({sinceMs, nowMs}) -> {markers, sleeps, unreadable}}
+// (watch-run 이 만든다 · 받는함 표지 + 전원 기록 읽기). 수집 결선이 없거나 던지면 «판독 불가»(쉼 0 · 옛 규칙) -- 조용히 쉼으로 접지 않는다.
+async function resolveRestInput({
+  rest,
+  restSource,
+  dailyLines,
+  nowMs,
+  windowHours,
+}) {
+  if (!rest) return null;
+  const base = { fromDay: rest.fromDay, maxAwakeMinutes: rest.maxAwakeMinutes };
+  const windowMs = windowHours * 60 * 60 * 1000;
+  const unreadable = (reason) => ({
+    ...base,
+    evidence: { markers: null, sleeps: null, unreadable: [reason] },
+    today: null,
+  });
+  if (typeof restSource?.collect !== "function") {
+    return unreadable("쉼 입력 수집 결선 없음");
+  }
+  let evidence;
+  try {
+    evidence = await restSource.collect({
+      sinceMs: restEvidenceSinceMs({
+        lines: dailyLines,
+        fromDay: rest.fromDay,
+      }),
+      nowMs,
+    });
+  } catch (err) {
+    return unreadable(
+      `쉼 입력 수집 예외(${oneLineReason(err?.message ?? err)})`,
+    );
+  }
+  return {
+    ...base,
+    evidence,
+    today: restTodayBoundary({ state: restSource.today, nowMs, windowMs }),
+  };
+}
+
 async function resolveMachineScope({
   dailyLines,
   git,
@@ -1853,6 +1936,8 @@ async function resolveMachineScope({
   // 못 세는 개입 종류 설정 파일 경로(기본 = 저장소 설정 파일 · 시험 주입용 옵션 · 새 CLI 인자 아님).
   uncountableKindsPath = DEFAULT_UNCOUNTABLE_KINDS_PATH,
   nowMs,
+  restSource,
+  windowHours = DEFAULT_WINDOW_HOURS,
 }) {
   if (dailyLines === undefined) return {};
   const config = await readMachineScopeConfig({ git, machineScopePath });
@@ -1881,6 +1966,14 @@ async function resolveMachineScope({
     criterionChangedOn: config.criterionChangedOn,
     lowDayHandling: config.lowDayHandling,
     lowDayHandlingChangedOn: config.lowDayHandlingChangedOn,
+    // 쉼 규칙이 꺼져 있으면(v3 · v4 끔) 이 칸은 null -- computeMachineScope 가 옛 판과 같은 값을 돌려준다.
+    rest: await resolveRestInput({
+      rest: config.rest,
+      restSource,
+      dailyLines,
+      nowMs,
+      windowHours,
+    }),
   });
   const machineScopeLine = renderMachineScopeLine(scope);
   if (scope.met !== true) {
@@ -4696,14 +4789,29 @@ export async function runPartialCountOnce(options = {}) {
     // HYK-255-g3-record-1 -- ㄱ-3 기록 결과는 보조 묶음(aux)에 실어 조립으로 넘긴다(opt-in 아니면 null).
     aux: withGateExtras(aux, inputs, options.gate3RecordStatus),
     confirmedZeroStreakLine: options.confirmedZeroStreakLine,
-    machineScope: await resolveMachineScope({
-      dailyLines: options.machineScopeDailyLines,
-      git,
-      machineScopePath,
-      uncountableKindsPath: options.uncountableKindsPath,
-      nowMs: now,
-    }),
+    machineScope: await resolveMachineScope(
+      machineScopeArgs({ options, git, machineScopePath, now, windowHours }),
+    ),
   });
+}
+
+// resolveMachineScope 인자 조립 -- runPartialCountOnce 줄 수 예산(80) 때문에 떼어냈다(값 · 키는 옛 호출 그대로 + HYK-255-night-rest-1 의 쉼 두 칸).
+function machineScopeArgs({
+  options,
+  git,
+  machineScopePath,
+  now,
+  windowHours,
+}) {
+  return {
+    dailyLines: options.machineScopeDailyLines,
+    git,
+    machineScopePath,
+    uncountableKindsPath: options.uncountableKindsPath,
+    nowMs: now,
+    restSource: options.machineScopeRest,
+    windowHours,
+  };
 }
 
 // HYK-255-linear-binding-1 -- 보조 묶음(aux)에 ㄱ-3 기록(B1) · Linear 결속 확인(B2) 결과를 싣는다(opt-in 이 아니면 null · runPartialCountOnce 줄 수 예산 때문에 떼어냈다).
