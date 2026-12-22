@@ -1331,8 +1331,11 @@ function settledConfirmedColumns(state, settled) {
 }
 
 // 오늘로 넘어가는 «앞 줄에서 센 식별자» 장부 -- 방금 마감한 날의 fresh 를 더하고 오래된 날을 지운다.
+// HYK-519-window-catchup-3 (검토 2R P2-1) -- 보존 하한 = min(오늘 - DAILY_EVENT_KEEP_DAYS 일, 마감한 날의 «꼬리 시작일»). 꼬리 시작일 = 마지막 회차 - 60분(GITHUB_LIST_TAIL_SLACK_MS)이
+// 든 날 -- 깬 날이 앞 줄 날보다 3달력일 이상 뒤면 깬 날 범위 시작 R(= 앞 줄 마지막 회차 - 60분)이 2일 보존 하한보다 앞이라, R ~ 앞 줄 마지막 회차 꼬리 사건을 앞 줄이 이미 센 줄로 못 알아보고
+// 깬 날 줄이 다시 셌다(수가 커지는 쪽 · 모름 → 틀린 앎). 장부를 그날까지 늘려 두 줄에 두 번 세지 않는다. 평일(오늘 = 마감한 날 + 1)은 꼬리 시작일이 오늘 - 2일 이후라 하한 무변.
 function nextCountedEventIds({ state, settled, today }) {
-  const keepFrom = addKstDays(today, -DAILY_EVENT_KEEP_DAYS);
+  const keepFrom = countedKeepFrom({ state, today });
   const merged = {
     ...(state?.countedEventIds && typeof state.countedEventIds === "object"
       ? state.countedEventIds
@@ -1344,6 +1347,13 @@ function nextCountedEventIds({ state, settled, today }) {
     if (DAY_RE.test(day) && day >= keepFrom) out[day] = uniqueStrings(ids);
   }
   return out;
+}
+
+function countedKeepFrom({ state, today }) {
+  const keepFrom = addKstDays(today, -DAILY_EVENT_KEEP_DAYS);
+  if (!Number.isFinite(state?.lastTickAtMs)) return keepFrom;
+  const tailStartDay = kstDayOf(state.lastTickAtMs - GITHUB_LIST_TAIL_SLACK_MS);
+  return tailStartDay < keepFrom ? tailStartDay : keepFrom;
 }
 
 // 마감 줄 = 그날 상태 + 날을 건넌 회차 간격의 전날 몫. 확인 값 = 그날 처음 본 사건 수(앞 줄에서 센 것 제외) ·
@@ -1955,15 +1965,22 @@ export function restEvidenceSinceMs({ lines, fromDay }) {
     : kstDayStartMs(addKstDays(fromDay, -1));
 }
 
-// 오늘 상태 -> 「다음 첫 회차」 경계 {firstTickAtMs, windowStartMs} | null. 오늘 첫 회차가 이미 기록됐으면 그 값 · 이번 회차가 오늘 첫 회차(회차 0)면 지금과 지금 창 시작.
+// 오늘 상태 -> 「다음 첫 회차」 경계 {firstTickAtMs, windowStartMs, githubKnown?} | null. 오늘 첫 회차가 이미 기록됐으면 그 값 · 이번 회차가 오늘 첫 회차(회차 0)면 지금과 지금 창 시작.
 // 어제 줄(방금 마감)의 꼬리 간격과 잔 날의 GitHub 창 구멍을 잰다. 오늘 상태를 모르면 null(쉼 판정 불가 = 옛 규칙). 순수 함수.
-export function restTodayBoundary({ state, nowMs, windowMs }) {
+// HYK-519-window-catchup-1 -- ⑴ rangeStartMs = 이번 회차가 따라잡은 그날 범위 시작 R(githubCatchUpPlan · 회차 0 에서만 읽는다 · 없으면 지금 - 창 = 옛 값)
+//   ⑵ githubKnown: true = 오늘 GitHub 칸이 «수» (회차 > 0 이고 칸이 수일 때만 싣는다 · 회차 0 · 칸 null · 칸 없음 = 칸을 싣지 않는다 = 모름 -- 옛 모양 그대로).
+export function restTodayBoundary({ state, nowMs, windowMs, rangeStartMs }) {
   if (!Number.isFinite(nowMs) || !Number.isFinite(windowMs)) return null;
   if (!state || state.day !== kstDayOf(nowMs) || !isCount(state.ticks)) {
     return null;
   }
   if (state.ticks === 0) {
-    return { firstTickAtMs: nowMs, windowStartMs: nowMs - windowMs };
+    return {
+      firstTickAtMs: nowMs,
+      windowStartMs: Number.isFinite(rangeStartMs)
+        ? rangeStartMs
+        : nowMs - windowMs,
+    };
   }
   if (!Number.isFinite(state.firstTickAtMs)) return null;
   return {
@@ -1971,6 +1988,7 @@ export function restTodayBoundary({ state, nowMs, windowMs }) {
     windowStartMs: Number.isFinite(state.firstWindowStartMs)
       ? state.firstWindowStartMs
       : state.firstTickAtMs - windowMs,
+    ...(isCount(state[GITHUB_DAILY_KEY]) ? { githubKnown: true } : {}),
   };
 }
 
@@ -2021,6 +2039,7 @@ function prevLastTickOf(ctx, day) {
 }
 
 // 다음 첫 회차 경계 -- 다음 줄이 있으면 그 줄의 첫 회차 · 창 시작 · 없으면 오늘 상태(그날이 어제일 때). 못 쓰면 null.
+// HYK-519-window-catchup-1 -- githubKnown = 깬 날의 GitHub 칸이 «수» 인가(줄 = 줄의 칸 · 오늘 = restTodayBoundary 가 싣는 표지). 잔 날 구멍 0 판정의 가드 재료.
 function nextBoundaryOf(ctx, day) {
   const { exists, line } = neighborLineOf(ctx, day, 1);
   if (exists) {
@@ -2030,6 +2049,7 @@ function nextBoundaryOf(ctx, day) {
       windowStartMs: Number.isFinite(line.windowStartMs)
         ? line.windowStartMs
         : null,
+      githubKnown: isCount(line[GITHUB_DAILY_KEY]),
     };
   }
   const today = ctx.today;
@@ -2040,6 +2060,7 @@ function nextBoundaryOf(ctx, day) {
     windowStartMs: Number.isFinite(today.windowStartMs)
       ? today.windowStartMs
       : null,
+    githubKnown: today.githubKnown === true,
   };
 }
 
@@ -2137,18 +2158,19 @@ function formatHoleDuration(ms) {
 }
 
 // 줄 없는 날 -> 하루 통째로 잔 날 판정. 쉼 공백 안에 든 날이어야 한다(앞 줄 · 다음 첫 회차 둘 다 있고 그 사이가 세 증거로 맞물림).
-// GitHub 24시간 창 구멍 = 다음 첫 회차의 창 시작 - 앞 줄의 마지막 회차(창 끝) -- 0 이하(구멍 없음)면 건너뜀 · 양수면 끊김 · 창 시작을 모르면 끊김.
+// GitHub 창 구멍 = 다음 첫 회차의 창 시작 - 앞 줄의 마지막 회차(창 끝) -- 0 이하(구멍 없음)면 건너뜀 · 양수면 끊김 · 창 시작을 모르면 끊김.
+// HYK-519-window-catchup-1 -- 가드: 구멍 0 으로 건너뛰려면 깬 날 GitHub 칸이 «수» 여야 한다(칸을 모르면 창 표기가 앞 회차를 덮었다고 적어도 목록이 실제로 덮었는지 모른다 -- 따라잡기 실패가
+// 건너뜀으로 접히지 않는다). 칸을 모르면 기존 문면 «판독 불가» 로 끊는다(새 문면 0). 구멍 > 0 인 날은 칸과 무관하게 옛 문면 그대로.
 // 증거가 안 맞으면 null(= 옛 규칙 «줄 없음»).
+const holeUnreadable = () => ({
+  reasons: [{ text: "잔 동안 GitHub 창 구멍 판독 불가", low: false }],
+});
 function sleptDayOutcome(ctx, day) {
   const prevLast = prevLastTickOf(ctx, day);
   const next = nextBoundaryOf(ctx, day);
   if (prevLast === null || !next) return null;
   if (!judgeRestFor(ctx, prevLast, next.firstTickAtMs).rest) return null;
-  if (!Number.isFinite(next.windowStartMs)) {
-    return {
-      reasons: [{ text: "잔 동안 GitHub 창 구멍 판독 불가", low: false }],
-    };
-  }
+  if (!Number.isFinite(next.windowStartMs)) return holeUnreadable();
   const holeMs = next.windowStartMs - prevLast;
   if (holeMs > 0) {
     return {
@@ -2160,6 +2182,7 @@ function sleptDayOutcome(ctx, day) {
       ],
     };
   }
+  if (next.githubKnown !== true) return holeUnreadable();
   return { reasons: [], slept: true };
 }
 
@@ -3395,11 +3418,13 @@ function changeRequestColumns(changeRequests) {
 // 목록 결과 3 + 변경 요청 -> 회차 값. listResults[key] = {state:"ok", summary} | {state:"unchecked"|"failed", reason}. 한 목록이라도 ok 여야
 // 부른다(전부 못 불렀으면 wire 가 known:false 로 돌려준다). 못 부른 목록의 종류 칸 = null(0 아님) · 덮음 구간(listCover) = 성공 + 판정 불가 0 인
 // 목록만 [창 시작, 창 끝] -- 일별 덮음 판정의 재료.
+// HYK-519-window-catchup-1 -- listStartMs = 목록별 읽은 시작(githubCatchUpPlan · 없으면 모든 목록 = windowStartMs = 옛 값). 덮음 구간은 그 목록이 실제로 읽은 [시작, 끝] 이다.
 export function assembleGithubHumanActions({
   listResults,
   changeRequests,
   windowStartMs,
   windowEndMs,
+  listStartMs = null,
 }) {
   const g = {
     known: true,
@@ -3421,7 +3446,11 @@ export function assembleGithubHumanActions({
       lists[key] = { state: "ok", ...rest };
       for (const k of GITHUB_SUM_KEYS) sums[k] += rest[k];
       events.push(...listEvents);
-      listCover[key] = githubListSpan(rest, windowStartMs, windowEndMs);
+      listCover[key] = githubListSpan(
+        rest,
+        listStartMs?.[key] ?? windowStartMs,
+        windowEndMs,
+      );
     } else {
       lists[key] = githubSkippedList(r);
       listCover[key] = null;
@@ -3660,6 +3689,89 @@ function mergeGithubSpans(spans) {
   return out;
 }
 
+// ---------------------------------------------------------------------------
+// HYK-519-window-catchup-1 (책임자 판정 2026-12-21 1317 §3 · PM 설계 (나) 추천 «목록별 따라잡기») -- 24시간 넘게 잔 뒤 깬 첫 회차가 목록을 «마지막으로 덮인 끝» 부터 읽는다.
+//   앞 날 일별 줄의 마지막 회차(lastLineTickAtMs)가 지금 - 창 보다 «앞» 이면(공백 > 창) 그날 범위 시작 R = 앞 줄 마지막 회차 - 꼬리 여유(60분 = 앞 줄이 덮었다고 본 꼬리)다.
+//   목록 k 의 시작 = min(지금 - 창, R 을 품은 합친 덮음 구간의 끝 | 없으면 R). 마지막 끝은 상태 파일이 아니라 «일별 줄» 에서 읽는다 -- 이틀 넘게 잠들면 상태의 구간이 이어받기에서 지워져 R 로 떨어진다.
+//   ⛔평일 무변: 공백 ≤ 창 이면 따라잡지 않는다 -- {rangeStartMs: 지금 - 창, listStartMs: null} = 옛 판 값 그대로(회차 > 0 은 상태 창 표기가 «첫 회차 - 창» 이면 같다).
+//   덮지 못한 구간(한 쪽 100건 꽉 참 · 조회 실패 · 앞 줄 없음 · 깬 회차 0)은 이 함수가 아니라 수집 · 일별 덮음 판정이 끊김으로 둔다 -- 새 수집 0 · 호출 수 무변 · 2쪽 0.
+// ---------------------------------------------------------------------------
+
+// 목록 k 가 R 을 끊김 없이 덮은 끝 -- 합친 구간 중 R 을 품은 구간의 끝(없으면 R).
+function githubCoveredUntil(spans, atMs) {
+  const valid = (Array.isArray(spans) ? spans : []).filter(
+    (s) => Array.isArray(s) && Number.isFinite(s[0]) && Number.isFinite(s[1]),
+  );
+  const holding = mergeGithubSpans(valid).find(
+    ([s, e]) => s <= atMs && atMs <= e,
+  );
+  return holding ? holding[1] : atMs;
+}
+
+// 따라잡는 그날 범위 시작 R | null(따라잡지 않는다). 회차 0 = 앞 줄 마지막 회차와의 공백이 창보다 길 때만 · 회차 > 0 = 첫 회차가 따라잡았을 때(상태 창 표기가 첫 회차 - 창 보다 앞)만.
+function githubCatchUpRangeStart({ state, lastLineTickAtMs, nowMs, windowMs }) {
+  if (state.ticks === 0) {
+    return Number.isFinite(lastLineTickAtMs) &&
+      nowMs - lastLineTickAtMs > windowMs
+      ? lastLineTickAtMs - GITHUB_LIST_TAIL_SLACK_MS
+      : null;
+  }
+  return Number.isFinite(state.firstWindowStartMs) &&
+    state.firstWindowStartMs < state.firstTickAtMs - windowMs
+    ? state.firstWindowStartMs
+    : null;
+}
+
+// 오늘 상태 · 앞 날 줄 마지막 회차 · 지금 · 창 -> {rangeStartMs, listStartMs: {목록: ms} | null}. 순수 함수 · 시계 인자.
+export function githubCatchUpPlan({
+  state,
+  lastLineTickAtMs,
+  nowMs,
+  windowMs,
+}) {
+  const plain = { rangeStartMs: nowMs - windowMs, listStartMs: null };
+  if (!Number.isFinite(nowMs) || !(windowMs > 0)) return plain;
+  if (!isValidDailyState(state) || state.day !== kstDayOf(nowMs)) return plain;
+  const rangeStartMs = githubCatchUpRangeStart({
+    state,
+    lastLineTickAtMs,
+    nowMs,
+    windowMs,
+  });
+  if (rangeStartMs === null) return plain;
+  return {
+    rangeStartMs,
+    listStartMs: Object.fromEntries(
+      GITHUB_LIST_KEYS.map((key) => [
+        key,
+        Math.min(
+          nowMs - windowMs,
+          githubCoveredUntil(state.githubListCover?.[key], rangeStartMs),
+        ),
+      ]),
+    ),
+  };
+}
+
+// 오늘 앞 날 일별 줄들의 마지막 회차 중 가장 늦은 값(오늘 줄 · 마지막 회차 없는 줄 · 다른 스키마는 무시) | null. 순수 함수.
+export function lastDailyLineTickAtMs({ lines, nowMs }) {
+  if (!Array.isArray(lines) || !Number.isFinite(nowMs)) return null;
+  const today = kstDayOf(nowMs);
+  let last = null;
+  for (const l of lines) {
+    if (
+      l?.schema === DAILY_SCHEMA &&
+      DAY_RE.test(String(l.day)) &&
+      l.day < today &&
+      Number.isFinite(l.lastTickAtMs) &&
+      (last === null || l.lastTickAtMs > last)
+    ) {
+      last = l.lastTickAtMs;
+    }
+  }
+  return last;
+}
+
 // 그날 범위를 «덮지 못한» 목록 -- 세 목록 «모두» 에서 성공 호출들의 24시간 창 합집합이 [그날 첫 회차 창 시작, 마지막 회차 - 꼬리 여유] 를
 // 빈틈없이 덮어야 한다. 하나라도 빈틈이면 그 목록 이름이 나온다.
 function githubCoverageGaps(state) {
@@ -3698,7 +3810,7 @@ function githubDailyColumn(state) {
   return { value: githubIdsInRange(state).length, gap: undefined };
 }
 
-// 이 회차의 덮음 구간 · 사건 시각을 오늘 상태에 더한다(지난 3일보다 오래된 것은 버린다). 칸 없는 회차 값 = 변화 없음.
+// 이 회차의 덮음 구간 · 사건 시각을 오늘 상태에 더한다(덮음 구간 = 지난 3일보다 오래된 것은 버린다 · 사건 시각 = min(지금 - 3일, 그날 범위 시작) 앞은 버린다). 칸 없는 회차 값 = 변화 없음.
 function mergeGithubTick(base, t, nowMs) {
   const keep = nowMs - 3 * DAY_MS;
   const cover = {};
@@ -3708,12 +3820,21 @@ function mergeGithubTick(base, t, nowMs) {
     if (span) spans.push([span.startMs, span.endMs]);
     cover[key] = mergeGithubSpans(spans).filter(([, e]) => e >= keep);
   }
+  // HYK-519-window-catchup-2 (검토 1R P1) -- 사건 시각 보존 하한 = min(지금 - 3일, 그날 범위 시작). 약 3일 닿는 잠(금 밤 → 월)에서 깬 날 범위 시작 R 은
+  // 지금 - 3일 보다 앞일 수 있다 -- 그때 범위 «안» 사건의 시각을 3일 뒤에 지우면 «덮었다 + 사건 0» 으로 마감된다(githubIdsInRange 는 시각 모르는 식별자를
+  // 범위 밖으로 친다). 범위 안 사건 시각은 그날 마감까지 지킨다. 평일(창 표기 = 첫 회차 - 24시간)은 범위 시작이 지금 - 3일 보다 늦어 하한 무변.
+  const dayStartMs = githubDayRange({
+    firstWindowStartMs:
+      base.ticks > 0 ? base.firstWindowStartMs : t.windowStartMs,
+    firstTickAtMs: base.ticks > 0 ? base.firstTickAtMs : nowMs,
+  }).startMs;
+  const itemKeep = Math.min(keep, dayStartMs);
   const items = {};
   for (const [id, ms] of Object.entries({
     ...(base.githubItemAtMs ?? {}),
     ...(t.githubItemAtMs ?? {}),
   })) {
-    if (ms >= keep) items[id] = ms;
+    if (ms >= itemKeep) items[id] = ms;
   }
   return { githubListCover: cover, githubItemAtMs: items };
 }

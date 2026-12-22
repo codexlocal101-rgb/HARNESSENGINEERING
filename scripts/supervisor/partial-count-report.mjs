@@ -122,6 +122,8 @@ import {
   renderDeclarationScopeLines,
   restEvidenceSinceMs,
   restTodayBoundary,
+  githubCatchUpPlan,
+  lastDailyLineTickAtMs,
   isLowDayHandling,
   isUncountableHandling,
   UNCOUNTABLE_HANDLING,
@@ -1896,6 +1898,7 @@ async function resolveRestInput({
   dailyLines,
   nowMs,
   windowHours,
+  rangeStartMs,
 }) {
   if (!rest) return null;
   const base = { fromDay: rest.fromDay, maxAwakeMinutes: rest.maxAwakeMinutes };
@@ -1925,7 +1928,13 @@ async function resolveRestInput({
   return {
     ...base,
     evidence,
-    today: restTodayBoundary({ state: restSource.today, nowMs, windowMs }),
+    // HYK-519-window-catchup-1 -- 회차 0 의 창 시작 = 이번 회차가 따라잡은 그날 범위 시작 R(따라잡기 없으면 지금 - 창 = 옛 값).
+    today: restTodayBoundary({
+      state: restSource.today,
+      nowMs,
+      windowMs,
+      rangeStartMs,
+    }),
   };
 }
 
@@ -1938,6 +1947,7 @@ async function resolveMachineScope({
   nowMs,
   restSource,
   windowHours = DEFAULT_WINDOW_HOURS,
+  rangeStartMs,
 }) {
   if (dailyLines === undefined) return {};
   const config = await readMachineScopeConfig({ git, machineScopePath });
@@ -1973,6 +1983,7 @@ async function resolveMachineScope({
       dailyLines,
       nowMs,
       windowHours,
+      rangeStartMs,
     }),
   });
   const machineScopeLine = renderMachineScopeLine(scope);
@@ -2033,6 +2044,10 @@ function githubListUrl(repoFullName, listKey, windowStartMs) {
     : `${base}/pulls/comments?${since}`;
 }
 
+// HYK-519-window-catchup-1 -- 목록 k 가 읽는 시작 = 목록별 시작(따라잡기)이 있으면 그 값 · 없으면 창 시작(옛 값).
+const githubListStartOf = (listStartMs, listKey, windowStartMs) =>
+  listStartMs?.[listKey] ?? windowStartMs;
+
 // 목록 하나를 부른다 -> {state:"ok", items} | {state:"unchecked", reason, rateLimited?} | {state:"failed", reason}. 호출 1 · 재시도 0.
 async function fetchGithubList({
   fetchJson,
@@ -2072,12 +2087,14 @@ const githubSkipReason = (position) =>
   position < GITHUB_HUMAN_MAX_CALLS ? "예산" : "순번";
 
 // 순번대로 몫 안에서 목록을 부른다 -> {listResults, attempted}. 403/429 가 나오면 그 회차의 남은 호출을 멈춘다.
+// HYK-519-window-catchup-1 -- listStartMs = 목록별 읽는 시작(따라잡기 · 없으면 모든 목록 = windowStartMs = 옛 값). 호출 수 · 순번 · 몫은 무변.
 async function fetchGithubLists({
   fetchJson,
   repoFullName,
   windowStartMs,
   windowEndMs,
   budget,
+  listStartMs,
 }) {
   const listResults = {};
   const attempted = [];
@@ -2098,7 +2115,7 @@ async function fetchGithubLists({
         fetchJson,
         repoFullName,
         listKey,
-        windowStartMs,
+        windowStartMs: githubListStartOf(listStartMs, listKey, windowStartMs),
       });
       attempted.push(listKey);
       rateLimited = r.rateLimited === true;
@@ -2131,6 +2148,8 @@ export async function collectGithubHumanActions({
   // HYK-255-c1-approval-cache-2 -- ㄱ-4 판정 캐시를 켠 회차만 {records: 이전 회차에 확인해 캐시 항목에 적어 둔 양성 변경 요청 기록들,
   // skipped: 캐시로 조회를 건너뛴 건수}. null = 캐시 없음(옛 동작 · 옛 문면).
   changeRequestCarry = null,
+  // HYK-519-window-catchup-1 -- 목록별 읽는 시작 {closedPrs, issueComments, reviewComments} (githubCatchUpPlan · 없으면 null = 모든 목록 windowStartMs = 옛 동작).
+  listStartMs = null,
 }) {
   if (!(budget >= 1)) return githubUnchecked("예산");
   const repo = await readExternalEvidenceAllowlist({ git, allowlistPath });
@@ -2143,6 +2162,7 @@ export async function collectGithubHumanActions({
     windowStartMs,
     windowEndMs,
     budget,
+    listStartMs,
   });
   const { listResults, attempted } = fetched;
   const checked = GITHUB_LIST_KEYS.filter(
@@ -2160,7 +2180,7 @@ export async function collectGithubHumanActions({
               listKey: key,
               items: r.items,
               botLogins: bots.logins,
-              windowStartMs,
+              windowStartMs: githubListStartOf(listStartMs, key, windowStartMs),
               windowEndMs,
             }),
           }
@@ -2181,6 +2201,7 @@ export async function collectGithubHumanActions({
       },
       windowStartMs,
       windowEndMs,
+      listStartMs,
     }),
     calls: attempted.length,
     budget,
@@ -4503,6 +4524,7 @@ async function collectPartialCountInputs({
   readdirFn,
   existsFn,
   gitWorktreeListExecFn,
+  githubListStartMs,
 }) {
   const deliveredResult = collectDeliveredRounds({
     dispatchReceiptsPath,
@@ -4540,6 +4562,7 @@ async function collectPartialCountInputs({
     watchLogPath,
     readFn,
     readdirFn,
+    githubListStartMs,
   });
   const linearBinding = await resolveLinearBinding({
     linearOptions: gate4Options.linearBinding,
@@ -4596,6 +4619,7 @@ async function collectRestObservations({
   readdirFn,
   gate3RecordBase,
   relayGlob,
+  githubListStartMs,
 }) {
   const meter = meterFetchJson(rawFetchJson);
   const fetchJson = meter.fetchJson;
@@ -4633,6 +4657,7 @@ async function collectRestObservations({
     windowEndMs,
     budget: githubHumanBudget(meter.calls()),
     reviewLists: meter.reviewLists(),
+    listStartMs: githubListStartMs,
     changeRequestCarry:
       gate4.cache?.active === true
         ? {
@@ -4747,6 +4772,7 @@ export async function runPartialCountOnce(options = {}) {
   } = resolvePortOptions(options, repoRoot);
   const windowEndMs = now;
   const windowStartMs = now - windowHours * 60 * 60 * 1000;
+  const catchUp = resolveGithubCatchUp(options, now, windowHours);
   const inputs = await collectPartialCountInputs({
     windowStartMs,
     windowEndMs,
@@ -4766,6 +4792,7 @@ export async function runPartialCountOnce(options = {}) {
     readdirFn,
     existsFn,
     gitWorktreeListExecFn,
+    githubListStartMs: catchUp.listStartMs,
   });
   const aux = resolveAuxCollectorResults({
     outboxDir,
@@ -4785,6 +4812,7 @@ export async function runPartialCountOnce(options = {}) {
     now,
     windowStartMs,
     windowEndMs,
+    dailyWindowStartMs: catchUp.rangeStartMs,
     ...inputs,
     // HYK-255-g3-record-1 -- ㄱ-3 기록 결과는 보조 묶음(aux)에 실어 조립으로 넘긴다(opt-in 아니면 null).
     aux: withGateExtras(aux, inputs, options.gate3RecordStatus),
@@ -4795,7 +4823,21 @@ export async function runPartialCountOnce(options = {}) {
   });
 }
 
-// resolveMachineScope 인자 조립 -- runPartialCountOnce 줄 수 예산(80) 때문에 떼어냈다(값 · 키는 옛 호출 그대로 + HYK-255-night-rest-1 의 쉼 두 칸).
+// HYK-519-window-catchup-1 -- 이번 회차의 GitHub 창 따라잡기 계획 {rangeStartMs, listStartMs}. 입력 = 감시 단계가 넘기는 오늘 일별 상태(options.githubCatchUpState) · 앞 날 일별 줄(options.machineScopeDailyLines).
+// 입력이 없으면(옛 호출자 · 보고 CLI) 옛 판 값 그대로({rangeStartMs: 지금 - 창, listStartMs: null}). 순수 -- 같은 입력 = 같은 값이라 여러 번 불러도 된다.
+function resolveGithubCatchUp(options, now, windowHours) {
+  return githubCatchUpPlan({
+    state: options.githubCatchUpState,
+    lastLineTickAtMs: lastDailyLineTickAtMs({
+      lines: options.machineScopeDailyLines,
+      nowMs: now,
+    }),
+    nowMs: now,
+    windowMs: windowHours * 60 * 60 * 1000,
+  });
+}
+
+// resolveMachineScope 인자 조립 -- runPartialCountOnce 줄 수 예산(80) 때문에 떼어냈다(값 · 키는 옛 호출 그대로 + HYK-255-night-rest-1 의 쉼 두 칸 + HYK-519 의 따라잡은 범위 시작).
 function machineScopeArgs({
   options,
   git,
@@ -4811,6 +4853,7 @@ function machineScopeArgs({
     nowMs: now,
     restSource: options.machineScopeRest,
     windowHours,
+    rangeStartMs: resolveGithubCatchUp(options, now, windowHours).rangeStartMs,
   };
 }
 
@@ -4832,6 +4875,7 @@ function buildPartialCountOnceResult({
   now,
   windowStartMs,
   windowEndMs,
+  dailyWindowStartMs,
   deliveredResult,
   consumedResult,
   watch,
@@ -4866,7 +4910,8 @@ function buildPartialCountOnceResult({
       externalEvidence,
       githubHumanActions,
       aux,
-      windowStartMs,
+      // HYK-519-window-catchup-1 -- 일별 줄 창 표기 = 그날 범위 시작 R(따라잡은 날 · 아니면 보고 창 시작 = 옛 값). 보고서 본문 창은 무변.
+      windowStartMs: dailyWindowStartMs,
     }),
     gate4,
     externalEvidence,
