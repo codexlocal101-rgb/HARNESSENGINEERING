@@ -621,9 +621,16 @@ for (const [name, over] of BAD_SCOPE_CONFIGS) {
   });
 }
 
-test("T-D 실물 설정 파일 = v3 · lowDayHandling skip · 건너뜀 날짜 2026-11-23 · 이 값들은 «이 한 파일» 에만 있다(core · report 코드에 날짜 리터럴 0)", () => {
+test("T-D 실물 설정 파일 = v4(쉼 켜짐) · lowDayHandling skip · 건너뜀 날짜 2026-11-23 · 이 값들은 «이 한 파일» 에만 있다(core · report 코드에 날짜 리터럴 0)", () => {
   const cfg = JSON.parse(REAL_SCOPE);
-  assert.equal(cfg.schema_version, SCOPE_SCHEMA);
+  // HYK-255-night-rest-on-2: 실물 설정은 v4(쉼 켜짐)다. :23 상수 SCOPE_SCHEMA(v3)는 합성 설정(scopeJson)용이라 그대로 두고 실물 비교만 v4 글자로 쓴다.
+  assert.equal(cfg.schema_version, "partial-count-machine-scope/v4");
+  assert.equal(cfg.restAfterWrapUp, true);
+  assert.match(cfg.restAfterWrapUpFrom, /^\d{4}-\d{2}-\d{2}$/);
+  assert.ok(
+    Number.isInteger(cfg.restMaxAwakeMinutes) && cfg.restMaxAwakeMinutes > 0,
+    "쉼 토막 상한 = 양의 정수",
+  );
   assert.equal(cfg.lowDayHandling, "skip");
   assert.equal(cfg.lowDayHandlingChangedOn, "2026-11-23");
   assert.equal(cfg.observationDays, 7);
