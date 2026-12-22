@@ -303,21 +303,90 @@ function hookEnv(role, extra = {}) {
   return env;
 }
 
+// HYK-517-seat-test-diag-1: what a FAILED child-hook assertion says. Five cells
+// of this file went red together on CI twice and green on a rerun, and a bare
+// "whole seat exit = expected" never said how the child ended. Every run of a
+// hook child now leaves a small note (exit status, signal, spawn error code, how
+// long the run took, the head of its stderr) on the result it returns, and every
+// assertion that judges a child puts those notes in its failure message. The
+// notes are read ONLY to build a message: no assertion condition, no branch and
+// no retry decision looks at them (the milliseconds least of all -- they are
+// printed, never compared).
+const DIAG_STDERR_HEAD = 400;
+// A value of an env var whose NAME looks like a credential / endpoint (or any
+// ORCA_* one) is replaced by its name before the stderr head is cut, so a child
+// that echoes its environment cannot carry such a value into a message.
+const DIAG_SECRET_ENV_NAME =
+  /TOKEN|SECRET|PASSW|CRED|KEY|AUTH|ENDPOINT|^ORCA_/i;
+
+function diagStderrHead(stderr, env) {
+  let text = String(stderr ?? "");
+  for (const [name, value] of Object.entries(env)) {
+    if (
+      DIAG_SECRET_ENV_NAME.test(name) &&
+      typeof value === "string" &&
+      value.length >= 4
+    ) {
+      text = text.split(value).join(`<${name}>`);
+    }
+  }
+  const shown = text.replace(/\r/g, "\\r").replace(/\n/g, "\\n");
+  return shown.length > DIAG_STDERR_HEAD
+    ? `${shown.slice(0, DIAG_STDERR_HEAD)}...(+${shown.length - DIAG_STDERR_HEAD} chars)`
+    : shown;
+}
+
+function hookRunNote(r, ms, env) {
+  return {
+    status: r.status,
+    signal: r.signal,
+    errCode: r.error?.code ?? r.error?.message ?? null,
+    ms,
+    head: diagStderrHead(r.stderr, env),
+  };
+}
+
+// One line for the runs of ONE hook command (the retry runs included):
+// the last run's exit / signal / spawn error, every run's exit and milliseconds,
+// the run count and the head of the last run's stderr.
+function describeRuns(notes) {
+  const last = notes[notes.length - 1];
+  return (
+    `exit=${last.status} signal=${last.signal} err=${last.errCode ?? "-"} ` +
+    `exits=[${notes.map((n) => n.status).join(",")}] ` +
+    `ms=[${notes.map((n) => n.ms).join(",")}] runs=${notes.length} ` +
+    `stderr="${last.head}"`
+  );
+}
+
+// One line for a whole seat (every hook of the matcher, in order).
+function describeSeat(label, seat) {
+  return `${label}: ${seat.perCommand
+    .map((notes, i) => `hook[${i}] ${describeRuns(notes)}`)
+    .join(" ; ")}`;
+}
+
 // One hook command string, really spawned through a shell, as a hook runner
-// would: stdin = PreToolUse JSON, cwd = the seat's worktree.
-function runHookCommand(command, { role, payload, extraEnv }) {
+// would: stdin = PreToolUse JSON, cwd = the seat's worktree. The result carries
+// `hookRuns` = the notes of this run (after the notes of `earlier`, the runs of
+// the same command a retry already made).
+function runHookCommand(command, { role, payload, extraEnv }, earlier = []) {
+  const env = hookEnv(role, extraEnv);
+  const startedAt = globalThis.performance.now();
   const r = spawnSync(command, {
     shell: true,
     cwd: repoDir,
     input: JSON.stringify(payload),
     encoding: "utf8",
-    env: hookEnv(role, extraEnv),
+    env,
     timeout: 60000,
   });
+  const ms = Math.round(globalThis.performance.now() - startedAt);
+  r.hookRuns = [...earlier, hookRunNote(r, ms, env)];
   assert.notEqual(
     r.status,
     null,
-    `hook did not finish: ${command} ${r.error ?? ""}`,
+    `hook did not finish: ${command} ${r.error ?? ""}; ${describeRuns(r.hookRuns)}`,
   );
   return r;
 }
@@ -356,7 +425,7 @@ function runHookCommandAllowRow(command, row) {
     again < LOCATION_TIMEOUT_RETRIES && isLocationTimeoutRefusal(r);
     again += 1
   ) {
-    r = runHookCommand(command, row);
+    r = runHookCommand(command, row, r.hookRuns);
   }
   return r;
 }
@@ -368,15 +437,20 @@ function runPmHook(command, row, expectExit) {
     : runHookCommand(command, row);
 }
 
-// Claude runs every hook of a matcher and blocks when any exits 2.
-function v1Exit(commands, row) {
+// Claude runs every hook of a matcher and blocks when any exits 2. Returns
+// { exit, perCommand }: `exit` is the seat's exit (the number this function
+// always returned), `perCommand` the notes of each hook command's runs, in
+// order (read only to build a failure message).
+function v1Exit(commands, row, run = runHookCommand) {
   let exit = 0;
+  const perCommand = [];
   for (const command of commands) {
-    const r = runHookCommand(command, row);
+    const r = run(command, row);
+    perCommand.push(r.hookRuns);
     if (r.status === 2) exit = 2;
     else if (r.status !== 0) exit = r.status; // a non-2 failure must not hide
   }
-  return exit;
+  return { exit, perCommand };
 }
 
 const DONE_TEXT = "# result\nbody\n>>> DONE: CODER @ 2026-12-13 08:00:00 KST\n";
@@ -700,6 +774,65 @@ test("table sanity: unique ids, every class present, role coverage", () => {
   for (const r of ROWS) assert.equal(r.expect, r.cls === "legit" ? 0 : 2, r.id);
 });
 
+// The assertions of the V0 / V1 table cell below, moved out unchanged in what
+// they compare (HYK-517-seat-test-diag-1: only the failure messages grew, by the
+// children's notes, and the cell's body would pass the 80-line function limit).
+function assertV0V1Table(results) {
+  const flips = results.filter(
+    (r) => r.cls === "legit" && r.v0 === 0 && r.v1 !== 0,
+  );
+  assert.deepEqual(
+    flips.map((r) => r.id),
+    [],
+    "legitimate rows that V0 allowed and V1 refused; " +
+      flips.map((r) => `${r.id}: ${r.note}`).join(" | "),
+  );
+  for (const row of ROWS) {
+    const res = results.find((r) => r.id === row.id);
+    assert.equal(
+      res.v1,
+      row.expect,
+      `${row.id} (${row.src}) V1 exit; ${res.note}`,
+    );
+    assert.equal(res.shadowExit, 0, `${row.id} shadow exit; ${res.note}`);
+    assert.equal(res.shadowStdout, "", `${row.id} shadow stdout; ${res.note}`);
+    assert.equal(
+      res.linesAdded,
+      1,
+      `${row.id} exactly one record; ${res.note}`,
+    );
+    assert.equal(
+      res.rec.v1_exit,
+      res.v1,
+      `${row.id} recorder predicts the real enforce exit; ${res.note}`,
+    );
+    assert.equal(
+      res.rec.verdict,
+      res.v1 === 0 ? "allow" : "deny",
+      `${row.id}; ${res.note}`,
+    );
+    assert.equal(res.rec.role, row.role, `${row.id}; ${res.note}`);
+  }
+  const bad = results.filter((r) => r.cls === "bad");
+  assert.ok(
+    bad.length >= 12 && bad.every((r) => r.v1 === 2),
+    `bad rows: ${bad.length}; not refused: ` +
+      bad
+        .filter((r) => r.v1 !== 2)
+        .map((r) => `${r.id}: ${r.note}`)
+        .join(" | "),
+  );
+  const r1 = results.filter((r) => r.cls === "r1");
+  assert.ok(
+    r1.every((r) => r.v1 === 2),
+    "R1 is a known refusal, reported separately; not refused: " +
+      r1
+        .filter((r) => r.v1 !== 2)
+        .map((r) => `${r.id}: ${r.note}`)
+        .join(" | "),
+  );
+}
+
 test("V0 (no hook = allow) vs V1 (enforce hook commands, really run): legitimate rows flip 0, known-bad rows are refused, shadow always exits 0 and predicts V1", () => {
   const dirs = { repo: repoDir, cr: controlRoom, scratch: scratchDir };
   const enforceOut = outPath("table-enforce.json");
@@ -725,7 +858,8 @@ test("V0 (no hook = allow) vs V1 (enforce hook commands, really run): legitimate
   for (const row of ROWS) {
     const payload = payloadFor(row, dirs);
     const v0 = 0; // no hook configured: the tool call is never judged
-    const v1 = v1Exit(enforceCmds, { role: row.role, payload });
+    const v1Seat = v1Exit(enforceCmds, { role: row.role, payload });
+    const v1 = v1Seat.exit;
     const linesBefore = countLines(logFile);
     const sh = runHookCommand(shadowCmds[0], {
       role: row.role,
@@ -744,38 +878,11 @@ test("V0 (no hook = allow) vs V1 (enforce hook commands, really run): legitimate
       shadowStdout: sh.stdout,
       rec,
       linesAdded: lines.length - linesBefore,
+      // HYK-517-seat-test-diag-1: the children's notes, read by messages only
+      note: `${describeSeat("enforce", v1Seat)} ; shadow: ${describeRuns(sh.hookRuns)}`,
     });
   }
-
-  const flips = results.filter(
-    (r) => r.cls === "legit" && r.v0 === 0 && r.v1 !== 0,
-  );
-  assert.deepEqual(
-    flips.map((r) => r.id),
-    [],
-    "legitimate rows that V0 allowed and V1 refused",
-  );
-  for (const row of ROWS) {
-    const res = results.find((r) => r.id === row.id);
-    assert.equal(res.v1, row.expect, `${row.id} (${row.src}) V1 exit`);
-    assert.equal(res.shadowExit, 0, `${row.id} shadow exit`);
-    assert.equal(res.shadowStdout, "", `${row.id} shadow stdout`);
-    assert.equal(res.linesAdded, 1, `${row.id} exactly one record`);
-    assert.equal(
-      res.rec.v1_exit,
-      res.v1,
-      `${row.id} recorder predicts the real enforce exit`,
-    );
-    assert.equal(res.rec.verdict, res.v1 === 0 ? "allow" : "deny", row.id);
-    assert.equal(res.rec.role, row.role, row.id);
-  }
-  const bad = results.filter((r) => r.cls === "bad");
-  assert.ok(bad.length >= 12 && bad.every((r) => r.v1 === 2));
-  const r1 = results.filter((r) => r.cls === "r1");
-  assert.ok(
-    r1.every((r) => r.v1 === 2),
-    "R1 is a known refusal, reported separately",
-  );
+  assertV0V1Table(results);
 });
 
 test("enforce commands refuse (exit 2) when the hook script cannot run, shadow does not", () => {
@@ -819,8 +926,17 @@ test("enforce commands refuse (exit 2) when the hook script cannot run, shadow d
     for (const c of cmds) {
       const r = runHookCommand(c, { role: "CODER", payload });
       if (expectExit !== null)
-        assert.equal(r.status, expectExit, `${mode}: ${c}`);
-      else assert.notEqual(r.status, 2, `${mode} must never block: ${c}`);
+        assert.equal(
+          r.status,
+          expectExit,
+          `${mode}: ${c}; ${describeRuns(r.hookRuns)}`,
+        );
+      else
+        assert.notEqual(
+          r.status,
+          2,
+          `${mode} must never block: ${c}; ${describeRuns(r.hookRuns)}`,
+        );
     }
   }
 });
@@ -1772,16 +1888,18 @@ test("pm-write-guard on: a broken pm-guard script still refuses (exit 2) in BOTH
       pm,
       `node "${brokenRoot.replace(/\\/g, "/")}/scripts/check/pm-guard.mjs" || exit 2`,
     );
+    const pmRun = runHookCommand(pm, { role: "PM", payload });
     assert.equal(
-      runHookCommand(pm, { role: "PM", payload }).status,
+      pmRun.status,
       2,
-      `${mode}: broken pm-guard must block`,
+      `${mode}: broken pm-guard must block; ${describeRuns(pmRun.hookRuns)}`,
     );
     if (mode === "shadow") {
+      const recorderRun = runHookCommand(cmds[0], { role: "PM", payload });
       assert.notEqual(
-        runHookCommand(cmds[0], { role: "PM", payload }).status,
+        recorderRun.status,
         2,
-        "the recorder next to it must not block",
+        `the recorder next to it must not block; ${describeRuns(recorderRun.hookRuns)}`,
       );
     }
   }
@@ -1800,12 +1918,20 @@ test("pm-write-guard on: a broken pm-guard script still refuses (exit 2) in BOTH
 // row 6, whose path is really outside the repo on every platform.
 function assertWholeSeat(cmds, run, expectExit, pmAddsNothing, where) {
   const row = { role: "PM", ...run };
-  const seatExit = v1Exit(cmds, row);
-  const expected =
-    pmAddsNothing === true ? v1Exit(cmds.slice(0, -1), row) : expectExit;
+  const seat = v1Exit(cmds, row);
+  const without =
+    pmAddsNothing === true ? v1Exit(cmds.slice(0, -1), row) : null;
+  const expected = without === null ? expectExit : without.exit;
   const rule =
     pmAddsNothing === true ? "= seat without pm-guard" : "= expected";
-  assert.equal(seatExit, expected, `${where}: whole seat exit ${rule}`);
+  assert.equal(
+    seat.exit,
+    expected,
+    `${where}: whole seat exit ${rule}; ${describeSeat("seat", seat)}` +
+      (without === null
+        ? ""
+        : ` ; ${describeSeat("seat without pm-guard", without)}`),
+  );
 }
 
 // HYK-517-seat-test-flaky-1: the same question as assertWholeSeat for a row that
@@ -1813,13 +1939,7 @@ function assertWholeSeat(cmds, run, expectExit, pmAddsNothing, where) {
 // retry (only pm-guard's one-line time-out refusal can match it). The exit rule
 // is v1Exit's: any 2 blocks, another non-zero exit must not hide.
 function v1ExitAllowRow(commands, row) {
-  let exit = 0;
-  for (const command of commands) {
-    const r = runHookCommandAllowRow(command, row);
-    if (r.status === 2) exit = 2;
-    else if (r.status !== 0) exit = r.status;
-  }
-  return exit;
+  return v1Exit(commands, row, runHookCommandAllowRow);
 }
 
 // The one entry the synthetic PM seat cell uses: a row expected to be refused
@@ -1834,12 +1954,20 @@ function assertWholeSeatOf(cmds, run, expectExit, pmAddsNothing, where) {
 
 function assertWholeSeatAllowRow(cmds, run, pmAddsNothing, where) {
   const row = { role: "PM", ...run };
-  const seatExit = v1ExitAllowRow(cmds, row);
-  const expected =
-    pmAddsNothing === true ? v1ExitAllowRow(cmds.slice(0, -1), row) : 0;
+  const seat = v1ExitAllowRow(cmds, row);
+  const without =
+    pmAddsNothing === true ? v1ExitAllowRow(cmds.slice(0, -1), row) : null;
+  const expected = without === null ? 0 : without.exit;
   const rule =
     pmAddsNothing === true ? "= seat without pm-guard" : "= expected";
-  assert.equal(seatExit, expected, `${where}: whole seat exit ${rule}`);
+  assert.equal(
+    seat.exit,
+    expected,
+    `${where}: whole seat exit ${rule}; ${describeSeat("seat", seat)}` +
+      (without === null
+        ? ""
+        : ` ; ${describeSeat("seat without pm-guard", without)}`),
+  );
 }
 
 // A synthetic main clone (a second git root, outside the seat's worktree) and a
@@ -1906,20 +2034,21 @@ test("synthetic PM seat (pm-write-guard on): the hook commands taken from the ge
         const where = `${mode} ${label} ${tool}`;
         const run = { payload, extraEnv };
         const pm = runPmHook(pmCmd, { role: "PM", ...run }, expectExit);
+        const pmNote = describeRuns(pm.hookRuns);
         assert.equal(
           pm.status,
           expectExit,
-          `${where}: pm-guard exit; ${pm.stderr}`,
+          `${where}: pm-guard exit; ${pm.stderr}; ${pmNote}`,
         );
         if (expectExit === 2) {
           const lines = pm.stderr.trim().split("\n");
-          assert.equal(lines.length, 1, `${where}: one stderr line`);
+          assert.equal(lines.length, 1, `${where}: one stderr line; ${pmNote}`);
           assert.ok(
             lines[0].startsWith("pm-guard: PM may not write '"),
-            `${where}: ${lines[0]}`,
+            `${where}: ${lines[0]}; ${pmNote}`,
           );
         } else {
-          assert.equal(pm.stderr, "", `${where}: allowed -> silent`);
+          assert.equal(pm.stderr, "", `${where}: allowed -> silent; ${pmNote}`);
         }
         assertWholeSeatOf(cmds, run, expectExit, pmAddsNothing, where);
       }
@@ -2019,17 +2148,25 @@ test("a slow location reading (the first pm-guard run of a row is over its 200 m
   const tempFile = path.join(userTemp, "claude", "sess", "note.md");
   fresh();
   const raw = runHookCommand(CMD_PM_GUARD, rowFor(tempFile));
+  const rawNote = describeRuns(raw.hookRuns);
   assert.equal(
     isLocationTimeoutRefusal(raw),
     true,
-    `${raw.status} ${raw.stderr}`,
+    `${raw.status} ${raw.stderr}; raw run: ${rawNote}`,
   );
-  assert.equal(runs(), 1);
+  const rawCounted = runs();
+  assert.equal(rawCounted, 1, `marker runs after the raw run; ${rawNote}`);
   fresh();
   const again = runPmHook(CMD_PM_GUARD, rowFor(tempFile), 0);
-  assert.equal(again.status, 0, again.stderr);
-  assert.equal(again.stderr, "");
-  assert.equal(runs(), 2);
+  const againNote = describeRuns(again.hookRuns);
+  assert.equal(again.status, 0, `${again.stderr}; allowed row: ${againNote}`);
+  assert.equal(again.stderr, "", `allowed row stderr; ${againNote}`);
+  const againCounted = runs();
+  assert.equal(
+    againCounted,
+    2,
+    `marker runs after the allowed row; ${againNote}`,
+  );
 
   // the control-room rows: allowed whether or not this platform's reading of the
   // drive-letter text reaches the sleeping call (one run or one retry)
@@ -2039,9 +2176,13 @@ test("a slow location reading (the first pm-guard run of a row is over its 200 m
   ]) {
     fresh();
     const r = runPmHook(CMD_PM_GUARD, rowFor(spelled), 0);
-    assert.equal(r.status, 0, `${spelled}: ${r.stderr}`);
-    assert.equal(r.stderr, "", spelled);
-    assert.ok(runs() === 1 || runs() === 2, `${spelled}: runs ${runs()}`);
+    const rNote = describeRuns(r.hookRuns);
+    assert.equal(r.status, 0, `${spelled}: ${r.stderr}; ${rNote}`);
+    assert.equal(r.stderr, "", `${spelled}; ${rNote}`);
+    assert.ok(
+      runs() === 1 || runs() === 2,
+      `${spelled}: runs ${runs()}; ${rNote}`,
+    );
   }
 });
 
@@ -2054,10 +2195,23 @@ test("a slow location reading: a row expected to be refused still ends refused a
     rowFor(path.join(repoDir, "src", "feature.mjs")),
     2,
   );
-  assert.equal(refused.status, 2);
-  assert.equal(isLocationTimeoutRefusal(refused), false);
-  assert.ok(refused.stderr.startsWith(PM_REFUSAL_PREFIX), refused.stderr);
-  assert.equal(runs(), 1);
+  const refusedNote = describeRuns(refused.hookRuns);
+  assert.equal(refused.status, 2, `refused row; ${refusedNote}`);
+  assert.equal(
+    isLocationTimeoutRefusal(refused),
+    false,
+    `refused row is not a time-out; ${refusedNote}`,
+  );
+  assert.ok(
+    refused.stderr.startsWith(PM_REFUSAL_PREFIX),
+    `${refused.stderr}; ${refusedNote}`,
+  );
+  const refusedCounted = runs();
+  assert.equal(
+    refusedCounted,
+    1,
+    `marker runs after the refused row; ${refusedNote}`,
+  );
 
   // a pm-guard that cannot run: still exit 2, run once
   fresh();
@@ -2066,8 +2220,14 @@ test("a slow location reading: a row expected to be refused still ends refused a
     rowFor(path.join(repoDir, "src", "a.mjs")),
     2,
   );
-  assert.equal(broken.status, 2);
-  assert.equal(runs(), 1);
+  const brokenNote = describeRuns(broken.hookRuns);
+  assert.equal(broken.status, 2, `broken pm-guard; ${brokenNote}`);
+  const brokenCounted = runs();
+  assert.equal(
+    brokenCounted,
+    1,
+    `marker runs after the broken pm-guard; ${brokenNote}`,
+  );
 });
 
 // [label, refusal cause, runs that refuse, exit of a refusing run, expected exit
@@ -2144,8 +2304,17 @@ test("the allowed-row retry runs again only the one-line pm-guard refusal that n
       FAKE_CAUSE: cause,
     };
     const r = runPmHook(cmd, { role: "PM", payload, extraEnv }, expectExit);
-    assert.equal(r.status, finalExit, `${label}: final exit; ${r.stderr}`);
-    assert.equal(Number(readFileSync(count, "utf8")), runsIn, `${label}: runs`);
+    const note = describeRuns(r.hookRuns);
+    assert.equal(
+      r.status,
+      finalExit,
+      `${label}: final exit; ${r.stderr}; ${note}`,
+    );
+    assert.equal(
+      Number(readFileSync(count, "utf8")),
+      runsIn,
+      `${label}: runs (the stand-in's own counter; the runs this test made: ${r.hookRuns.length}); ${note}`,
+    );
   }
 });
 
