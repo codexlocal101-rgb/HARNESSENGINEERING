@@ -1331,8 +1331,11 @@ function settledConfirmedColumns(state, settled) {
 }
 
 // 오늘로 넘어가는 «앞 줄에서 센 식별자» 장부 -- 방금 마감한 날의 fresh 를 더하고 오래된 날을 지운다.
+// HYK-519-window-catchup-3 (검토 2R P2-1) -- 보존 하한 = min(오늘 - DAILY_EVENT_KEEP_DAYS 일, 마감한 날의 «꼬리 시작일»). 꼬리 시작일 = 마지막 회차 - 60분(GITHUB_LIST_TAIL_SLACK_MS)이
+// 든 날 -- 깬 날이 앞 줄 날보다 3달력일 이상 뒤면 깬 날 범위 시작 R(= 앞 줄 마지막 회차 - 60분)이 2일 보존 하한보다 앞이라, R ~ 앞 줄 마지막 회차 꼬리 사건을 앞 줄이 이미 센 줄로 못 알아보고
+// 깬 날 줄이 다시 셌다(수가 커지는 쪽 · 모름 → 틀린 앎). 장부를 그날까지 늘려 두 줄에 두 번 세지 않는다. 평일(오늘 = 마감한 날 + 1)은 꼬리 시작일이 오늘 - 2일 이후라 하한 무변.
 function nextCountedEventIds({ state, settled, today }) {
-  const keepFrom = addKstDays(today, -DAILY_EVENT_KEEP_DAYS);
+  const keepFrom = countedKeepFrom({ state, today });
   const merged = {
     ...(state?.countedEventIds && typeof state.countedEventIds === "object"
       ? state.countedEventIds
@@ -1344,6 +1347,13 @@ function nextCountedEventIds({ state, settled, today }) {
     if (DAY_RE.test(day) && day >= keepFrom) out[day] = uniqueStrings(ids);
   }
   return out;
+}
+
+function countedKeepFrom({ state, today }) {
+  const keepFrom = addKstDays(today, -DAILY_EVENT_KEEP_DAYS);
+  if (!Number.isFinite(state?.lastTickAtMs)) return keepFrom;
+  const tailStartDay = kstDayOf(state.lastTickAtMs - GITHUB_LIST_TAIL_SLACK_MS);
+  return tailStartDay < keepFrom ? tailStartDay : keepFrom;
 }
 
 // 마감 줄 = 그날 상태 + 날을 건넌 회차 간격의 전날 몫. 확인 값 = 그날 처음 본 사건 수(앞 줄에서 센 것 제외) ·

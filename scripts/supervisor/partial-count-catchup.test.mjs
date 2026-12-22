@@ -1293,3 +1293,228 @@ test("C13 순수: 오늘 상태의 사건 시각 보존 하한 = min(지금 - 3�
     "fresh",
   ]);
 });
+
+// ===========================================================================================================================
+// HYK-519-window-catchup-3 (검토 2R P2-1 · P2-3) -- 깬 날이 앞 줄 날보다 3달력일 이상 뒤일 때 «앞 줄 마지막 회차 앞 60분 꼬리(R ~ L)» 사건이
+//   앞 줄과 깬 날 줄에 두 번 세이던 구멍(앞 줄이 센 식별자 장부 countedEventIds 를 2일만 보존) + 72시간 넘는 공백의 회차 0 갈래.
+//   수리 = 마감한 날의 장부를 «그날 범위 시작 R 이 걸친 날» 까지 늘려 넘긴다(평일은 하한 무변).
+//   ⛔기대값은 전부 손으로 적은 값(사건 수) · 시계는 +09:00 명시 · 합성 응답 · 실제 GitHub 0.
+// ===========================================================================================================================
+
+// 시각 두 개 사이를 15분 간격으로(날을 건너도 된다).
+const spanTicks = (fromMs, toMs) => {
+  const ticks = [];
+  for (let t = fromMs; t <= toMs; t += TICK) ticks.push(t);
+  return ticks;
+};
+
+test("C14 금 밤 → 월(3달력일): 금 21:30 꼬리 댓글은 금 줄이 이미 센 사건이라 월 줄에 다시 세이지 않는다 -- 월 줄 1(금 23:00 잔 구간) · 2 가 아니다", async () => {
+  const FRI = "2026-12-18";
+  const MON = "2026-12-21";
+  const world = [
+    ev("issueComment", kst(FRI, "21:30:00")), // R(21:00) ~ L(22:00) 꼬리 -- 금 줄이 센다
+    ev("issueComment", kst(FRI, "23:00:00")), // 마지막 회차 뒤 -- 월 줄만 센다
+  ];
+  const ticks = [
+    ...spanTicks(kst("2026-12-17", "20:00:00"), kst(FRI, "22:00:00")), // 목 20:00 부터 금 22:00 까지 -- 금 줄이 목록 셋을 덮는다
+    ...every(MON, "09:00:00", "23:45:00"),
+    kst("2026-12-22", "00:05:00"),
+  ];
+  const sim = await simulate({ world, ticks });
+  assert.equal(lineOfDay(sim, FRI).githubHumanActions, 1, "금 줄 = 21:30 하나");
+  assert.equal(lineOfDay(sim, MON).githubHumanActions, 1, "월 줄 = 23:00 하나");
+  assert.equal(lineOfDay(sim, MON).githubHumanActionsGap, undefined);
+});
+
+test("C14 72시간 잠(월 21:00 마지막 → 목 21:00 깸): R 정각(20:00:00) 꼬리 댓글은 월 줄이 센 사건이라 목 줄에 다시 세이지 않는다 -- 목 줄 2(잔 구간 21:00:01 · 21:30) · 월 줄 2(R 1초 앞 PR · R 정각 댓글)", async () => {
+  const MON = "2026-12-14";
+  const THU = "2026-12-17";
+  const world = [
+    ev("closedPr", kst(MON, "19:59:59")), // R 1초 앞 -- 월 줄만
+    ev("issueComment", kst(MON, "20:00:00")), // R 정각 · L 앞 꼬리 -- 월 줄이 센다 · 목 범위에도 든다
+    ev("issueComment", kst(MON, "21:00:01")), // L 1초 뒤 -- 목 줄만
+    ev("reviewComment", kst(MON, "21:30:00")), // L 뒤 30분 -- 목 줄만
+  ];
+  const ticks = [
+    ...spanTicks(kst("2026-12-13", "20:00:00"), kst(MON, "21:00:00")),
+    ...every(THU, "21:00:00", "23:45:00"),
+    kst("2026-12-18", "00:05:00"),
+  ];
+  const sim = await simulate({ world, ticks });
+  assert.equal(lineOfDay(sim, MON).githubHumanActions, 2, "월 줄 = PR · 댓글");
+  assert.equal(
+    lineOfDay(sim, THU).githubHumanActions,
+    2,
+    "목 줄 = 21:00:01 · 21:30 (옛: 3)",
+  );
+  assert.equal(lineOfDay(sim, THU).githubHumanActionsGap, undefined);
+});
+
+test("C14 토 22:00 → 화 09:00 깸(공백 59시간 · 깬 날 12:00 까지만 돎): 토 21:30 꼬리 댓글이 화 줄에 다시 세이지 않는다 -- 화 줄 1(일 10:00 잔 구간)", async () => {
+  const SAT = "2026-12-05";
+  const TUE = "2026-12-08";
+  const world = [
+    ev("issueComment", kst(SAT, "21:30:00")), // 꼬리 -- 토 줄이 센다
+    ev("issueComment", kst("2026-12-06", "10:00:00")), // 잔 구간 -- 화 줄만
+  ];
+  const ticks = [
+    ...spanTicks(kst("2026-12-04", "20:00:00"), kst(SAT, "22:00:00")),
+    ...every(TUE, "09:00:00", "12:00:00"),
+    kst("2026-12-09", "00:05:00"),
+  ];
+  const sim = await simulate({ world, ticks });
+  assert.equal(lineOfDay(sim, SAT).githubHumanActions, 1, "토 줄 = 21:30");
+  assert.equal(
+    lineOfDay(sim, TUE).githubHumanActions,
+    1,
+    "화 줄 = 일 10:00 (옛: 2)",
+  );
+});
+
+test("C14 꼬리 시작(R)이 앞 날로 걸치는 경우: 금 00:30 마지막 회차 → R = 목 23:30 -- 목 23:35 꼬리 사건 셋(목록마다 하나 · 목 줄 또는 금 줄이 한 번 센 것)이 월 줄에 다시 세이지 않는다 · 월 줄 1(토 10:00 잔 구간)", async () => {
+  const THU = "2026-12-17";
+  const FRI = "2026-12-18";
+  const MON = "2026-12-21";
+  // 한 회차는 목록 둘만 부른다 -- 23:35 사건은 목 23:45 회차가 부른 목록이면 목 줄이, 아니면 금 00:00 회차가 부른 목록이면 금 줄이 센다(어느 쪽이든 한 번).
+  const world = [
+    ev("closedPr", kst(THU, "23:35:00")),
+    ev("issueComment", kst(THU, "23:35:00")),
+    ev("reviewComment", kst(THU, "23:35:00")),
+    ev("issueComment", kst("2026-12-19", "10:00:00")), // 잔 구간 -- 월 줄만
+  ];
+  const ticks = [
+    ...spanTicks(kst("2026-12-16", "20:00:00"), kst(FRI, "00:30:00")), // 목 → 금 자정을 건너 금 00:30 이 마지막
+    ...every(MON, "09:00:00", "23:45:00"),
+    kst("2026-12-22", "00:05:00"),
+  ];
+  const sim = await simulate({ world, ticks });
+  assert.equal(
+    lineOfDay(sim, THU).githubHumanActions +
+      lineOfDay(sim, FRI).githubHumanActions,
+    3,
+    "23:35 사건 셋은 목 줄 · 금 줄에 한 번씩만",
+  );
+  assert.equal(
+    lineOfDay(sim, MON).githubHumanActions,
+    1,
+    "월 줄 = 토 10:00 (장부가 금 하루만이면 목 꼬리가 다시 세여 1 보다 크다)",
+  );
+});
+
+test("C14 대조: 공백 2달력일(월 22:30 → 수 04:30 · 30시간)은 장부가 2일 보존 안이라 꼬리 댓글이 두 줄에 겹치지 않는다(수리 전에도 같음)", async () => {
+  const world = [
+    ev("issueComment", kst("2026-12-14", "22:00:00")),
+    ev("issueComment", kst("2026-12-15", "10:00:00")),
+  ];
+  const ticks = [
+    ...spanTicks(kst("2026-12-13", "20:00:00"), kst("2026-12-14", "22:30:00")),
+    ...spanTicks(kst("2026-12-16", "04:30:00"), kst("2026-12-16", "23:45:00")),
+    kst("2026-12-17", "00:05:00"),
+  ];
+  const sim = await simulate({ world, ticks });
+  assert.equal(
+    lineOfDay(sim, "2026-12-14").githubHumanActions,
+    1,
+    "앞 줄 = 22:00",
+  );
+  assert.equal(
+    lineOfDay(sim, "2026-12-16").githubHumanActions,
+    1,
+    "깬 날 줄 = 12-15 10:00",
+  );
+});
+
+test("C14 순수: 마감한 날의 장부 보존 하한 = min(오늘 - 2일, 마지막 회차 - 60분 이 든 날) -- 평일은 옛 하한 · 3달력일 이상은 꼬리 시작일까지 · 회차 없는 상태는 옛 하한", () => {
+  const stateOf = (day, lastTickAtMs, counted, ticks = 3) => ({
+    schema: core.DAILY_STATE_SCHEMA,
+    day,
+    firstTickAtMs: ticks > 0 ? lastTickAtMs - HOUR : null,
+    lastTickAtMs: ticks > 0 ? lastTickAtMs : null,
+    firstWindowStartMs: ticks > 0 ? lastTickAtMs - HOUR - DAY : null,
+    ticks,
+    gapCount: 0,
+    gapTotalMs: 0,
+    confirmedEventIds: [],
+    eventIdsPartial: false,
+    countedEventIds: counted,
+  });
+  const keysAfter = (state, nowMs) =>
+    Object.keys(
+      core.rolloverDailyState({ state, nowMs, closedDays: new Set() }).state
+        .countedEventIds,
+    ).sort();
+  // (1) 평일: 12-16 22:00 마지막 → 12-17 09:00 -- 오늘 - 2일 = 12-15 앞(12-14)만 버린다(옛 하한).
+  assert.deepEqual(
+    keysAfter(
+      stateOf("2026-12-16", kst("2026-12-16", "22:00:00"), {
+        "2026-12-14": ["gh:a"],
+        "2026-12-15": ["gh:b"],
+      }),
+      kst("2026-12-17", "09:00:00"),
+    ),
+    ["2026-12-15", "2026-12-16"],
+  );
+  // (2) 금 22:00 마지막 → 월 09:00 (3달력일) -- 꼬리 시작일 = 금(21:00) · 금 장부는 지킨다(옛: 비었음) · 목 이전은 버린다.
+  assert.deepEqual(
+    keysAfter(
+      stateOf("2026-12-18", kst("2026-12-18", "22:00:00"), {
+        "2026-12-16": ["gh:a"],
+        "2026-12-17": ["gh:b"],
+      }),
+      kst("2026-12-21", "09:00:00"),
+    ),
+    ["2026-12-18"],
+  );
+  // (3) 금 00:30 마지막(꼬리 시작 = 목 23:30) → 월 09:00 -- 목 · 금 둘 다 지킨다 · 수 이전은 버린다.
+  assert.deepEqual(
+    keysAfter(
+      stateOf("2026-12-18", kst("2026-12-18", "00:30:00"), {
+        "2026-12-16": ["gh:a"],
+        "2026-12-17": ["gh:b"],
+      }),
+      kst("2026-12-21", "09:00:00"),
+    ),
+    ["2026-12-17", "2026-12-18"],
+  );
+  // (4) 회차 없는 상태(마지막 회차 null) → 월 09:00 -- 옛 하한(오늘 - 2일 = 토) 그대로 · 아무것도 늘리지 않는다.
+  assert.deepEqual(
+    keysAfter(
+      stateOf("2026-12-18", null, { "2026-12-17": ["gh:b"] }, 0),
+      kst("2026-12-21", "09:00:00"),
+    ),
+    [],
+  );
+});
+
+test("C15 72시간 넘는 공백(목 22:00 → 월 10:00 · 84시간 · 깬 회차 0 에서 이미 3일 하한 앞): 회차 0 갈래의 범위 시작 = 첫 회차 창 시작 -- 하한 앞 잔 구간 사건(목 22:30 · 금 01:00)도 월 줄에 4 로 남는다", async () => {
+  const THU = "2026-12-10";
+  const MON = "2026-12-14";
+  const world = [
+    ev("issueComment", kst(THU, "22:30:00")), // 월 10:00 - 72시간(금 10:00) 앞 · L 뒤 -- 월 줄
+    ev("reviewComment", kst("2026-12-11", "01:00:00")), // 같음
+    ev("closedPr", kst("2026-12-12", "09:00:00")),
+    ev("issueComment", kst("2026-12-13", "20:00:00")),
+  ];
+  const ticks = [
+    ...spanTicks(kst("2026-12-09", "20:00:00"), kst(THU, "22:00:00")),
+    ...every(MON, "10:00:00", "23:45:00"),
+    kst("2026-12-15", "00:05:00"),
+  ];
+  const sim = await simulate({ world, ticks });
+  const wake = sim.out.filter((o) => core.kstDayOf(o.t) === MON);
+  assert.equal(
+    wake[0].state.firstWindowStartMs,
+    kst(THU, "21:00:00"),
+    "창 표기 = 목 21:00(R = 마지막 회차 - 60분) -- 회차 0",
+  );
+  assert.equal(
+    lineOfDay(sim, THU).githubHumanActions,
+    0,
+    "목 줄 = 사건 0(잔 구간 사건은 L 뒤)",
+  );
+  assert.equal(
+    lineOfDay(sim, MON).githubHumanActions,
+    4,
+    "월 줄 = 4(회차 0 에서 3일 하한 앞 둘 포함)",
+  );
+});
