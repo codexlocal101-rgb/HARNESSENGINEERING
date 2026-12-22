@@ -1700,22 +1700,36 @@ test("결선: buildMachineScopeRestSource 의 collect 는 게으르다 -- 만들
 });
 
 // ===========================================================================================================================
-// 실물 설정 v3 그대로 · 코드에 문턱 · 컷 · 분 값 · 날짜 글자 없음
+// 실물 설정 v4(쉼 켜짐 · HYK-255-night-rest-on-2 = 조각 2) · 코드에 문턱 · 컷 · 분 값 · 날짜 글자 없음
 // ===========================================================================================================================
-test("실물 설정 파일은 v3 그대로(쉼 꺼짐) -- v4 쉼 칸 0 · 이 조각은 켜지 않는다(켜기 = 설정 v4 조각 2)", () => {
+test("실물 설정 파일은 v4(쉼 켜짐) -- 쉼 세 칸 = 켜짐 · «YYYY-MM-DD» · 양의 정수 · 같은 파서가 읽어 «쉼 규칙 켜짐(시작 날짜 · 분 값)» 토막을 낸다(UNKNOWN 아님)", async () => {
   const raw = fs.readFileSync(
     new URL("./partial-count-machine-scope.json", import.meta.url),
     "utf8",
   );
   const cfg = JSON.parse(raw);
-  assert.equal(cfg.schema_version, V3);
-  for (const key of [
-    "restAfterWrapUp",
-    "restAfterWrapUpFrom",
-    "restMaxAwakeMinutes",
-  ]) {
-    assert.equal(Object.hasOwn(cfg, key), false, key);
-  }
+  assert.equal(cfg.schema_version, V4);
+  assert.equal(cfg.restAfterWrapUp, true);
+  assert.match(cfg.restAfterWrapUpFrom, /^\d{4}-\d{2}-\d{2}$/);
+  assert.ok(
+    Number.isInteger(cfg.restMaxAwakeMinutes) && cfg.restMaxAwakeMinutes > 0,
+    "쉼 토막 상한 = 양의 정수",
+  );
+  // 실물 본문을 합성 origin/master 에 그대로 심으면 프로덕션 보고 경로의 같은 파서가 읽는다 -- 값은 파일에서 읽은 값과 비교한다.
+  const { source, calls } = countingRestSource({ today: REAL_TODAY_STATE });
+  const out = await runReport(buildRepo(raw), REAL_NOW, {
+    machineScopeDailyLines: DESIGN_LINES(),
+    machineScopeRest: source,
+  });
+  const line = scopeLineOf(out.reportText);
+  assert.equal(line.includes("UNKNOWN"), false, line);
+  assert.ok(
+    line.includes(
+      `밤 정리 뒤 쉼 규칙 켜짐(${cfg.restAfterWrapUpFrom}부터 · 받는함 표지 ∧ 전원 기록 절전 ∧ 깨어 있던 토막마다 ≤ ${cfg.restMaxAwakeMinutes}분`,
+    ),
+    line,
+  );
+  assert.ok(calls.length <= 1, "수집은 회차당 한 번 이하");
 });
 
 test("코드 리터럴 0: 쉼 분 값 · 시작 날짜 · 합성 설정 값이 core · report · watch-run 코드에 글자로 없다(주석 제외) -- 설정에서만 온다", () => {

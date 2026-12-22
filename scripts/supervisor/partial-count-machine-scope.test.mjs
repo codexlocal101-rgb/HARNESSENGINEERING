@@ -21,6 +21,8 @@ const NOW = Date.parse("2026-11-15T15:00:00+09:00");
 const CONFIG_PATH = "scripts/supervisor/partial-count-machine-scope.json";
 // HYK-255-skipday-scope-1 바뀐 문면(뜻 무변): 설정 스키마 v2 -> v3(건너뜀 두 칸 추가). 이 파일의 합성 설정은 lowDayHandling = break -- 적은 날 = 끊김(건너뜀 이전 동작)을 그대로 단언하는 회귀 시험으로 산다.
 const SCHEMA = "partial-count-machine-scope/v3";
+// HYK-255-night-rest-on-2: 실물 설정을 v4(쉼 켜짐)로 켠다 -- 실물 설정 칸만 이 상수를 쓴다(합성 설정은 위 SCHEMA = v3 그대로).
+const REAL_SCHEMA = "partial-count-machine-scope/v4";
 const OLD_SCHEMA = "partial-count-machine-scope/v1";
 const SCOPE_PREFIX = "기계 계수 범위 기준: ";
 // HYK-255-p2d-nonecause-1 바뀐 단언(판정 2026-11-16 1804 상신 1): 옛 상수 줄 리터럴 -> 프로덕션 렌더 출력. 이 파일의 보고서는 기준 «충족» + 종류 설정 파일 없는 합성 저장소라
@@ -719,13 +721,26 @@ test("일별 단계: 읽은 일별 줄을 보고 단계 옵션 machineScopeDaily
 
 // ---- 설정 파일 · 코드 리터럴 -----------------------------------------------------------------------------------------
 
-test("실물 설정 파일 = 스키마(v3)대로 · 문턱 · 컷 · 기준 변경일이 «이 한 파일» 에만 있다 -- 코드(core · report)에는 그 값을 대입한 리터럴이 없고 옛 키(minConcurrentTracks)는 설정에 없다", () => {
+test("실물 설정 파일 = 스키마(v4 · 쉼 켜짐)대로 · 문턱 · 컷 · 기준 변경일이 «이 한 파일» 에만 있다 -- 코드(core · report)에는 그 값을 대입한 리터럴이 없고 옛 키(minConcurrentTracks)는 설정에 없다", () => {
   const raw = fs.readFileSync(
     new URL("./partial-count-machine-scope.json", import.meta.url),
     "utf8",
   );
   const cfg = JSON.parse(raw);
-  assert.equal(cfg.schema_version, SCHEMA);
+  assert.equal(cfg.schema_version, REAL_SCHEMA);
+  // HYK-255-night-rest-on-2: v3 의 일곱 칸 = 옛 값 그대로(켜면서 바뀌는 것은 새 세 칸뿐) · 쉼 세 칸 = 켜짐 · 날짜 모양 · 양의 정수.
+  assert.equal(cfg.observationDays, 7);
+  assert.equal(cfg.minDeliveredPerDay, 4);
+  assert.equal(cfg.lastTickCutoffKst, "23:30");
+  assert.equal(cfg.criterionChangedOn, "2026-11-17");
+  assert.equal(cfg.lowDayHandling, "skip");
+  assert.equal(cfg.lowDayHandlingChangedOn, "2026-11-23");
+  assert.equal(cfg.restAfterWrapUp, true);
+  assert.match(cfg.restAfterWrapUpFrom, /^\d{4}-\d{2}-\d{2}$/);
+  assert.ok(
+    Number.isInteger(cfg.restMaxAwakeMinutes) && cfg.restMaxAwakeMinutes > 0,
+    "쉼 토막 상한 = 양의 정수",
+  );
   assert.ok(Number.isInteger(cfg.observationDays) && cfg.observationDays > 0);
   assert.ok(
     Number.isInteger(cfg.minDeliveredPerDay) && cfg.minDeliveredPerDay > 0,
@@ -747,6 +762,9 @@ test("실물 설정 파일 = 스키마(v3)대로 · 문턱 · 컷 · 기준 변�
     "lowDayHandlingChangedOn",
     "minDeliveredPerDay",
     "observationDays",
+    "restAfterWrapUp",
+    "restAfterWrapUpFrom",
+    "restMaxAwakeMinutes",
     "schema_version",
   ]);
   const stripped = (file) =>

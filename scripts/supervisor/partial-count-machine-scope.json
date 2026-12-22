@@ -1,9 +1,12 @@
 {
-  "schema_version": "partial-count-machine-scope/v3",
+  "schema_version": "partial-count-machine-scope/v4",
   "observationDays": 7,
   "minDeliveredPerDay": 4,
   "lastTickCutoffKst": "23:30",
   "criterionChangedOn": "2026-11-17",
   "lowDayHandling": "skip",
-  "lowDayHandlingChangedOn": "2026-11-23"
+  "lowDayHandlingChangedOn": "2026-11-23",
+  "restAfterWrapUp": true,
+  "restAfterWrapUpFrom": "2026-12-23",
+  "restMaxAwakeMinutes": 20
 }
