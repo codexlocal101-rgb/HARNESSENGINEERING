@@ -713,12 +713,12 @@ test("R13 쉼 입력 칸이 일부 모양 오류여도 던지지 않는다 -- ev
 });
 
 // ===========================================================================================================================
-// R14 표지 고르기 -- 파일 이름 날짜 = 수정 날짜(KST) · 같은 날 둘이면 늦은 것
+// R14 표지 고르기 -- 파일 이름 날짜 = 수정 날짜(KST) · 같은 날 둘 이상이면 전부 남는다(시각 오름차순)
 // ===========================================================================================================================
 const T = (day, hms) => kst(day, hms);
-test("R14 표지 고르기: 이름 날짜 = 수정 날짜만 · 이름 날짜 ≠ 수정 날짜 = 무시 · 같은 날 둘이면 늦은 것 · 키워드 없는 파일 무시", () => {
+test("R14 표지 고르기: 이름 날짜 = 수정 날짜만 · 이름 날짜 ≠ 수정 날짜 = 무시 · 같은 날 둘이면 둘 다 남는다 · 키워드 없는 파일 무시", () => {
   const picked = core.pickWrapUpMarkers([
-    // 12-18 둘 -- 늦은 것(20:54:36)
+    // 12-18 둘 -- 둘 다 남는다(19:19:03 · 20:54:36)
     {
       name: "2026-12-18-1918-ORCH185-밤 정리 끝.md",
       mtimeMs: T(D18, "19:19:03"),
@@ -752,11 +752,12 @@ test("R14 표지 고르기: 이름 날짜 = 수정 날짜만 · 이름 날짜 �
     picked.map((m) => [m.day, m.atMs]),
     [
       [D17, T(D17, "20:18:16")],
+      [D18, T(D18, "19:19:03")],
       [D18, T(D18, "20:54:36")],
     ],
   );
   assert.equal(
-    picked[1].name,
+    picked[2].name,
     "2026-12-18-2055-ORCH185-밤 정리 끝(PM 잠금 4걸음 뒤).md",
   );
 });
@@ -778,6 +779,234 @@ test("R14 KST 날짜 경계: 이름 날짜 12-18 · 수정 12-18 23:59:59 = 유�
   );
   assert.deepEqual(core.pickWrapUpMarkers(null), []);
   assert.deepEqual(core.pickWrapUpMarkers([null, 3, {}]), []);
+});
+
+// ===========================================================================================================================
+// R18 같은 날 표지는 전부 남는다(HYK-255-wrapup-markers-2) -- 그날 밤 표지가 같은 날 새벽 표지(자정 넘긴 정리)를 밀어내지 않는다
+//   옛 판(2146d04)은 날마다 «늦은 것 하나» 만 남겨, 밤 정리 표지가 새로 생기면 같은 날 새벽 표지가 빠져 그 새벽 잠이 sleep-before-marker(끊김)로 뒤집혔다.
+//   전부 시계 주입(실제 시계 0) · 프로덕션 export(pickWrapUpMarkers · judgeRestInterval · computeMachineScope)를 직접 구동 · 기대값은 손으로 적은 값.
+// ===========================================================================================================================
+const P22 = "2026-12-22";
+const P23 = "2026-12-23";
+const P24 = "2026-12-24";
+// 받는함 표지 파일 한 개 -- 이름 날짜 · 이름 시각(HHMM) · 수정 시각(HH:MM:SS). 이름 날짜 = 수정 날짜(KST)라야 유효.
+const wrapFile = (day, hm, hms, tag = "") => ({
+  name: `${day}-${hm}-ORCH189-밤 정리 끝${tag}.md`,
+  mtimeMs: kst(day, hms),
+});
+const WRAP_P22_2058 = wrapFile(P22, "2058", "20:58:00");
+const WRAP_P23_0055 = wrapFile(P23, "0055", "00:55:00");
+const WRAP_P23_2100 = wrapFile(P23, "2100", "21:00:00");
+const MAX_AWAKE_MS = MAX_AWAKE_MIN * MIN;
+// 새벽 공백(실측 값) -- 마지막 회차 12-23 01:13:30 · 절전 01:19:35 · 깸 08:28:30 · 다음 회차 08:43:30.
+const probeEarly = (entries) =>
+  core.judgeRestInterval({
+    fromMs: kst(P23, "01:13:30"),
+    toMs: kst(P23, "08:43:30"),
+    markers: core.pickWrapUpMarkers(entries),
+    sleeps: [{ startMs: kst(P23, "01:19:35"), endMs: kst(P23, "08:28:30") }],
+    maxAwakeMs: MAX_AWAKE_MS,
+  });
+// 그날 밤 공백 -- 마지막 회차 12-23 21:13:30 · 절전 21:20:00 · 깸 12-24 08:28:30 · 다음 회차 08:43:30.
+const probeNight = (entries) =>
+  core.judgeRestInterval({
+    fromMs: kst(P23, "21:13:30"),
+    toMs: kst(P24, "08:43:30"),
+    markers: core.pickWrapUpMarkers(entries),
+    sleeps: [{ startMs: kst(P23, "21:20:00"), endMs: kst(P24, "08:28:30") }],
+    maxAwakeMs: MAX_AWAKE_MS,
+  });
+const EARLY_REST = {
+  rest: true,
+  cause: "rest",
+  awakeSegmentsMs: [6 * MIN + 5 * 1000, 15 * MIN],
+};
+const NIGHT_REST = {
+  rest: true,
+  cause: "rest",
+  awakeSegmentsMs: [6 * MIN + 30 * 1000, 15 * MIN],
+};
+
+test("R18 탐침 A(지금): 표지 12-22 20:58 · 12-23 00:55 -- 새벽 공백(12-23 01:13:30 → 08:43:30)은 쉼 (옛 판도 같다)", () => {
+  assert.deepEqual(probeEarly([WRAP_P22_2058, WRAP_P23_0055]), EARLY_REST);
+});
+
+test("R18 탐침 B(고칠 칸): 12-23 21:00 표지가 하나 더 생겨도 새벽 공백은 쉼 -- 옛 판은 12-23 표지를 21:00 하나만 남겨 sleep-before-marker(끊김)였다", () => {
+  const entries = [WRAP_P22_2058, WRAP_P23_0055, WRAP_P23_2100];
+  assert.deepEqual(probeEarly(entries), EARLY_REST);
+  assert.deepEqual(
+    core.pickWrapUpMarkers(entries).map((m) => [m.day, m.atMs]),
+    [
+      [P22, kst(P22, "20:58:00")],
+      [P23, kst(P23, "00:55:00")],
+      [P23, kst(P23, "21:00:00")],
+    ],
+    "12-23 표지 둘이 모두 남는다(시각 오름차순)",
+  );
+});
+
+test("R18 탐침 C · D: 그날 밤 공백(12-23 21:13:30 → 12-24 08:43:30)은 새 표지가 없어도(C) 있어도(D) 쉼 -- 옛 판도 같다", () => {
+  assert.deepEqual(probeNight([WRAP_P22_2058, WRAP_P23_0055]), NIGHT_REST);
+  assert.deepEqual(
+    probeNight([WRAP_P22_2058, WRAP_P23_0055, WRAP_P23_2100]),
+    NIGHT_REST,
+  );
+});
+
+test("R18 자정 넘긴 정리: 마지막 회차 D 23:50 · 표지 D+1 00:03 · 같은 D+1 21:00 표지 하나 더 · 절전 D+1 00:05 = 쉼 (옛 판 = sleep-before-marker) · 21:00 표지만 있으면 끊김", () => {
+  const base = {
+    fromMs: kst(D18, "23:50:00"),
+    toMs: kst(D19, "08:00:00"),
+    sleeps: [{ startMs: kst(D19, "00:05:00"), endMs: kst(D19, "07:50:00") }],
+    maxAwakeMs: MAX_AWAKE_MS,
+  };
+  const both = core.judgeRestInterval({
+    ...base,
+    markers: core.pickWrapUpMarkers([
+      wrapFile(D19, "0003", "00:03:00"),
+      wrapFile(D19, "2100", "21:00:00"),
+    ]),
+  });
+  assert.deepEqual(both, {
+    rest: true,
+    cause: "rest",
+    awakeSegmentsMs: [15 * MIN, 10 * MIN],
+  });
+  const eveningOnly = core.judgeRestInterval({
+    ...base,
+    markers: core.pickWrapUpMarkers([wrapFile(D19, "2100", "21:00:00")]),
+  });
+  assert.equal(eveningOnly.rest, false);
+  assert.equal(eveningOnly.cause, core.REST_CAUSE.SLEEP_BEFORE_MARKER);
+});
+
+test("R18 거짓 쉼 0: 같은 날 표지 둘이 «모두» 첫 절전 뒤 = sleep-before-marker · 전날 표지가 있어도 같은 · 이른 표지가 없으면 늦은 표지들은 뒤 잠을 덮지 못한다", () => {
+  const afterBoth = [
+    wrapFile(D18, "2030", "20:30:00"),
+    wrapFile(D18, "2100", "21:00:00"),
+  ];
+  const gap = (entries) =>
+    core.judgeRestInterval({
+      fromMs: kst(D18, "20:13:30"),
+      toMs: kst(D19, "08:58:30"),
+      markers: core.pickWrapUpMarkers(entries),
+      sleeps: [{ startMs: kst(D18, "20:19:49"), endMs: kst(D19, "08:44:25") }],
+      maxAwakeMs: MAX_AWAKE_MS,
+    });
+  for (const entries of [
+    afterBoth,
+    [wrapFile(D17, "2018", "20:18:16"), ...afterBoth],
+  ]) {
+    const v = gap(entries);
+    assert.equal(v.rest, false);
+    assert.equal(v.cause, core.REST_CAUSE.SLEEP_BEFORE_MARKER);
+  }
+  // 이른 표지 하나만 더해지면(절전 «전») 같은 공백이 쉼 -- 대조.
+  assert.equal(
+    gap([wrapFile(D18, "1944", "19:44:49"), ...afterBoth]).cause,
+    core.REST_CAUSE.REST,
+  );
+});
+
+test("R18 거짓 쉼 0: 표지 없는 날 = no-marker · 전날 표지만 = no-marker · 이름 날짜 ≠ 수정 날짜 · 키워드 없는 파일은 표지가 아니어서 새 판에서도 끊김", () => {
+  const gap = (entries) =>
+    core.judgeRestInterval({
+      fromMs: kst(D18, "20:13:30"),
+      toMs: kst(D19, "08:58:30"),
+      markers: core.pickWrapUpMarkers(entries),
+      sleeps: [{ startMs: kst(D18, "20:19:49"), endMs: kst(D19, "08:44:25") }],
+      maxAwakeMs: MAX_AWAKE_MS,
+    });
+  const noMarker = core.REST_CAUSE.NO_MARKER;
+  assert.equal(gap([]).cause, noMarker, "표지 없음");
+  assert.equal(
+    gap([wrapFile(D17, "1944", "19:44:49"), wrapFile(D17, "2021", "20:21:00")])
+      .cause,
+    noMarker,
+    "전날 표지만(둘이어도)",
+  );
+  assert.equal(
+    gap([
+      // 이름 날짜 12-18 · 수정 12-19 00:10 = 무시
+      {
+        name: "2026-12-18-1944-ORCH1-밤 정리 끝.md",
+        mtimeMs: kst(D19, "00:10:00"),
+      },
+      // 키워드 없음
+      { name: "2026-12-18-1900-ORCH1-통지.md", mtimeMs: kst(D18, "19:00:00") },
+    ]).cause,
+    noMarker,
+    "무효 파일만",
+  );
+  for (const entries of [[], [wrapFile(D17, "1944", "19:44:49")]]) {
+    assert.equal(gap(entries).rest, false);
+  }
+});
+
+test("R18 고르기: 같은 날 셋 · 순서 뒤섞은 입력 = 전부 · 시각 오름차순 · 같은 시각이면 입력 순서 · 무효 파일(날짜 어긋남 · 키워드 없음 · 수정 시각 없음)은 여전히 빠진다", () => {
+  const picked = core.pickWrapUpMarkers([
+    wrapFile(D18, "2100", "21:00:00", "-c"),
+    wrapFile(D18, "0100", "01:00:00", "-a"),
+    wrapFile(D18, "1500", "15:00:00", "-b"),
+    // 같은 시각 둘 -- 입력 순서(z 가 먼저)대로
+    wrapFile(D19, "0800", "08:00:00", "-z"),
+    wrapFile(D19, "0800", "08:00:00", "-y"),
+    // 무효: 날짜 어긋남 · 키워드 없음 · 수정 시각 없음 · 날짜 꼴 아님
+    {
+      name: "2026-12-18-2300-ORCH1-밤 정리 끝-x.md",
+      mtimeMs: kst(D19, "00:30:00"),
+    },
+    { name: "2026-12-18-2200-ORCH1-통지.md", mtimeMs: kst(D18, "22:00:00") },
+    { name: "2026-12-18-2200-ORCH1-밤 정리 끝-w.md" },
+    { name: "밤 정리 끝-메모.md", mtimeMs: kst(D18, "22:00:00") },
+  ]);
+  assert.deepEqual(
+    picked.map((m) => [m.day, m.atMs, m.name]),
+    [
+      [D18, kst(D18, "01:00:00"), "2026-12-18-0100-ORCH189-밤 정리 끝-a.md"],
+      [D18, kst(D18, "15:00:00"), "2026-12-18-1500-ORCH189-밤 정리 끝-b.md"],
+      [D18, kst(D18, "21:00:00"), "2026-12-18-2100-ORCH189-밤 정리 끝-c.md"],
+      [D19, kst(D19, "08:00:00"), "2026-12-19-0800-ORCH189-밤 정리 끝-z.md"],
+      [D19, kst(D19, "08:00:00"), "2026-12-19-0800-ORCH189-밤 정리 끝-y.md"],
+    ],
+  );
+});
+
+test("R18 계수: 같은 날 새벽 · 밤 표지 둘이면 그 새벽 공백이 풀려 그날을 일한 날로 센다 -- 밤 표지만이면(옛 판의 남김) 끊김", () => {
+  // 12-18 줄(마지막 회차 23:50:00 · 꼬리 몫 = 24:00 - 23:50 = 10분 = 600,000 ms) → 12-19 08:00:00 첫 회차.
+  const line = dayLine(D18, {
+    first: "00:10:00",
+    last: "23:50:00",
+    gaps: { count: 1, totalMs: 10 * MIN },
+  });
+  const sleeps = [
+    { startMs: kst(D19, "00:05:00"), endMs: kst(D19, "07:50:00") },
+  ];
+  const nowMs = kst(D19, "21:30:00");
+  const today = {
+    firstTickAtMs: kst(D19, "08:00:00"),
+    windowStartMs: kst(D19, "08:00:00") - DAY,
+  };
+  const scopeWith = (entries) =>
+    scopeOf(
+      [line],
+      nowMs,
+      restInput({
+        markers: core.pickWrapUpMarkers(entries),
+        sleeps,
+        today,
+      }),
+    );
+  const both = scopeWith([
+    wrapFile(D19, "0003", "00:03:00"),
+    wrapFile(D19, "2100", "21:00:00"),
+  ]);
+  assert.equal(both.days, 1, "새벽 표지가 새벽 잠을 덮는다 -- 일한 날 1");
+  assert.equal(both.lastBreak.day, D17, "그 앞 줄 없음에서 끊김");
+  const eveningOnly = scopeWith([wrapFile(D19, "2100", "21:00:00")]);
+  assert.equal(eveningOnly.days, 0);
+  assert.equal(eveningOnly.lastBreak.day, D18);
+  assert.deepEqual(eveningOnly.lastBreak.reasons, ["관측 공백 1구간"]);
 });
 
 // ===========================================================================================================================
@@ -1016,6 +1245,7 @@ test("수집: 받는함 «밤 정리 끝» 파일만 stat 하고(다른 파일�
     [
       [D16, kst(D16, "19:44:49")],
       [D17, kst(D17, "20:18:16")],
+      [D18, kst(D18, "19:19:03")],
       [D18, kst(D18, "20:54:36")],
     ],
   );
@@ -1115,7 +1345,7 @@ test("수집: 파일 하나의 stat 실패는 그 파일만 표지에서 빠진�
   });
   assert.deepEqual(
     ev.markers.map((m) => m.day),
-    [D16, D18],
+    [D16, D18, D18],
   );
   assert.deepEqual(ev.unreadable, []);
 });
@@ -1696,7 +1926,7 @@ test("결선: buildMachineScopeRestSource 의 collect 는 게으르다 -- 만들
   });
   assert.equal(calls.readdir, 1);
   assert.equal(calls.power, 1);
-  assert.equal(ev.markers.length, 3);
+  assert.equal(ev.markers.length, 4);
 });
 
 // ===========================================================================================================================

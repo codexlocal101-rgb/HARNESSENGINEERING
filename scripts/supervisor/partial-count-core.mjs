@@ -1768,7 +1768,7 @@ function classifyMachineScopeDay(reasons, lowDayHandling) {
 // ---------------------------------------------------------------------------
 // HYK-255-night-rest-1 (한용 «1안» #20261220-1737 · 책임자 판정 2026-12-20 1920 §1~§5) -- «밤 정리 뒤 PC 가 잔 시간 = 쉬는 시간». 순수 함수들(I/O 0 · 시계 인자).
 //   쉼 = 세 증거가 «모두» 맞물린 공백 하나(= 마지막 회차 → 다음 첫 회차 사이)뿐이다:
-//     ⓐ 받는함 «밤 정리 끝» 표지(파일 이름 날짜 = 수정 날짜 · 같은 날 둘이면 늦은 것) -- 그 공백의 첫 절전 «전» 에 끝났을 것
+//     ⓐ 받는함 «밤 정리 끝» 표지(파일 이름 날짜 = 수정 날짜 · 같은 날 둘 이상이면 전부 남는다) -- 그 공백의 첫 절전 «전» 에 끝났을 것
 //     ⓑ 전원 기록의 절전 구간(절전 진입 → 깨어남) -- 하나 이상
 //     ⓒ 계수기 공백 가장자리 맞물림 -- 깨어 있던 토막(마지막 회차 → 첫 절전 · 깸 → 다음 절전 · 마지막 깸 → 다음 첫 회차)마다 ≤ 설정 분 값(합계가 아니다)
 //   하나라도 없으면 그 공백은 지금처럼 끊김. 쉼은 «공백 사유(관측 공백)» 와 «마지막 회차 컷 사유» 만 푼다 -- 정리 뒤 ㄴ 사건(사람 손) · 수집기 실패 · 배달 값은 그대로 센다(판정 1920 §3 · §4).
@@ -1812,17 +1812,15 @@ function wrapUpMarkerOf(entry) {
   return kstDayOf(atMs) === m[1] ? { day: m[1], atMs, name } : null;
 }
 
-// 받는함 파일 목록 [{name, mtimeMs}] -> 표지 [{day, atMs, name}](날마다 «늦은 것» 하나 · 시각 오름차순). 순수 함수.
+// 받는함 파일 목록 [{name, mtimeMs}] -> 표지 [{day, atMs, name}](유효 표지 «전부» · 시각 오름차순 · 같은 시각이면 입력 순서 · 중복 제거 없음). 순수 함수.
+// 같은 날 표지를 하나만 남기면 그날 밤 정리 표지가 같은 날 새벽 표지(자정 넘긴 정리)를 밀어내 새벽 잠이 끊김이 된다 -- 전부 남겨 잠마다 제 표지로 판정한다.
 export function pickWrapUpMarkers(entries) {
-  const latestByDay = new Map();
+  const markers = [];
   for (const entry of Array.isArray(entries) ? entries : []) {
     const marker = wrapUpMarkerOf(entry);
-    const kept = marker ? latestByDay.get(marker.day) : null;
-    if (marker && (!kept || marker.atMs > kept.atMs)) {
-      latestByDay.set(marker.day, marker);
-    }
+    if (marker) markers.push(marker);
   }
-  return [...latestByDay.values()].sort((a, b) => a.atMs - b.atMs);
+  return markers.sort((a, b) => a.atMs - b.atMs);
 }
 
 const XML_EVENT_RE = /<Event[\s>][\s\S]*?<\/Event>/g;
