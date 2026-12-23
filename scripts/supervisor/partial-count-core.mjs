@@ -1201,6 +1201,9 @@ function freshDailyState(day) {
     ticks: 0,
     gapCount: 0,
     gapTotalMs: 0,
+    // HYK-255-midgap-record-1 -- 그날 «중간» 관측 공백 구간 [시작, 끝] 목록(회차 순서 · 상한 24). 기록만 한다 -- 계수 판정은 읽지 않는다.
+    //   여는 간격(그날 첫 회차) · 꼬리 간격(마감 때)은 넣지 않는다(이웃 줄에서 잰다). 상한을 넘기거나 옛 상태에서 이어진 날은 키를 버린다(= 그날 재료 없음).
+    midGaps: [],
     lnConfirmed: null,
     lnUnchecked: null,
     collectorFails: [],
@@ -1382,6 +1385,10 @@ function buildClosedDailyLine({ state, closedAtMs, interval, settled }) {
       count: state.gapCount + (tailGap ? 1 : 0),
       totalMs: state.gapTotalMs + (tailGap ? tailMs : 0),
     },
+    // HYK-255-midgap-record-1 -- 중간 공백 구간은 «비어 있지 않은 배열» 일 때만 싣는다(없으면 줄 바이트 = 옛 줄).
+    ...(Array.isArray(state.midGaps) && state.midGaps.length > 0
+      ? { midGaps: state.midGaps.map(([fromMs, toMs]) => [fromMs, toMs]) }
+      : {}),
     concurrentTracksMax: state.concurrentTracksMax,
     delivered: state.delivered,
     uncountedExampleIds: readUncountedExampleIds(state) ?? [],
@@ -1466,6 +1473,18 @@ function unionEventIds(base, t) {
   };
 }
 
+// HYK-255-midgap-record-1 -- 오늘 «중간» 공백 구간 목록 칸(순수 함수) -> {midGaps: [...]} | {}(키 없음). 이번 간격이 공백이고 오늘 회차가 이미 있으면(= 여는 간격이 아니다) [직전 회차, 이번 회차] 를 덧붙인다.
+//   오늘 회차가 이미 있는데 목록이 배열이 아니면(옛 판에서 이어짐 · 상한을 넘겨 버린 날) 그날 끝까지 {} = 키를 두지 않는다 -- 병합 당일 재료를 지어내지 않는다.
+//   25번째 구간이 오면 그날 목록을 버린다({} = 키 없음 = 그날 재료 없음 · gapCount · gapTotalMs 는 호출쪽이 그대로 센다).
+const DAILY_MID_GAPS_CAP = 24;
+function nextMidGapsColumn({ base, gap, nowMs }) {
+  const before = base.ticks > 0 ? base.midGaps : [];
+  if (!Array.isArray(before)) return {};
+  const midGaps =
+    gap && base.ticks > 0 ? [...before, [base.lastTickAtMs, nowMs]] : before;
+  return midGaps.length > DAILY_MID_GAPS_CAP ? {} : { midGaps };
+}
+
 // 이 회차를 오늘 상태에 적는다 -- 값은 덮어쓰고(마지막 회차 값) 동시 배달은 최대, 공백은 누적.
 // 확인 사건 식별자는 «덮어쓰지 않고 합집합»(마감 때 확인 값을 만든다).
 // 간격 기준점 = 오늘 첫 회차면 00:00, 아니면 직전 회차. 초과(> 20분)만 공백(정확히 20분은 아님).
@@ -1494,8 +1513,11 @@ export function recordDailyTick({ state, nowMs, tick, concurrentActive }) {
   delete carried.githubHumanActions;
   delete carried[GITHUB_GAP_KEY];
   delete carried.githubHumanActionsMissed;
+  // HYK-255-midgap-record-1 -- 중간 공백 구간 기록(기록만 · 계수 판정 무변 · 고르는 곳 = nextMidGapsColumn). 앞 칸은 버리고 이번 칸으로 덮는다 -- 목록을 이을 수 없으면 그날 키가 없다.
+  delete carried.midGaps;
   const next = {
     ...carried,
+    ...nextMidGapsColumn({ base, gap, nowMs }),
     ...normalizePermissionColumns(t),
     ...githubTickState(base, t, nowMs),
     firstTickAtMs: base.ticks > 0 ? base.firstTickAtMs : nowMs,
