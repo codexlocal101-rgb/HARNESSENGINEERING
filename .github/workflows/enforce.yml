@@ -130,7 +130,7 @@ jobs:
       # login. It runs only after a failure, the script always exits 0, and a
       # failure to even start it is itself turned into an annotation, so the
       # job result stays exactly what the test step decided. Annotations carry
-      # test file paths, test names and counts only; at most 10 are shown, then
+      # test file paths, names, counts and a scrubbed first message line (400 chars max) only; at most 10 are shown, then
       # one count line; no readable log -> one "could not extract" annotation.
       # Honest limit: this workflow cannot be run locally -- the first real CI
       # failure is its first measurement.

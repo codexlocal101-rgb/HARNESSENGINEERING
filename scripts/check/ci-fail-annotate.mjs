@@ -15,17 +15,24 @@
 // `if: failure()`, it ALWAYS exits 0 (runCli below), and it never decides
 // whether the job passed -- the job result is the test step's own exit code.
 //
-// WHAT AN ANNOTATION MAY CARRY: a test file path, a test name and counts --
-// nothing else. Names are scrubbed (VAR=value, token shapes, long opaque
-// strings, and the values of sensitive-named process env vars) because a
-// test name is free text. Error bodies and stack traces are never printed.
+// WHAT AN ANNOTATION MAY CARRY: a test file path, a test name, counts and --
+// since HYK-459-ci-fail-msg-1 -- the FIRST LINE of the failure's assertion
+// message (at most MAX_MESSAGE_LEN characters), nothing else. Names and the
+// message are scrubbed by the same rules (VAR=value, token shapes, long opaque
+// strings, and the values of sensitive-named process env vars) because both
+// are free text. The rest of the error body and stack traces are never printed.
+// WHY the message: a red cell's cause (e.g. the `exit= stderr=` line a seat
+// test builds) otherwise sits only in a step log that needs a login, while
+// annotations are readable anonymously (owner ruling 2026-12-23 0917 section 3).
 //
 // INPUT SHAPES (extractFailures), in ranking order:
 //   1. the runner's own sweep message: `Failing test(s) (file:line -- name):`
 //      followed by `<loc> -- <name>` lines (hyk359-ambient-env-regression)
 //   2. node --test spec reporter, the end-of-run `✖ failing tests:` block:
-//      `test at <loc>:L:C` then `✖ <name> (<ms>ms)`
-//   3. TAP `not ok N - <name>` + `location: '<loc>'`
+//      `test at <loc>:L:C` then `✖ <name> (<ms>ms)`; the first indented
+//      non-frame line under it is the message
+//   3. TAP `not ok N - <name>` + `location: '<loc>'`; the message is the
+//      first line of its YAML `error:` value
 //   4. last resort: bare `✖ <name> (<ms>ms)` stream lines (no file) -- the
 //      only thing a timeout-cut output can still contain.
 // HONEST LIMIT: these shapes were captured on Node v26 (this author's
@@ -44,6 +51,8 @@ export const RUNNER_LOG_PREFIX = "full-runner-";
 export const DEFAULT_LOG_DIR = ".harness";
 const MAIN_LOG_RE = new RegExp(`^${RUNNER_LOG_PREFIX}(\\d+)\\.log$`);
 const MAX_NAME_LEN = 200;
+export const MAX_MESSAGE_LEN = 400;
+const MESSAGE_SEP = " -- ";
 const FILTERED = "[filtered]";
 const TITLE_ITEM = "failed test";
 const TITLE_UNPARSED = "failed tests not extracted";
@@ -82,7 +91,7 @@ function scrubEnvValues(text, env) {
   return out;
 }
 
-export function scrubName(raw, env = {}) {
+function scrubText(raw, env, maxLen) {
   let s = String(raw ?? "")
     .replace(ANSI_RE, "")
     .replace(CONTROL_RE, "")
@@ -94,8 +103,18 @@ export function scrubName(raw, env = {}) {
   );
   // never let a name open a second workflow command on the same line
   s = s.replace(/::/g, ": :");
-  if (s.length > MAX_NAME_LEN) s = `${s.slice(0, MAX_NAME_LEN - 1)}…`;
+  if (s.length > maxLen) s = `${s.slice(0, maxLen - 1)}…`;
   return s.trim();
+}
+
+export function scrubName(raw, env = {}) {
+  return scrubText(raw, env, MAX_NAME_LEN);
+}
+
+// Same scrub as scrubName, own cap. The scrub runs BEFORE the cut, so a secret
+// that straddles the cut is already gone.
+export function scrubMessage(raw, env = {}) {
+  return scrubText(raw, env, MAX_MESSAGE_LEN);
 }
 
 // GitHub workflow-command escaping (actions/toolkit command.ts rules).
@@ -140,9 +159,65 @@ const TAP_FAIL_RE = /^\s*not ok \d+ - (.+?)\s*$/;
 const TAP_ANY_RE = /^\s*(?:not )?ok \d+ |^\s*# Subtest:/;
 const TAP_LOC_RE = /^\s*location: '(.*)'\s*$/;
 
-function fromLoc(loc, name) {
+// `message` is only set when there is one, so an item without a message keeps
+// the exact key set it had before HYK-459-ci-fail-msg-1.
+function fromLoc(loc, name, message = null) {
   const p = normalizeTestPath(loc);
-  return { file: p?.file ?? null, line: p?.line ?? null, name };
+  const item = { file: p?.file ?? null, line: p?.line ?? null, name };
+  if (message) item.message = message;
+  return item;
+}
+
+// spec reporter: the first indented, non-blank line under a `✖ <name>` line of
+// the failing-tests block (the error body, `  AssertionError [..]: <message>`).
+// A dedented line (next `test at`, summary) or a stack frame first = no message.
+function specMessageAfter(lines, failIdx) {
+  for (let k = failIdx + 1; k < lines.length; k++) {
+    const l = lines[k];
+    if (l.trim() === "") continue;
+    if (!/^\s+\S/.test(l)) return null;
+    const t = l.trim();
+    return /^at\s/.test(t) ? null : t;
+  }
+  return null;
+}
+
+const TAP_ERROR_RE = /^(\s*)error: ?(.*?)\s*$/;
+
+// TAP YAML `error:` value -> first non-empty line. Handles the block scalar
+// (`|-`, body indented deeper than the key) and the one-line quoted forms Node
+// writes ('..' / `..` / "..").
+function tapMessageFrom(lines, keyIdx, keyIndent, rawValue) {
+  const v = rawValue.trim();
+  const text = /^[|>][+-]?$/.test(v)
+    ? blockScalarFirstLine(lines, keyIdx, keyIndent)
+    : unquoteYaml(v);
+  const first = (text ?? "").split(/\r?\n/).find((s) => s.trim() !== "");
+  return first ? first.trim() : null;
+}
+
+// first non-blank line of a block scalar body (indented deeper than its key)
+function blockScalarFirstLine(lines, keyIdx, keyIndent) {
+  for (let k = keyIdx + 1; k < lines.length; k++) {
+    const l = lines[k];
+    if (l.trim() === "") continue;
+    return /^\s*/.exec(l)[0].length > keyIndent ? l.trim() : null;
+  }
+  return null;
+}
+
+// the one-line quoted YAML scalar forms Node's TAP reporter writes
+function unquoteYaml(v) {
+  const q = v[0];
+  if (v.length < 2 || !v.endsWith(q) || !"'`\"".includes(q)) return v;
+  const inner = v.slice(1, -1);
+  if (q === "'") return inner.replace(/''/g, "'");
+  if (q === "`") return inner;
+  try {
+    return String(JSON.parse(v));
+  } catch {
+    return inner;
+  }
 }
 
 function collectSweepItems(lines) {
@@ -166,9 +241,33 @@ function collectSpecBlockItems(lines) {
     let j = i + 1;
     while (j < lines.length && lines[j].trim() === "") j++;
     const fail = j < lines.length ? SPEC_FAIL_RE.exec(lines[j]) : null;
-    if (fail) out.push(fromLoc(`${at[1]}:${at[2]}`, fail[2]));
+    if (fail) {
+      out.push(
+        fromLoc(`${at[1]}:${at[2]}`, fail[2], specMessageAfter(lines, j)),
+      );
+    }
   }
   return out;
+}
+
+// The YAML keys of the `not ok` line at `i` (location, error) up to the next
+// test boundary or 60 lines. The keys of THIS test sit two columns right of its
+// `not ok` line; an `error:`-looking line deeper in (a stack body) is not the key.
+function scanTapKeys(lines, i) {
+  let loc = null;
+  let message = null;
+  const keyIndent = /^\s*/.exec(lines[i])[0].length + 2;
+  for (let j = i + 1; j < lines.length && j < i + 60; j++) {
+    if (TAP_ANY_RE.test(lines[j])) break;
+    const lm = loc === null ? TAP_LOC_RE.exec(lines[j]) : null;
+    if (lm) loc = lm[1];
+    const em = message === null ? TAP_ERROR_RE.exec(lines[j]) : null;
+    if (em && em[1].length === keyIndent) {
+      message = tapMessageFrom(lines, j, keyIndent, em[2]);
+    }
+    if (loc !== null && message !== null) break;
+  }
+  return { loc, message };
 }
 
 function collectTapItems(lines) {
@@ -176,16 +275,8 @@ function collectTapItems(lines) {
   for (let i = 0; i < lines.length; i++) {
     const m = TAP_FAIL_RE.exec(lines[i]);
     if (!m) continue;
-    let loc = null;
-    for (let j = i + 1; j < lines.length && j < i + 60; j++) {
-      if (TAP_ANY_RE.test(lines[j])) break;
-      const lm = TAP_LOC_RE.exec(lines[j]);
-      if (lm) {
-        loc = lm[1];
-        break;
-      }
-    }
-    out.push(loc ? fromLoc(loc, m[1]) : { file: null, line: null, name: m[1] });
+    const { loc, message } = scanTapKeys(lines, i);
+    out.push(fromLoc(loc, m[1], message));
   }
   return out;
 }
@@ -347,7 +438,11 @@ function itemLine(item, env) {
     if (item.line) props.push(`line=${item.line}`);
   }
   props.push(`title=${TITLE_ITEM}`);
-  return `::error ${props.join(",")}::${escapeData(name)}`;
+  // an item without a message prints exactly what it printed before the
+  // message existed (byte for byte)
+  const message = item.message ? scrubMessage(item.message, env) : "";
+  const text = message ? `${name}${MESSAGE_SEP}${message}` : name;
+  return `::error ${props.join(",")}::${escapeData(text)}`;
 }
 
 // Pure: extraction result -> annotation lines. At most `max` item lines, then

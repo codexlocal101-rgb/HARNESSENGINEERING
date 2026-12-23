@@ -23,6 +23,7 @@ import { mkdtempSync, rmSync, writeFileSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import * as annotateNs from "./ci-fail-annotate.mjs";
 import {
   MAX_ANNOTATIONS,
   RUNNER_LOG_PREFIX,
@@ -156,9 +157,12 @@ test("⑴ 실패 출력 표본(spec): 실패 둘 -> 파일 경로 · 줄 · 이�
   );
   const lines = annotationLines(buildAnnotations(r));
   assert.equal(lines.length, 3);
+  // HYK-459-ci-fail-msg-1: the default error body of specOutput carries an
+  // assertion message, so the line now ends with " -- <first message line>"
+  // (before this round the same line ended right after the test name).
   assert.equal(
     lines[0],
-    "::error file=scripts/check/foo.test.mjs,line=8,title=failed test::failing top level",
+    "::error file=scripts/check/foo.test.mjs,line=8,title=failed test::failing top level -- AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:",
   );
   assert.match(
     lines[1],
@@ -183,7 +187,10 @@ test("⑴ CLI 구동: 러너 로그 디렉터리(full-runner-<N>.log)를 읽어 
       lines[0],
       /^::error file=scripts\/check\/foo\.test\.mjs,line=8,/,
     );
-    assert.match(lines[0], /::failing top level$/);
+    assert.match(
+      lines[0],
+      /::failing top level -- AssertionError \[ERR_ASSERTION\]: Expected values to be strictly equal:$/,
+    );
   });
 });
 
@@ -464,6 +471,332 @@ test("긴 이름은 잘라서 한 줄 길이를 묶는다 · 제어 문자는 �
   });
   assert.ok(lines[0].length < 600, `line length ${lines[0].length}`);
   assert.equal(lines[0].includes("\u0007"), false);
+});
+
+// ---------------------------------------------------------------------------
+// HYK-459-ci-fail-msg-1: the first line of the assertion message rides along
+// ---------------------------------------------------------------------------
+// A failing test's annotation line ends with " -- <first message line>" (the
+// first non-empty line of the spec error block / the TAP YAML `error:` value),
+// scrubbed with the name rules and capped at MAX_MESSAGE_LEN characters.
+// Expected values below are written by hand; none is built by production code.
+const MSG_SEP = " -- ";
+const MSG_447 =
+  'shadow: broken pm-guard must block; exit=1 signal=null err=- exits=[1] ms=[12] runs=1 stderr="boom: first stderr line"';
+
+// a TAP failure shaped like Node 26's (`error:` key at two spaces, location
+// before it, a `stack: |-` block after it), `errorLines` verbatim
+function tapFailure(name, loc, errorLines, { indent = "" } = {}) {
+  return [
+    `# Subtest: ${name}`,
+    `not ok 1 - ${name}`,
+    "  ---",
+    "  duration_ms: 0.7",
+    "  type: 'test'",
+    `  location: '${loc}'`,
+    "  failureType: 'testCodeFailure'",
+    ...errorLines,
+    "  code: 'ERR_ASSERTION'",
+    "  stack: |-",
+    "    TestContext.<anonymous> (file:///x/y.mjs:5:10)",
+    "    error: stack body line that only looks like a key",
+    "  ...",
+  ].map((l) => `${indent}${l}`);
+}
+
+function tapLog(blocks) {
+  return [
+    "TAP version 13",
+    ...blocks.flat(),
+    `1..${blocks.length}`,
+    `# tests ${blocks.length}`,
+    "# pass 0",
+    `# fail ${blocks.length}`,
+    "",
+  ].join("\n");
+}
+
+test("메시지 ⑴ spec 꼴: 실패 시험 줄 뒤에 오류 블록 첫 줄이 ' -- ' 로 붙는다 · 줄끝 CRLF 입력도 같다 · 447 꼴 한 줄(exit= … stderr=)이 그대로 읽힌다", () => {
+  const text = specOutput([
+    {
+      loc: "scripts/supervisor/worker-seat-settings.test.mjs:1861:3",
+      name: "pm-guard blocks",
+      errLines: [
+        `AssertionError [ERR_ASSERTION]: ${MSG_447}`,
+        "",
+        "1 !== 2",
+        "",
+      ],
+    },
+  ]);
+  const want = `::error file=scripts/supervisor/worker-seat-settings.test.mjs,line=1861,title=failed test::pm-guard blocks${MSG_SEP}AssertionError [ERR_ASSERTION]: ${MSG_447}`;
+  assert.deepEqual(annotationLines(buildAnnotations(extractFailures(text))), [
+    want,
+  ]);
+  const crlf = text.replace(/\n/g, "\r\n");
+  assert.deepEqual(annotationLines(buildAnnotations(extractFailures(crlf))), [
+    want,
+  ]);
+  for (const piece of [
+    "exit=1 signal=null err=- exits=[1] ms=[12] runs=1",
+    'stderr="boom: first stderr line"',
+  ]) {
+    assert.ok(want.includes(piece), `the 447 line must keep ${piece}`);
+  }
+});
+
+test("메시지 ⑴ TAP 꼴: `error: |-` 블록 첫 줄 · 작은따옴표 · 역따옴표 · 큰따옴표 한 줄 값이 모두 읽히고, 들여쓰기 안쪽(stack 본문)의 `error:` 모양 줄은 읽지 않는다 · 중첩 시험도 읽는다", () => {
+  const loc = "C:\\\\work\\\\clone\\\\scripts\\\\check\\\\foo.test.mjs:8:1";
+  const text = tapLog([
+    tapFailure("block form", loc, [
+      "  error: |-",
+      "    first block line: exit=1",
+      "    ",
+      "    1 !== 2",
+    ]),
+    tapFailure("single quoted", loc, ["  error: 'one line msg'"]),
+    tapFailure("backtick form", loc, ['  error: `it\'s a "quoted" msg`']),
+    tapFailure("double quoted", loc, ['  error: "double quoted msg"']),
+    tapFailure("no error key", loc, []),
+    tapFailure("nested child", loc, ["  error: 'child boom'"], {
+      indent: "  ",
+    }),
+  ]);
+  const r = extractFailures(text);
+  const got = Object.fromEntries(r.items.map((i) => [i.name, i.message]));
+  assert.equal(got["block form"], "first block line: exit=1");
+  assert.equal(got["single quoted"], "one line msg");
+  assert.equal(got["backtick form"], `it's a "quoted" msg`);
+  assert.equal(got["double quoted"], "double quoted msg");
+  assert.equal(got["no error key"], undefined);
+  assert.equal(got["nested child"], "child boom");
+  const lines = annotationLines(buildAnnotations(r));
+  assert.equal(
+    lines[0],
+    `::error file=scripts/check/foo.test.mjs,line=8,title=failed test::block form${MSG_SEP}first block line: exit=1`,
+  );
+  assert.equal(
+    lines[4],
+    "::error file=scripts/check/foo.test.mjs,line=8,title=failed test::no error key",
+  );
+});
+
+test("메시지 ⑵ 여러 줄 메시지는 첫 비어 있지 않은 줄만 (spec · TAP 둘 다)", () => {
+  const spec = specOutput([
+    {
+      loc: "scripts/check/foo.test.mjs:8:1",
+      name: "multi",
+      errLines: ["first line", "second line", "", "fourth line"],
+    },
+  ]);
+  const specLine = annotationLines(buildAnnotations(extractFailures(spec)))[0];
+  assert.ok(specLine.endsWith(`::multi${MSG_SEP}first line`), specLine);
+  const tap = tapLog([
+    tapFailure("multi", "scripts/check/foo.test.mjs:8:1", [
+      "  error: |-",
+      "    ",
+      "    first tap line",
+      "    second tap line",
+    ]),
+  ]);
+  const tapLine = annotationLines(buildAnnotations(extractFailures(tap)))[0];
+  assert.ok(tapLine.endsWith(`::multi${MSG_SEP}first tap line`), tapLine);
+  for (const l of [specLine, tapLine]) {
+    assert.equal(l.includes("second"), false);
+    assert.equal(l.includes("fourth"), false);
+  }
+});
+
+test("메시지 ⑶ 상한: MAX_MESSAGE_LEN 은 400 · 정확히 400 자는 그대로 · 401 자부터는 끝을 잘라 … 로 표시해 꼬리가 400 자", () => {
+  assert.equal(annotateNs.MAX_MESSAGE_LEN, 400);
+  const tailOf = (msg) => {
+    const text = specOutput([
+      {
+        loc: "scripts/check/foo.test.mjs:8:1",
+        name: "long message",
+        errLines: [msg],
+      },
+    ]);
+    const line = annotationLines(buildAnnotations(extractFailures(text)))[0];
+    const at = line.indexOf(MSG_SEP);
+    assert.ok(at > 0, line);
+    return line.slice(at + MSG_SEP.length);
+  };
+  assert.equal(tailOf("m".repeat(400)), "m".repeat(400));
+  assert.equal(tailOf("m".repeat(401)), `${"m".repeat(399)}…`);
+  const huge = tailOf("word ".repeat(300));
+  assert.equal(huge.length, 400);
+  assert.ok(huge.endsWith("…"));
+  // the message cap does not touch the name cap (names stay at 200)
+  const nameLine = annotationLines(
+    buildAnnotations({
+      items: [{ file: null, line: null, name: "n".repeat(900) }],
+      summary: { tests: 1, fail: 1 },
+      cut: false,
+    }),
+  )[0];
+  assert.equal(nameLine, `::error title=failed test::${"n".repeat(199)}…`);
+});
+
+test("메시지 ⑷ 가림: 민감한 이름의 env 값 · 토큰 모양 · 긴 불투명 문자열 · VAR=값 · `::` · % · CR/LF 가 메시지에 섞여도 새지 않고 이스케이프된다 (spec · TAP · 직접 항목)", () => {
+  // built at run time so no secret-shaped literal sits in this source file
+  const ghToken = "gh" + "p_" + "Ab1Cd2Ef3Gh4Ij5Kl6Mn7Op8Qr9St0Uv1Wx2";
+  const awsKey = "AK" + "IA" + "ABCDEFGHIJKLMNOP";
+  const bearer = "Bearer " + "zz9plural-token-value-7f3a";
+  const hex64 = "9f2c71ab".repeat(8);
+  const envCanary = "canary-env-value-7e31-HYK459MSG";
+  const dirty = `reads ${bearer} ${ghToken} ${awsKey} ${hex64} NODE_AUTH_${"TOKEN"}=tok-secret-body-9 env ${envCanary} end ::error title=injected::boo 50% done`;
+  const env = { HYK459_MSG_SECRET_KEY: envCanary };
+  const forbidden = [
+    ghToken,
+    awsKey,
+    bearer,
+    "zz9plural-token-value-7f3a",
+    hex64,
+    "tok-secret-body-9",
+    envCanary,
+  ];
+  const spec = specOutput([
+    {
+      loc: "scripts/check/foo.test.mjs:8:1",
+      name: "plain name",
+      errLines: [dirty],
+    },
+  ]);
+  const tap = tapLog([
+    tapFailure("plain name", "scripts/check/foo.test.mjs:8:1", [
+      `  error: '${dirty}'`,
+    ]),
+  ]);
+  for (const [label, text] of [
+    ["spec", spec],
+    ["tap", tap],
+  ]) {
+    const lines = buildAnnotations(extractFailures(text), { env });
+    assert.equal(lines.length, 1, label);
+    const [line] = lines;
+    for (const f of forbidden) {
+      assert.equal(
+        line.includes(f),
+        false,
+        `${label}: leaked ${f.slice(0, 10)}…`,
+      );
+    }
+    assert.match(line, /reads \[filtered\]/, label);
+    assert.match(line, / end : :error title=injected: :boo 50%25 done$/, label);
+    assert.equal((line.match(/::error /g) ?? []).length, 1, label);
+    assert.equal(line.includes("\n"), false, label);
+  }
+  // CR / LF / % inside a directly built item: one line, escaped
+  const direct = buildAnnotations({
+    items: [
+      {
+        file: null,
+        line: null,
+        name: "n",
+        message: "50% a\rb\n::error title=injected::x",
+      },
+    ],
+    summary: { tests: 1, fail: 1 },
+    cut: false,
+  });
+  assert.equal(direct.length, 1);
+  assert.equal(direct[0].includes("\n"), false);
+  assert.equal(direct[0].includes("\r"), false);
+  assert.match(direct[0], /50%25 a%0Db%0A: :error title=injected: :x$/);
+  assert.equal((direct[0].match(/::error /g) ?? []).length, 1);
+});
+
+test("메시지 ⑸ 무변: 메시지가 없는 로그는 옛 판과 같은 줄 — 오류 본문 없는 spec 블록 · stack 줄만 있는 본문 · error 칸 없는 TAP · 스윕 안쪽 항목 · ✖ 줄만 있는 끊긴 출력", () => {
+  // spec block with no error text at all, and one whose body is only a frame
+  const spec = specOutput(
+    [
+      { loc: "scripts/check/foo.test.mjs:8:1", name: "no body", errLines: [] },
+      {
+        loc: "scripts/check/bar.test.mjs:9:1",
+        name: "frame only",
+        errLines: ["    at somewhere (file:///x.mjs:1:1)"],
+      },
+    ],
+    { tests: 5 },
+  );
+  assert.deepEqual(annotationLines(buildAnnotations(extractFailures(spec))), [
+    "::error file=scripts/check/foo.test.mjs,line=8,title=failed test::no body",
+    "::error file=scripts/check/bar.test.mjs,line=9,title=failed test::frame only",
+  ]);
+  // TAP without an error key (the existing TAP cell's shape)
+  const tap = tapLog([
+    tapFailure("tap plain", "scripts/check/foo.test.mjs:8:1", []),
+  ]);
+  assert.deepEqual(annotationLines(buildAnnotations(extractFailures(tap))), [
+    "::error file=scripts/check/foo.test.mjs,line=8,title=failed test::tap plain",
+  ]);
+  // sweep inner items carry no message of their own
+  const sweep = specOutput(
+    [
+      {
+        loc: "scripts/check/hyk359-ambient-env-regression.test.mjs:1587:1",
+        name: "wrapper",
+        errLines: [
+          "AssertionError [ERR_ASSERTION]: 1 test(s) failed. Failing test(s) (file:line -- name):",
+          "scripts/check/inner-a.test.mjs:41:3 -- inner failing alpha",
+        ],
+      },
+    ],
+    { tests: 9 },
+  );
+  assert.deepEqual(annotationLines(buildAnnotations(extractFailures(sweep))), [
+    "::error file=scripts/check/inner-a.test.mjs,line=41,title=failed test::inner failing alpha",
+    `::error file=scripts/check/hyk359-ambient-env-regression.test.mjs,line=1587,title=failed test::wrapper${MSG_SEP}AssertionError [ERR_ASSERTION]: 1 test(s) failed. Failing test(s) (file:line -- name):`,
+  ]);
+  // timeout-cut stream lines
+  const cut = ["✔ ok (1ms)", "✖ already failed (3.1ms)", "▶ running"].join(
+    "\n",
+  );
+  assert.deepEqual(buildAnnotations(extractFailures(cut)), [
+    "::error title=failed test::already failed",
+    "::warning title=output cut off::the runner log has no test summary line -- the failed-test list above may be incomplete",
+  ]);
+});
+
+test("메시지 ⑹ 개수 · 종료 코드 무변: 메시지가 달린 실패 13건 -> 오류 10건 + 나머지 1줄(개수 문구 그대로) · CLI 종료 코드 0 · 메시지 값(env 포함)이 stdout 에 새지 않는다", () => {
+  const failures = manyFailures(13).map((f, i) => ({
+    ...f,
+    errLines: [`reason number ${i} exit=1`],
+  }));
+  const text = specOutput(failures, { tests: 80 });
+  const lines = annotationLines(buildAnnotations(extractFailures(text)));
+  assert.equal(lines.filter((l) => l.startsWith("::error ")).length, 10);
+  assert.ok(
+    lines
+      .filter((l) => l.startsWith("::error "))
+      .every((l, i) => l.endsWith(`${MSG_SEP}reason number ${i} exit=1`)),
+  );
+  const rest = lines.filter((l) => !l.startsWith("::error "));
+  assert.equal(rest.length, 1);
+  assert.match(
+    rest[0],
+    /3 more failed test\(s\) not shown \(13 failed in total, 10 shown\)/,
+  );
+
+  const canary = "canary-cli-env-value-4b19-HYK459MSG";
+  const withEnv = specOutput([
+    {
+      loc: "scripts/check/foo.test.mjs:8:1",
+      name: "cli message",
+      errLines: [`stderr="saw ${canary} here" exit=1`],
+    },
+  ]);
+  withLogDir(withEnv, {}, (p) => {
+    const res = runCli([p], { env: { HYK459_MSG_API_KEY: canary } });
+    assert.equal(res.status, 0);
+    assert.equal(res.stdout.includes(canary), false);
+    assert.match(
+      res.stdout,
+      /::cli message -- stderr="saw \[filtered\] here" exit=1/,
+    );
+    assert.equal(res.stderr, "");
+  });
 });
 
 // ---------------------------------------------------------------------------
