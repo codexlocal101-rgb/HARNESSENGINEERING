@@ -1410,6 +1410,8 @@ test("메시지 ⑾ 낀 글자 ⑻ 이름이 줄 가운데: 앞글은 그대로 
     // here the charset switch takes the name's first letter: the line as it
     // is still finds it
     [`${ESC}(Access_${"key"}: ${FAKE}`, "([filtered]"],
+    // ... and stays the cut when the other look only finds a later name
+    [`${ESC}(Access_${"key"}: ${FAKE} ${KW_token}: x`, "([filtered]"],
   ];
   for (const [input, want] of cases) assertMasked("⑾ 8", input, want, [FAKE]);
 });
