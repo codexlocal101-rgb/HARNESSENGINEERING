@@ -1201,6 +1201,9 @@ function freshDailyState(day) {
     ticks: 0,
     gapCount: 0,
     gapTotalMs: 0,
+    // HYK-255-midgap-record-1 -- 그날 «중간» 관측 공백 구간 [시작, 끝] 목록(회차 순서 · 상한 24). 기록만 한다 -- 계수 판정은 읽지 않는다.
+    //   여는 간격(그날 첫 회차) · 꼬리 간격(마감 때)은 넣지 않는다(이웃 줄에서 잰다). 상한을 넘기거나 옛 상태에서 이어진 날은 키를 버린다(= 그날 재료 없음).
+    midGaps: [],
     lnConfirmed: null,
     lnUnchecked: null,
     collectorFails: [],
@@ -1382,6 +1385,10 @@ function buildClosedDailyLine({ state, closedAtMs, interval, settled }) {
       count: state.gapCount + (tailGap ? 1 : 0),
       totalMs: state.gapTotalMs + (tailGap ? tailMs : 0),
     },
+    // HYK-255-midgap-record-1 -- 중간 공백 구간은 «비어 있지 않은 배열» 일 때만 싣는다(없으면 줄 바이트 = 옛 줄).
+    ...(Array.isArray(state.midGaps) && state.midGaps.length > 0
+      ? { midGaps: state.midGaps.map(([fromMs, toMs]) => [fromMs, toMs]) }
+      : {}),
     concurrentTracksMax: state.concurrentTracksMax,
     delivered: state.delivered,
     uncountedExampleIds: readUncountedExampleIds(state) ?? [],
@@ -1466,6 +1473,18 @@ function unionEventIds(base, t) {
   };
 }
 
+// HYK-255-midgap-record-1 -- 오늘 «중간» 공백 구간 목록 칸(순수 함수) -> {midGaps: [...]} | {}(키 없음). 이번 간격이 공백이고 오늘 회차가 이미 있으면(= 여는 간격이 아니다) [직전 회차, 이번 회차] 를 덧붙인다.
+//   오늘 회차가 이미 있는데 목록이 배열이 아니면(옛 판에서 이어짐 · 상한을 넘겨 버린 날) 그날 끝까지 {} = 키를 두지 않는다 -- 병합 당일 재료를 지어내지 않는다.
+//   25번째 구간이 오면 그날 목록을 버린다({} = 키 없음 = 그날 재료 없음 · gapCount · gapTotalMs 는 호출쪽이 그대로 센다).
+const DAILY_MID_GAPS_CAP = 24;
+function nextMidGapsColumn({ base, gap, nowMs }) {
+  const before = base.ticks > 0 ? base.midGaps : [];
+  if (!Array.isArray(before)) return {};
+  const midGaps =
+    gap && base.ticks > 0 ? [...before, [base.lastTickAtMs, nowMs]] : before;
+  return midGaps.length > DAILY_MID_GAPS_CAP ? {} : { midGaps };
+}
+
 // 이 회차를 오늘 상태에 적는다 -- 값은 덮어쓰고(마지막 회차 값) 동시 배달은 최대, 공백은 누적.
 // 확인 사건 식별자는 «덮어쓰지 않고 합집합»(마감 때 확인 값을 만든다).
 // 간격 기준점 = 오늘 첫 회차면 00:00, 아니면 직전 회차. 초과(> 20분)만 공백(정확히 20분은 아님).
@@ -1494,8 +1513,11 @@ export function recordDailyTick({ state, nowMs, tick, concurrentActive }) {
   delete carried.githubHumanActions;
   delete carried[GITHUB_GAP_KEY];
   delete carried.githubHumanActionsMissed;
+  // HYK-255-midgap-record-1 -- 중간 공백 구간 기록(기록만 · 계수 판정 무변 · 고르는 곳 = nextMidGapsColumn). 앞 칸은 버리고 이번 칸으로 덮는다 -- 목록을 이을 수 없으면 그날 키가 없다.
+  delete carried.midGaps;
   const next = {
     ...carried,
+    ...nextMidGapsColumn({ base, gap, nowMs }),
     ...normalizePermissionColumns(t),
     ...githubTickState(base, t, nowMs),
     firstTickAtMs: base.ticks > 0 ? base.firstTickAtMs : nowMs,
@@ -1746,7 +1768,7 @@ function classifyMachineScopeDay(reasons, lowDayHandling) {
 // ---------------------------------------------------------------------------
 // HYK-255-night-rest-1 (한용 «1안» #20261220-1737 · 책임자 판정 2026-12-20 1920 §1~§5) -- «밤 정리 뒤 PC 가 잔 시간 = 쉬는 시간». 순수 함수들(I/O 0 · 시계 인자).
 //   쉼 = 세 증거가 «모두» 맞물린 공백 하나(= 마지막 회차 → 다음 첫 회차 사이)뿐이다:
-//     ⓐ 받는함 «밤 정리 끝» 표지(파일 이름 날짜 = 수정 날짜 · 같은 날 둘이면 늦은 것) -- 그 공백의 첫 절전 «전» 에 끝났을 것
+//     ⓐ 받는함 «밤 정리 끝» 표지(파일 이름 날짜 = 수정 날짜 · 같은 날 둘 이상이면 전부 남는다) -- 그 공백의 첫 절전 «전» 에 끝났을 것
 //     ⓑ 전원 기록의 절전 구간(절전 진입 → 깨어남) -- 하나 이상
 //     ⓒ 계수기 공백 가장자리 맞물림 -- 깨어 있던 토막(마지막 회차 → 첫 절전 · 깸 → 다음 절전 · 마지막 깸 → 다음 첫 회차)마다 ≤ 설정 분 값(합계가 아니다)
 //   하나라도 없으면 그 공백은 지금처럼 끊김. 쉼은 «공백 사유(관측 공백)» 와 «마지막 회차 컷 사유» 만 푼다 -- 정리 뒤 ㄴ 사건(사람 손) · 수집기 실패 · 배달 값은 그대로 센다(판정 1920 §3 · §4).
@@ -1790,17 +1812,15 @@ function wrapUpMarkerOf(entry) {
   return kstDayOf(atMs) === m[1] ? { day: m[1], atMs, name } : null;
 }
 
-// 받는함 파일 목록 [{name, mtimeMs}] -> 표지 [{day, atMs, name}](날마다 «늦은 것» 하나 · 시각 오름차순). 순수 함수.
+// 받는함 파일 목록 [{name, mtimeMs}] -> 표지 [{day, atMs, name}](유효 표지 «전부» · 시각 오름차순 · 같은 시각이면 입력 순서 · 중복 제거 없음). 순수 함수.
+// 같은 날 표지를 하나만 남기면 그날 밤 정리 표지가 같은 날 새벽 표지(자정 넘긴 정리)를 밀어내 새벽 잠이 끊김이 된다 -- 전부 남겨 잠마다 제 표지로 판정한다.
 export function pickWrapUpMarkers(entries) {
-  const latestByDay = new Map();
+  const markers = [];
   for (const entry of Array.isArray(entries) ? entries : []) {
     const marker = wrapUpMarkerOf(entry);
-    const kept = marker ? latestByDay.get(marker.day) : null;
-    if (marker && (!kept || marker.atMs > kept.atMs)) {
-      latestByDay.set(marker.day, marker);
-    }
+    if (marker) markers.push(marker);
   }
-  return [...latestByDay.values()].sort((a, b) => a.atMs - b.atMs);
+  return markers.sort((a, b) => a.atMs - b.atMs);
 }
 
 const XML_EVENT_RE = /<Event[\s>][\s\S]*?<\/Event>/g;

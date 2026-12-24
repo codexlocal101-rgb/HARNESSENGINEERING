@@ -435,6 +435,27 @@ test("getRoleProfile: PM resolves to claude/opus-family/high (added this round, 
   assert.equal(pm.effort, "high");
 });
 
+// HYK-153-model-5-6-1: the four worker-seat roles carry the 5.6 model ids,
+// and the family did not move (CODER/VERIFY = sonnet, REVIEW/PM = opus).
+// Expected values are literals on purpose -- this is the one cell that pins
+// the real registry's model strings (the family cells above only match a
+// regex). No clock, no env, no fs beyond the repo registry loader.
+test("getRoleProfile: registry roles are 5.6 and keep their family (CODER/VERIFY sonnet, REVIEW/PM opus)", () => {
+  const expected = {
+    CODER: "claude-sonnet-5-6",
+    REVIEW: "claude-opus-5-6",
+    VERIFY: "claude-sonnet-5-6",
+    PM: "claude-opus-5-6",
+  };
+  for (const [role, model] of Object.entries(expected)) {
+    const profile = getRoleProfile(role);
+    assert.ok(profile, `expected config.roles.${role} to exist`);
+    assert.equal(profile.model, model, `${role} model`);
+    assert.equal(profile.engine, "claude", `${role} engine`);
+    assert.equal(profile.effort, "high", `${role} effort`);
+  }
+});
+
 test("getEngineByRole: adding PM does not change CODER/REVIEW/VERIFY's resolved engine (live role resolution unchanged apart from PM)", () => {
   const byRole = getEngineByRole();
   assert.equal(byRole.CODER, "claude");
