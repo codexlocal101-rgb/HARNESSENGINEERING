@@ -420,20 +420,28 @@ handshake. The external anchor moves the authority off the agent's machine:
   request and push to `master` (GitHub-hosted runner). The agent cannot skip
   or fake this.
 - **`master` branch protection** requires a pull request, the `enforce` status
-  check passing, and (B1) at least one approving review, with `enforce_admins`
+  check passing, and (B1) at least one approving review (since 2026-12-24 see the delegated-merge note below), with `enforce_admins`
   on so even repo admins go through it. Direct pushes to `master` are rejected
   (`GH006 ... Changes must be made through a pull request`).
 - **Identity separation (B1):** the acting agent operates as a **Write-only**
   bot collaborator, so it cannot disable branch protection; the independent
-  approval comes from the repo owner (a human, outside the agent). This closes
+  approval comes from the repo owner (a human, outside the agent) (since 2026-12-24 see the delegated-merge note below). This closes
   the "agent holds an admin token and could just turn the protection off" gap.
 
 Landing anything on `master` is therefore: `branch → push (as the bot) → open
-PR → enforce CI green → human approval → merge`. Local hooks remain as fast
+PR → enforce CI green → human approval → merge` (since 2026-12-24 see the delegated-merge note below). Local hooks remain as fast
 feedback, but authority now lives server-side.
 
 Residual: fully removing the human from the loop would need a separate
 automated reviewer identity the acting agent does not control — deferred.
+
+병합은 책임자(사람이 위임한 감독 세션)가 검사 통과를 확인하고 실행한다. 사람에게는 작업 개시와 병합 때 보고한다. 2026-12-24 한용 확정.
+작업자 좌석과 ORCH 에는 병합 자격을 주지 않는다. 병합하는 책임자 세션도 AI 이므로 이 단계는 사람의 독립 승인이 아니라 위임된 검토다.
+사람에게 남는 것은 개시 보고와 병합 보고를 보고 멈추거나 되돌리라고 말할 권한이다.
+예외: 동시 실행 상한의 상한(`override_ceiling` 3)과 만료 상한(`override_max_hours` 12)을 바꾸는 PR 은 한용의 «예» 를 따로 받는다. 이 예외는 규약이고 기계가 막지 않는다.
+병합에 쓰는 GitHub 계정: 책임자 전용 계정 `1ttrara`. 승인 리뷰 요건은 2026-12-24 한용이 껐다. 관문은 CI 와 독립 검토와 책임자 확인이다.
+검사(CI 초록 · 독립 검토 · 같은 판본)는 그대로다.
+근거: HYK-521 · 통역 B-27.
 
 ## D — role-boundary guard (role-guard PreToolUse hook, HYK-86)
 
