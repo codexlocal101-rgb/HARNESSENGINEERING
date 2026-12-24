@@ -1,6 +1,6 @@
 // HYK-255-midgap-rest (책임자 판정 2026-12-23 1417 §2 · 2026-12-24 0817 · PM 설계 2026-12-23-255-중간공백쉼 (나) ~ (라) · (바) 조각 2) --
 // 하루 «중간» 의 관측 공백(자정을 넘겨 정리한 뒤의 새벽 잠)도 여는 · 꼬리 간격과 같은 쉼 판정에 넘긴다. 표지 창은 중간 공백만 전날 0시부터,
-// 표지 뒤 ~ 첫 절전 사이에 배달이나 20분 넘는 절전이 있으면 그 표지는 «다 씀».
+// 표지 뒤 배달(그 공백의 마지막 절전 시작까지)이나 20분 넘는 절전(첫 절전 시작까지)이 있으면 그 표지는 «다 씀».
 //
 // ⛔헛시험 금지: 프로덕션 export(computeMachineScope · judgeRestInterval · renderMachineScopeLine · rolloverDailyState · recordDailyTick · runPartialCountOnce)를 직접 구동한다.
 // 기대값은 이 파일 안에 손으로 적은 값이다(프로덕션 함수로 기대값을 만들지 않는다).
@@ -489,6 +489,151 @@ test("J19 겹치는 두 구간(시계가 거꾸로 간 날) -> 옛 규칙", () =
     }),
     ["관측 공백 2구간"],
   );
+});
+
+// ---- HYK-255-midgap-rest-3: «다 씀» 의 배달 조건은 그 공백의 «마지막» 절전 시작까지 본다 -----------------------------------
+// 짧은 절전(15초) 뒤 03:05 배달 뒤 긴 잠.
+const SHORT_THEN_LONG = [
+  sleep("2026-12-24 03:00:00", "2026-12-24 03:00:15"),
+  NIGHT_SLEEP,
+];
+const AFTER_SHORT = kst("2026-12-24 03:05:00");
+
+test("S1 짧은 절전 -> 배달 -> 긴 잠 = 끊김(marker-spent) · 같은 재료에서 배달만 빼면 쉼", () => {
+  const deliveries = [AFTER_SHORT];
+  assertBreak(
+    count({
+      lines: [PREV(), nightDay()],
+      sleeps: SHORT_THEN_LONG,
+      deliveries,
+    }),
+    ["관측 공백 1구간"],
+  );
+  assert.equal(
+    judge({ gap: NIGHT_MID, sleeps: SHORT_THEN_LONG, deliveries }).cause,
+    "marker-spent",
+  );
+  assertWorked(count({ lines: [PREV(), nightDay()], sleeps: SHORT_THEN_LONG }));
+  const quiet = judge({ gap: NIGHT_MID, sleeps: SHORT_THEN_LONG });
+  assert.equal(quiet.cause, "rest");
+  assert.deepEqual(quiet.awakeSegmentsMs, [89_752, 790_000, 1_193_668]);
+});
+
+test("S2 긴 잠 -> 배달 -> 다시 잠(같은 공백) = 끊김(marker-spent) · 배달만 빼면 쉼", () => {
+  const sleeps = [
+    NIGHT_SLEEP,
+    sleep("2026-12-24 08:05:00", "2026-12-24 08:10:00"),
+  ];
+  const deliveries = [kst("2026-12-24 08:00:00")];
+  assertBreak(count({ lines: [PREV(), nightDay()], sleeps, deliveries }), [
+    "관측 공백 1구간",
+  ]);
+  assert.equal(
+    judge({ gap: NIGHT_MID, sleeps, deliveries }).cause,
+    "marker-spent",
+  );
+  assertWorked(count({ lines: [PREV(), nightDay()], sleeps }));
+  const quiet = judge({ gap: NIGHT_MID, sleeps });
+  assert.equal(quiet.cause, "rest");
+  assert.deepEqual(quiet.awakeSegmentsMs, [894_752, 683_000, 210_668]);
+});
+
+test("S3 어젯밤 실물 + 깬 뒤 첫 회차 전 아침 배달(12-24 08:04:49) -> 쉼 = 일한 날", () => {
+  const deliveries = [kst("2026-12-24 08:04:49")];
+  assertWorked(count({ lines: [PREV(), nightDay()], deliveries }));
+  const verdict = judge({
+    gap: NIGHT_MID,
+    sleeps: [NIGHT_SLEEP],
+    deliveries,
+  });
+  assert.equal(verdict.cause, "rest");
+  assert.deepEqual(verdict.awakeSegmentsMs, [894_752, 1_193_668]);
+  // 공백 밖(다음 밤)의 절전은 배달 경계가 아니다 -- 증거 목록에는 지난 밤들이 함께 들어온다.
+  assertWorked(
+    count({
+      lines: [PREV(), nightDay()],
+      sleeps: [NIGHT_SLEEP, sleep("2026-12-24 23:59", "2026-12-25 06:50")],
+      deliveries,
+    }),
+  );
+});
+
+test("S4 12-16 -> 17 실물(첫 회차 14초 전 배달 08:58:16) -> 꼬리 · 여는 간격 둘 다 쉼", () => {
+  const lines = [
+    dayLine("2026-12-16", {
+      first: "00:13:30.303",
+      last: "20:13:30.927",
+      gaps: [1, 13_589_073],
+    }),
+    dayLine("2026-12-17", {
+      first: "08:58:30.648",
+      gaps: [1, 32_310_648],
+    }),
+  ];
+  const markers = [marker("2026-12-16 19:44:49.710")];
+  const sleeps = [sleep("2026-12-16 20:19:49.158", "2026-12-17 08:44:25.592")];
+  const run = (deliveries) =>
+    count({
+      lines,
+      markers,
+      sleeps,
+      deliveries,
+      fromDay: "2026-12-16",
+      nowMs: kst("2026-12-18 06:00"),
+      todayFirstMs: kst("2026-12-18 00:13:30"),
+    });
+  const morning = [kst("2026-12-17 08:58:16.187")];
+  const rested = run(morning);
+  assert.equal(rested.days, 2);
+  assert.equal(rested.lastBreak.day, "2026-12-15");
+  const verdict = core.judgeRestInterval({
+    fromMs: kst("2026-12-16 20:13:30.927"),
+    toMs: kst("2026-12-17 08:58:30.648"),
+    markers,
+    sleeps,
+    deliveries: morning,
+    maxAwakeMs: 20 * MIN,
+    markerFromMs: kst("2026-12-16 00:00"),
+  });
+  assert.equal(verdict.cause, "rest");
+  assert.deepEqual(verdict.awakeSegmentsMs, [378_231, 845_056]);
+  // 대조: 같은 줄에 «잠들기 전» 배달이 있으면 이 경로는 끊긴다(쉼이 빈 판정이 아니다).
+  const before = run([kst("2026-12-16 20:00")]);
+  assert.equal(before.days, 0);
+  assert.equal(before.lastBreak.day, "2026-12-17");
+});
+
+test("S5 경계: 배달 = 마지막 절전 시작 -> 다 씀 · 1ms 뒤 -> 쉼 · 배달 = 표지 시각 -> 안 씀", () => {
+  for (const [name, at, cause] of [
+    ["마지막 절전 시작", kst("2026-12-24 03:13:25"), "marker-spent"],
+    ["마지막 절전 시작 + 1ms", kst("2026-12-24 03:13:25") + 1, "rest"],
+    ["표지 시각", EVE_MARKER.atMs, "rest"],
+  ]) {
+    const deliveries = [at];
+    assert.equal(
+      judge({ gap: NIGHT_MID, sleeps: SHORT_THEN_LONG, deliveries }).cause,
+      cause,
+      name,
+    );
+    const scope = count({
+      lines: [PREV(), nightDay()],
+      sleeps: SHORT_THEN_LONG,
+      deliveries,
+    });
+    if (cause === "rest") assertWorked(scope);
+    else assertBreak(scope, ["관측 공백 1구간"]);
+  }
+});
+
+test("S6 한 공백의 잠 -> 깸 -> 잠(둘 다 20분 넘음 · 배달 0) -> 쉼", () => {
+  const sleeps = [
+    sleep("2026-12-24 03:13:25", "2026-12-24 05:00:00"),
+    sleep("2026-12-24 05:10:00", "2026-12-24 07:53:37"),
+  ];
+  assertWorked(count({ lines: [PREV(), nightDay()], sleeps }));
+  const verdict = judge({ gap: NIGHT_MID, sleeps });
+  assert.equal(verdict.cause, "rest");
+  assert.deepEqual(verdict.awakeSegmentsMs, [894_752, 600_000, 1_193_668]);
 });
 
 // ---- 보고 진입점 결선(프로덕션 runPartialCountOnce · 합성 설정 · 합성 배달 영수증 파일) ----------------------------------------

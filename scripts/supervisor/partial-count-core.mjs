@@ -1201,7 +1201,7 @@ function freshDailyState(day) {
     ticks: 0,
     gapCount: 0,
     gapTotalMs: 0,
-    // HYK-255-midgap-record-1 -- 그날 «중간» 관측 공백 구간 [시작, 끝] 목록(회차 순서 · 상한 24). 기록만 한다 -- 계수 판정은 읽지 않는다.
+    // HYK-255-midgap-record-1 -- 그날 «중간» 관측 공백 구간 [시작, 끝] 목록(회차 순서 · 상한 24). 기록은 여기서 · 쉼 판정은 마감 줄을 dayGapIntervals 가 읽는다.
     //   여는 간격(그날 첫 회차) · 꼬리 간격(마감 때)은 넣지 않는다(이웃 줄에서 잰다). 상한을 넘기거나 옛 상태에서 이어진 날은 키를 버린다(= 그날 재료 없음).
     midGaps: [],
     lnConfirmed: null,
@@ -1524,7 +1524,7 @@ export function recordDailyTick({ state, nowMs, tick, concurrentActive }) {
   delete carried.githubHumanActions;
   delete carried[GITHUB_GAP_KEY];
   delete carried.githubHumanActionsMissed;
-  // HYK-255-midgap-record-1 -- 중간 공백 구간 기록(기록만 · 계수 판정 무변 · 고르는 곳 = nextMidGapsColumn). 앞 칸은 버리고 이번 칸으로 덮는다 -- 목록을 이을 수 없으면 그날 키가 없다.
+  // HYK-255-midgap-record-1 -- 중간 공백 구간 기록(기록은 여기서 · 판정은 dayGapIntervals 가 읽는다 · 고르는 곳 = nextMidGapsColumn). 앞 칸은 버리고 이번 칸으로 덮는다 -- 목록을 이을 수 없으면 그날 키가 없다.
   delete carried.midGaps;
   const next = {
     ...carried,
@@ -1780,7 +1780,7 @@ function classifyMachineScopeDay(reasons, lowDayHandling) {
 // HYK-255-night-rest-1 (한용 «1안» #20261220-1737 · 책임자 판정 2026-12-20 1920 §1~§5) -- «밤 정리 뒤 PC 가 잔 시간 = 쉬는 시간». 순수 함수들(I/O 0 · 시계 인자).
 //   쉼 = 세 증거가 «모두» 맞물린 공백 하나(= 마지막 회차 → 다음 첫 회차 사이)뿐이다:
 //     ⓐ 받는함 «밤 정리 끝» 표지(파일 이름 날짜 = 수정 날짜 · 같은 날 둘 이상이면 전부 남는다) -- 그 공백의 첫 절전 «전» 에 끝났고, «다 쓰지» 않았을 것
-//        (다 씀 = 표지 뒤 ~ 첫 절전 사이에 배달이 있거나 20분 넘는 절전이 있었다). 표지 창 = 공백 시작 날 0시부터 · 하루 «중간» 공백만 전날 0시부터.
+//        (다 씀 = 표지 뒤 ~ 그 공백의 마지막 절전 시작 사이에 배달이 있거나, 표지 뒤 ~ 첫 절전 시작 사이에 20분 넘는 절전이 있었다). 표지 창 = 공백 시작 날 0시부터 · 하루 «중간» 공백만 전날 0시부터.
 //     ⓑ 전원 기록의 절전 구간(절전 진입 → 깨어남) -- 하나 이상
 //     ⓒ 계수기 공백 가장자리 맞물림 -- 깨어 있던 토막(마지막 회차 → 첫 절전 · 깸 → 다음 절전 · 마지막 깸 → 다음 첫 회차)마다 ≤ 설정 분 값(합계가 아니다)
 //   하나라도 없으면 그 공백은 지금처럼 끊김. 쉼은 «공백 사유(관측 공백)» 와 «마지막 회차 컷 사유» 만 푼다 -- 정리 뒤 ㄴ 사건(사람 손) · 수집기 실패 · 배달 값은 그대로 센다(판정 1920 §3 · §4).
@@ -1935,9 +1935,16 @@ function restVerdict(rest, cause, extra = {}) {
   return { rest, cause, ...extra };
 }
 
-// 표지 «다 씀» -- (표지, 첫 절전] 사이에 배달이 있거나, 그 사이에 20분 넘는 절전이 이미 있었다(그 표지의 밤은 지나갔다).
-function markerSpent({ atMs, firstSleepStartMs, sleeps, deliveries }) {
-  const delivered = deliveries.some((d) => d > atMs && d <= firstSleepStartMs);
+// 표지 «다 씀» -- (표지, 그 공백의 «마지막» 절전 시작] 사이에 배달이 있거나(배달 뒤에 다시 잔 것 · 마지막으로 깬 뒤 배달은 안 센다),
+// (표지, «첫» 절전 시작] 사이에 20분 넘는 절전이 이미 있었다(그 표지의 밤은 지나갔다 · 마지막까지 넓히면 잠 → 깸 → 잠인 밤이 끊긴다).
+function markerSpent({
+  atMs,
+  firstSleepStartMs,
+  lastSleepStartMs,
+  sleeps,
+  deliveries,
+}) {
+  const delivered = deliveries.some((d) => d > atMs && d <= lastSleepStartMs);
   return (
     delivered ||
     (Array.isArray(sleeps) ? sleeps : []).some(
@@ -1950,10 +1957,12 @@ function markerSpent({ atMs, firstSleepStartMs, sleeps, deliveries }) {
 }
 
 // 표지 ⓐ -- markerFromMs(표지 창 시작) ~ 첫 절전 시작 사이에 끝났고 «다 쓰지» 않은 표지가 있어야 한다(정리 «전» 절전 = 쉼 아님 · 며칠 전 표지로 오늘 잠을 쉼으로 세지 않는다).
+// «다 씀» 의 배달 경계만 그 공백의 마지막 절전 시작이다(markerSpent).
 function markerCauseOf({
   markers,
   markerFromMs,
   firstSleepStartMs,
+  lastSleepStartMs,
   sleeps,
   deliveries,
 }) {
@@ -1968,6 +1977,7 @@ function markerCauseOf({
       !markerSpent({
         atMs: m.atMs,
         firstSleepStartMs,
+        lastSleepStartMs,
         sleeps,
         deliveries,
       }),
@@ -2000,6 +2010,7 @@ export function judgeRestInterval({
     markers,
     markerFromMs: markerFromMs ?? kstDayStartMs(kstDayOf(fromMs)),
     firstSleepStartMs: inside[0].startMs,
+    lastSleepStartMs: inside[inside.length - 1].startMs,
     sleeps,
     deliveries,
   });
@@ -2332,7 +2343,7 @@ export function computeMachineScope({
   // 기본 = break(건너뜀 이전 동작 · 모르면 보수 쪽). 보고 결선은 설정 값을 넘긴다(설정을 못 읽으면 이 함수까지 오지 않는다 = UNKNOWN).
   lowDayHandling = LOW_DAY_HANDLING.BREAK,
   lowDayHandlingChangedOn = null,
-  // HYK-255-night-rest-1 -- 쉼 입력(없으면 null = 옛 판과 같다). {fromDay, maxAwakeMinutes, evidence: {markers, sleeps, unreadable}, today}.
+  // HYK-255-night-rest-1 -- 쉼 입력(없으면 null = 옛 판과 같다). {fromDay, maxAwakeMinutes, evidence: {markers, sleeps, deliveries, unreadable}, today}.
   rest = null,
 }) {
   const byDay = groupDailyLinesByDay(lines);
