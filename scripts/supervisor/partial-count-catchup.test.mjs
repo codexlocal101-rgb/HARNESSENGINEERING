@@ -203,6 +203,12 @@ const ev = (kind, atMs) => ({ kind, atMs, id: (seq += 1) });
 // ---- 한 회차씩 돌리는 시뮬레이터(감시 단계 결선과 같은 순서: 마감 → 보고 → 기록) -------------------------------------------------------
 let sharedRoot = null;
 const quietRoot = () => (sharedRoot ??= tmpDir("nc-catchup-run-"));
+// 배달 0건 = 빈 합성 영수증 파일(파일 없음은 «배달 모름» 이라 쉼 판정이 안 된다).
+const emptyReceipts = (root) => {
+  const file = path.join(root, "none.jsonl");
+  fs.writeFileSync(file, "", "utf8");
+  return file;
+};
 
 async function simulate({
   world,
@@ -229,7 +235,7 @@ async function simulate({
     const result = await report.runPartialCountOnce({
       now: t,
       repoRoot: repo.dir,
-      dispatchReceiptsPath: path.join(root, "none.jsonl"),
+      dispatchReceiptsPath: emptyReceipts(root),
       watchLogPath: path.join(root, "watch.log"),
       extraRepoRoots: [],
       archiveRoot: path.join(root, "archive-missing"),
@@ -289,6 +295,7 @@ const SLEEP_EVIDENCE = {
   markers: [{ day: D, atMs: kst(D, "21:10:00"), name: "marker-d" }],
   sleeps: [{ startMs: kst(D, "22:05:00"), endMs: kst(D2, "03:55:00") }],
   unreadable: [],
+  deliveries: [],
 };
 // 잔 동안(12-19) 사람 손 사건 셋 -- 목록마다 하나. + 잠들기 전(R 앞) 사건 하나(그날 범위 밖이라 깬 날 칸에 안 든다).
 const SLEEP_WORLD = () => [
@@ -883,7 +890,7 @@ test("C9 앞 줄이 없으면(F3 · 일별 줄 못 읽음) 따라잡지 않는�
     const result = await report.runPartialCountOnce({
       now: t,
       repoRoot: repoOf().dir,
-      dispatchReceiptsPath: path.join(quietRoot(), "none.jsonl"),
+      dispatchReceiptsPath: emptyReceipts(quietRoot()),
       watchLogPath: path.join(quietRoot(), "watch.log"),
       extraRepoRoots: [],
       archiveRoot: path.join(quietRoot(), "archive-missing"),
@@ -1089,7 +1096,7 @@ test("결선 종단: 실제 감시 단계가 깬 첫 회차를 따라잡는다 -
     now: W1,
     options: {
       repoRoot: repoOf().dir,
-      dispatchReceiptsPath: path.join(quietRoot(), "none.jsonl"),
+      dispatchReceiptsPath: emptyReceipts(quietRoot()),
       watchLogPath: path.join(quietRoot(), "watch.log"),
       extraRepoRoots: [],
       archiveRoot: path.join(quietRoot(), "archive-missing"),
