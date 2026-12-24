@@ -216,6 +216,8 @@ export function collectDeliveredRounds({
   let count = 0;
   let parseFailures = 0;
   const labels = new Set();
+  // 창과 무관한 배달 시각 전부(쉼 판정의 «표지 다 씀» 재료).
+  const deliveredAtMs = [];
   for (const line of text.split(/\r?\n/)) {
     if (!line.trim()) continue;
     let row;
@@ -230,6 +232,7 @@ export function collectDeliveredRounds({
       parseFailures += 1;
       continue;
     }
+    deliveredAtMs.push(tsMs);
     if (tsMs >= windowStartMs && tsMs <= windowEndMs) {
       count += 1;
       if (typeof row.harness_task_label === "string") {
@@ -239,10 +242,24 @@ export function collectDeliveredRounds({
   }
   return {
     delivered: { known: true, count },
+    deliveredAtMs,
     labels,
     parseFailures,
     collectorDetail: null,
   };
+}
+
+// 배달 수집 결과 -> 쉼 증거의 배달 시각. 파일을 못 읽었거나 깨진 줄 · 시각 칸 없는 줄이 하나라도 있으면 null + 사유(«배달 0» 으로 접지 않는다).
+function restDeliveriesOf(deliveredResult) {
+  if (!Array.isArray(deliveredResult?.deliveredAtMs)) {
+    return { deliveries: null, reason: "배달 영수증 읽기 실패" };
+  }
+  return deliveredResult.parseFailures > 0
+    ? {
+        deliveries: null,
+        reason: `배달 영수증 깨진 줄 ${deliveredResult.parseFailures}건`,
+      }
+    : { deliveries: deliveredResult.deliveredAtMs, reason: null };
 }
 
 // ---------------------------------------------------------------------------
@@ -1899,6 +1916,7 @@ async function resolveRestInput({
   nowMs,
   windowHours,
   rangeStartMs,
+  deliveredResult,
 }) {
   if (!rest) return null;
   const base = { fromDay: rest.fromDay, maxAwakeMinutes: rest.maxAwakeMinutes };
@@ -1925,9 +1943,17 @@ async function resolveRestInput({
       `쉼 입력 수집 예외(${oneLineReason(err?.message ?? err)})`,
     );
   }
+  const { deliveries, reason } = restDeliveriesOf(deliveredResult);
   return {
     ...base,
-    evidence,
+    evidence: {
+      ...evidence,
+      deliveries,
+      unreadable: [
+        ...(Array.isArray(evidence?.unreadable) ? evidence.unreadable : []),
+        ...(reason ? [reason] : []),
+      ],
+    },
     // HYK-519-window-catchup-1 -- 회차 0 의 창 시작 = 이번 회차가 따라잡은 그날 범위 시작 R(따라잡기 없으면 지금 - 창 = 옛 값).
     today: restTodayBoundary({
       state: restSource.today,
@@ -1948,6 +1974,7 @@ async function resolveMachineScope({
   restSource,
   windowHours = DEFAULT_WINDOW_HOURS,
   rangeStartMs,
+  deliveredResult,
 }) {
   if (dailyLines === undefined) return {};
   const config = await readMachineScopeConfig({ git, machineScopePath });
@@ -1984,6 +2011,7 @@ async function resolveMachineScope({
       nowMs,
       windowHours,
       rangeStartMs,
+      deliveredResult,
     }),
   });
   const machineScopeLine = renderMachineScopeLine(scope);
@@ -4817,9 +4845,10 @@ export async function runPartialCountOnce(options = {}) {
     // HYK-255-g3-record-1 -- ㄱ-3 기록 결과는 보조 묶음(aux)에 실어 조립으로 넘긴다(opt-in 아니면 null).
     aux: withGateExtras(aux, inputs, options.gate3RecordStatus),
     confirmedZeroStreakLine: options.confirmedZeroStreakLine,
-    machineScope: await resolveMachineScope(
-      machineScopeArgs({ options, git, machineScopePath, now, windowHours }),
-    ),
+    machineScope: await resolveMachineScope({
+      ...machineScopeArgs({ options, git, machineScopePath, now, windowHours }),
+      deliveredResult: inputs.deliveredResult,
+    }),
   });
 }
 
