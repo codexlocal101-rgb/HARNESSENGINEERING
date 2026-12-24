@@ -1,5 +1,6 @@
 {
   "schema_version": "approver-allowlist/v1",
   "repo": "hykim82/HARNESSENGINEERING",
+  "delegates": [{ "login": "1ttrara", "id": 373003961 }],
   "approvers": [{ "login": "hykim82", "id": 286230306 }]
 }

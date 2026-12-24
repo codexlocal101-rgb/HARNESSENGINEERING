@@ -9,10 +9,18 @@ import {
 } from "./selfcheck-inventory.mjs";
 import { runSmokeSuite } from "./selfcheck-smoke.mjs";
 import { buildReport, writeReport } from "./selfcheck-report.mjs";
+import {
+  UNKNOWN_MERGE_ACCOUNT_ROW,
+  kstDayOf,
+  parseDailyLines,
+  parseKstTimestampMs,
+} from "../supervisor/partial-count-core.mjs";
 
 function repoRoot() {
   try {
-    return execSync("git rev-parse --show-toplevel", { encoding: "utf8" }).trim();
+    return execSync("git rev-parse --show-toplevel", {
+      encoding: "utf8",
+    }).trim();
   } catch {
     return process.cwd();
   }
@@ -20,7 +28,10 @@ function repoRoot() {
 
 function repoHead(root) {
   try {
-    return execSync("git rev-parse --short HEAD", { cwd: root, encoding: "utf8" }).trim();
+    return execSync("git rev-parse --short HEAD", {
+      cwd: root,
+      encoding: "utf8",
+    }).trim();
   } catch {
     return "(unresolvable -- unborn repo or git error)";
   }
@@ -39,11 +50,17 @@ export function loadSettingsByLocation(manifest, roots) {
   const settingsByLocation = {};
   for (const entry of manifest.checks) {
     for (const target of entry.install_targets ?? []) {
-      if (target.kind !== "claude-settings" || settingsByLocation[target.location] !== undefined) continue;
+      if (
+        target.kind !== "claude-settings" ||
+        settingsByLocation[target.location] !== undefined
+      )
+        continue;
       const resolved = resolvePlaceholderPath(target.path, roots);
       if (resolved && existsSync(resolved)) {
         try {
-          settingsByLocation[target.location] = JSON.parse(readFileSync(resolved, "utf8"));
+          settingsByLocation[target.location] = JSON.parse(
+            readFileSync(resolved, "utf8"),
+          );
         } catch {
           settingsByLocation[target.location] = null;
         }
@@ -66,22 +83,128 @@ export function buildLimitations({ inventoryResults, smokeCases }) {
     "로컬 훅 제거·설정 변조(Stop hook wiring 삭제, HARNESS_ROLE unset, 스크립트 직접 수정)는 이 러너 스스로 막지 못한다 -- 매 실행이 다시 확인할 뿐, 이전 실행 이후의 변조를 감지하는 상시 감시가 아니다.",
   ];
   for (const r of inventoryResults) {
-    if (r.status === "UNJUDGABLE") limitations.push(`UNJUDGABLE: ${r.id} -- ${r.evidence.join("; ")}`);
+    if (r.status === "UNJUDGABLE")
+      limitations.push(`UNJUDGABLE: ${r.id} -- ${r.evidence.join("; ")}`);
   }
   const failedSmoke = smokeCases.filter((c) => !c.pass);
-  for (const c of failedSmoke) limitations.push(`스모크 실패: ${c.id}:${c.variant} -- 기대와 실측 불일치`);
+  for (const c of failedSmoke)
+    limitations.push(`스모크 실패: ${c.id}:${c.variant} -- 기대와 실측 불일치`);
   return limitations;
 }
 
-export function buildReceipts({ manifestPath, manifestText, smokeZeroDiff, canaryDir }) {
-  const receipts = [`static manifest: ${manifestPath} (sha256=${sha256Hex(manifestText).slice(0, 16)}...)`];
-  receipts.push(`fixture smoke: OS temp only, 원본 repo diff-0=${smokeZeroDiff} (실행 전후 'git status --short' 대조)`);
+export function buildReceipts({
+  manifestPath,
+  manifestText,
+  smokeZeroDiff,
+  canaryDir,
+}) {
+  const receipts = [
+    `static manifest: ${manifestPath} (sha256=${sha256Hex(manifestText).slice(0, 16)}...)`,
+  ];
+  receipts.push(
+    `fixture smoke: OS temp only, 원본 repo diff-0=${smokeZeroDiff} (실행 전후 'git status --short' 대조)`,
+  );
   receipts.push(
     canaryDir
       ? `Claude canary receipt dir: ${canaryDir}`
       : `Claude canary receipt dir: (제공되지 않음 -- 이번 실행은 canary 없이 UNJUDGABLE로 남는 Claude 전용 항목이 있음)`,
   );
   return receipts;
+}
+
+// HYK-521 -- «모르는 계정 병합» 행. 관제실 watch 파일 둘을 «읽기만» 한다(보고서의 진단 행 · 최근 7일 일별 줄).
+const UNKNOWN_MERGE_CHECK = {
+  id: "unknown-merge-account",
+  substrate: "controlroom-watch",
+  owner: "ORCH",
+  expected_good: "모르는 계정 병합 0 · 최근 7일 일별 줄에 끊김 이름 0",
+};
+const MERGE_REPORT_MAX_AGE_MS = 2 * 60 * 60 * 1000;
+const MERGE_DAILY_LOOKBACK_MS = 7 * 24 * 60 * 60 * 1000;
+const MERGE_ROW_RE = new RegExp(
+  `(?:: | · )${UNKNOWN_MERGE_ACCOUNT_ROW} (OK|FAIL)(?=\\(| · |$)`,
+  "g",
+);
+
+function readOrNull(readFn, path) {
+  try {
+    return readFn(path, "utf8");
+  } catch {
+    return null;
+  }
+}
+
+// 보고서 -> {red: 빨강 까닭, unknown: 판정 못 하는 까닭}.
+function judgeMergeReport(text, now) {
+  if (text === null) return { red: [], unknown: ["보고서를 못 읽음"] };
+  const generated = /^생성 시각: (.+ KST)\r?$/m.exec(text)?.[1];
+  const line =
+    text.split(/\r?\n/).find((l) => l.startsWith("- 수집 성공/실패:")) ?? "";
+  const rows = [...line.matchAll(MERGE_ROW_RE)];
+  const red = rows
+    .filter((m) => m[1] === "FAIL")
+    .map(
+      (m) =>
+        `보고서(생성 ${generated ?? "시각 미상"}) ${/^[^)]*\)?/.exec(line.slice(m.index).replace(/^(?:: | · )/, ""))[0]}`,
+    );
+  const unknown = [];
+  if (rows.length === 0)
+    unknown.push(`보고서에 «${UNKNOWN_MERGE_ACCOUNT_ROW}» 행이 없음`);
+  const generatedMs = parseKstTimestampMs(generated);
+  if (!Number.isFinite(generatedMs)) unknown.push("보고서 생성 시각을 못 읽음");
+  else if (now - generatedMs > MERGE_REPORT_MAX_AGE_MS)
+    unknown.push(`보고서가 2시간 넘게 낡음(생성 ${generated})`);
+  return { red, unknown };
+}
+
+function judgeMergeDaily(text, now) {
+  if (text === null) return { red: [], unknown: ["일별 파일을 못 읽음"] };
+  const { lines, malformed } = parseDailyLines(text);
+  const fromDay = kstDayOf(now - MERGE_DAILY_LOOKBACK_MS);
+  const red = lines
+    .filter(
+      (l) =>
+        String(l.day) >= fromDay &&
+        Array.isArray(l.collectorFails) &&
+        l.collectorFails.includes(UNKNOWN_MERGE_ACCOUNT_ROW),
+    )
+    .map((l) => `일별 ${l.day} 끊김 사유에 «${UNKNOWN_MERGE_ACCOUNT_ROW}»`);
+  return {
+    red,
+    unknown: malformed > 0 ? [`일별 파일 깨진 줄 ${malformed}개`] : [],
+  };
+}
+
+export function judgeUnknownMergeAccount({
+  controlRoomPath,
+  now,
+  readFn = readFileSync,
+}) {
+  const report = judgeMergeReport(
+    readOrNull(
+      readFn,
+      join(controlRoomPath, "watch", "partial-count-report.md"),
+    ),
+    now,
+  );
+  const daily = judgeMergeDaily(
+    readOrNull(
+      readFn,
+      join(controlRoomPath, "watch", "partial-count-daily.jsonl"),
+    ),
+    now,
+  );
+  const red = [...report.red, ...daily.red];
+  const unknown = [...report.unknown, ...daily.unknown];
+  const { id } = UNKNOWN_MERGE_CHECK;
+  if (red.length > 0) return { id, status: "DRIFT", evidence: red };
+  if (unknown.length > 0)
+    return { id, status: "UNJUDGABLE", evidence: unknown };
+  return {
+    id,
+    status: "ALIVE",
+    evidence: ["보고서 행 OK · 최근 7일 일별 줄에 이름 0"],
+  };
 }
 
 export function runSelfcheck({
@@ -98,7 +221,11 @@ export function runSelfcheck({
   const manifest = JSON.parse(manifestText);
   const manifestById = buildManifestById(manifest);
 
-  const roots = { REPO: root, CONTROL_ROOM: controlRoomPath, USER_HOME: userHome };
+  const roots = {
+    REPO: root,
+    CONTROL_ROOM: controlRoomPath,
+    USER_HOME: userHome,
+  };
   const settingsByLocation = loadSettingsByLocation(manifest, roots);
   const testFiles = discoverCheckTestFiles(join(root, "scripts", "check"));
 
@@ -112,10 +239,22 @@ export function runSelfcheck({
     testFiles,
   });
 
-  const { cases: smokeCases, zeroDiff: smokeZeroDiff } = runSmokeSuite({ repoRoot: root });
+  const mergeRow = judgeUnknownMergeAccount({ controlRoomPath, now });
+  inventoryResults.push(mergeRow);
+  summary[mergeRow.status] += 1;
+  manifestById[mergeRow.id] = UNKNOWN_MERGE_CHECK;
+
+  const { cases: smokeCases, zeroDiff: smokeZeroDiff } = runSmokeSuite({
+    repoRoot: root,
+  });
 
   const limitations = buildLimitations({ inventoryResults, smokeCases });
-  const receipts = buildReceipts({ manifestPath, manifestText, smokeZeroDiff, canaryDir });
+  const receipts = buildReceipts({
+    manifestPath,
+    manifestText,
+    smokeZeroDiff,
+    canaryDir,
+  });
 
   const capturedAtIso = new Date(now).toISOString();
   const nextDueMs = now + 8 * 24 * 60 * 60 * 1000;
@@ -136,12 +275,15 @@ export function runSelfcheck({
   return { summary, inventoryResults, smokeCases, smokeZeroDiff, text };
 }
 
-const invokedDirectly = process.argv[1] && process.argv[1].replace(/\\/g, "/").endsWith("scripts/check/selfcheck.mjs");
+const invokedDirectly =
+  process.argv[1] &&
+  process.argv[1].replace(/\\/g, "/").endsWith("scripts/check/selfcheck.mjs");
 if (invokedDirectly) {
   const args = process.argv.slice(2);
   let manifestPathArg;
   let canaryDir = process.env.HARNESS_CANARY_DIR;
-  let controlRoomPath = process.env.HARNESS_CONTROL_ROOM_PATH || "D:/문서관리/하네스-관제실";
+  let controlRoomPath =
+    process.env.HARNESS_CONTROL_ROOM_PATH || "D:/문서관리/하네스-관제실";
   let outputPath;
   let taskId = "adhoc";
   for (let i = 0; i < args.length; i++) {
@@ -152,12 +294,20 @@ if (invokedDirectly) {
     else if (args[i] === "--task-id") taskId = args[++i];
   }
   const root = repoRoot();
-  const manifestPath = manifestPathArg || join(root, "scripts", "check", "enforcement-inventory.json");
+  const manifestPath =
+    manifestPathArg ||
+    join(root, "scripts", "check", "enforcement-inventory.json");
   outputPath = outputPath || join(root, ".harness", "selfcheck-report.md");
 
   let result;
   try {
-    result = runSelfcheck({ repoRoot: root, manifestPath, controlRoomPath, canaryDir, taskId });
+    result = runSelfcheck({
+      repoRoot: root,
+      manifestPath,
+      controlRoomPath,
+      canaryDir,
+      taskId,
+    });
   } catch (err) {
     console.error(`selfcheck: internal error (${err.message})`);
     process.exit(1);
@@ -166,12 +316,16 @@ if (invokedDirectly) {
   try {
     writeReport(outputPath, result.text);
   } catch (err) {
-    console.error(`selfcheck: could not write report to '${outputPath}' (${err.message})`);
+    console.error(
+      `selfcheck: could not write report to '${outputPath}' (${err.message})`,
+    );
     process.exit(1);
   }
 
   console.log(`selfcheck: report written to ${outputPath}`);
-  console.log(`selfcheck: inventory summary = ${JSON.stringify(result.summary)}`);
+  console.log(
+    `selfcheck: inventory summary = ${JSON.stringify(result.summary)}`,
+  );
   console.log(
     `selfcheck: smoke = ${result.smokeCases.length} case(s), ${result.smokeCases.filter((c) => !c.pass).length} failed, repo diff-0=${result.smokeZeroDiff}`,
   );
