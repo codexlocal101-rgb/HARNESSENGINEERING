@@ -18,9 +18,11 @@
 // WHAT AN ANNOTATION MAY CARRY: a test file path, a test name, counts and --
 // since HYK-459-ci-fail-msg-1 -- the FIRST LINE of the failure's assertion
 // message (at most MAX_MESSAGE_LEN characters), nothing else. Names and the
-// message are scrubbed by the same rules (VAR=value, token shapes, long opaque
-// strings, and the values of sensitive-named process env vars) because both
-// are free text. The rest of the error body and stack traces are never printed.
+// message are free text, so both are scrubbed (VAR=value, token shapes, long
+// opaque strings, and the values of sensitive-named process env vars). The
+// message, being a runtime value, also gets MESSAGE_SHAPES: keyword-first and
+// quoted-key assignments and long base64. Names do not. The rest of the error
+// body and stack traces are never printed.
 // WHY the message: a red cell's cause (e.g. the `exit= stderr=` line a seat
 // test builds) otherwise sits only in a step log that needs a login, while
 // annotations are readable anonymously (owner ruling 2026-12-23 0917 section 3).
@@ -81,6 +83,54 @@ const SECRET_SHAPES = [
 // words and paths (they carry `/`, `-`, `.`) are not touched
 const OPAQUE_RUN_RE = /[A-Za-z0-9]{32,}/g;
 
+// HYK-459-ci-fail-msg-2: applied to the assertion MESSAGE only; names keep the
+// lists above, byte for byte. Only the value is masked, so the key stays and the
+// causes around it (exit=, paths, numbers) survive.
+// A keyword anywhere in a name (also first), an optional closing quote of the
+// key, then `:` or `=`. The lookbehind scans each name run once, so a word full
+// of keywords does not go quadratic.
+const MESSAGE_KEY = String.raw`((?<![\w-])(?=[\w-]*?(?:TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|API[-_]?KEY|PRIVATE[-_]?KEY|ACCESS[-_]?KEY))[\w-]+(?:\\*["'\x60])?\s*[:=]+\s*)`;
+// Quoted values. Groups: 2/3 open/close of a backslash-escaped quote; 4 a
+// closed quote; 5 a quote that never closes, taken to the end of the line. A
+// quote closes only before the end, a space or a delimiter: glued to anything
+// else, the older shapes would have eaten that text too.
+const MESSAGE_CLOSED = String.raw`(?=$|[\s,;.)\]}])`;
+const MESSAGE_QUOTED_RE = new RegExp(
+  MESSAGE_KEY +
+    String.raw`(?:(\\+["'\x60])[\s\S]*?(?:(?<!\\)(\2)${MESSAGE_CLOSED}|$)|(["'\x60])(?:\\[\s\S]|(?!\4)[^\\])*\4${MESSAGE_CLOSED}|(["'\x60])(?=\S)[\s\S]*)`,
+  "gi",
+);
+const MESSAGE_BARE_RE = new RegExp(
+  MESSAGE_KEY + String.raw`(?!\\*["'\x60])\S+`,
+  "gi",
+);
+// base64 is told apart from a path by `+` or a trailing `=`; `/` alone is not
+const MESSAGE_BASE64_RE =
+  /(?<![A-Za-z0-9+/])[A-Za-z0-9+/]+={0,2}(?![A-Za-z0-9+/=])/g;
+// `before` runs ahead of SECRET_SHAPES (those stop at a space and would eat the
+// key of a quoted value, leaving its second word). `after` runs behind them, so
+// it can only hide more than they did, never take away what they recognise.
+const MESSAGE_SHAPES = {
+  before: [
+    [
+      MESSAGE_QUOTED_RE,
+      (_m, key, escOpen, escClose, quote, openQuote) => {
+        if (escOpen) return `${key}${escOpen}${FILTERED}${escClose ?? ""}`;
+        if (quote) return `${key}${quote}${FILTERED}${quote}`;
+        return `${key}${openQuote}${FILTERED}`;
+      },
+    ],
+  ],
+  after: [
+    [MESSAGE_BARE_RE, `$1${FILTERED}`],
+    [
+      MESSAGE_BASE64_RE,
+      (run) => (run.length >= 40 && /\+|=$/.test(run) ? FILTERED : run),
+    ],
+  ],
+};
+const NO_EXTRA_SHAPES = { before: [], after: [] };
+
 function scrubEnvValues(text, env) {
   let out = text;
   for (const [key, value] of Object.entries(env ?? {})) {
@@ -91,13 +141,15 @@ function scrubEnvValues(text, env) {
   return out;
 }
 
-function scrubText(raw, env, maxLen) {
+function scrubText(raw, env, maxLen, extra = NO_EXTRA_SHAPES) {
   let s = String(raw ?? "")
     .replace(ANSI_RE, "")
     .replace(CONTROL_RE, "")
     .replace(/\t/g, " ");
   s = scrubEnvValues(s, env);
+  for (const [re, replace] of extra.before) s = s.replace(re, replace);
   for (const re of SECRET_SHAPES) s = s.replace(re, FILTERED);
+  for (const [re, replace] of extra.after) s = s.replace(re, replace);
   s = s.replace(OPAQUE_RUN_RE, (run) =>
     /[0-9]/.test(run) && /[A-Za-z]/.test(run) ? FILTERED : run,
   );
@@ -111,10 +163,10 @@ export function scrubName(raw, env = {}) {
   return scrubText(raw, env, MAX_NAME_LEN);
 }
 
-// Same scrub as scrubName, own cap. The scrub runs BEFORE the cut, so a secret
-// that straddles the cut is already gone.
+// The name scrub plus MESSAGE_SHAPES, own cap. The scrub runs BEFORE the cut,
+// so a secret that straddles the cut is already gone.
 export function scrubMessage(raw, env = {}) {
-  return scrubText(raw, env, MAX_MESSAGE_LEN);
+  return scrubText(raw, env, MAX_MESSAGE_LEN, MESSAGE_SHAPES);
 }
 
 // GitHub workflow-command escaping (actions/toolkit command.ts rules).

@@ -478,7 +478,8 @@ test("긴 이름은 잘라서 한 줄 길이를 묶는다 · 제어 문자는 �
 // ---------------------------------------------------------------------------
 // A failing test's annotation line ends with " -- <first message line>" (the
 // first non-empty line of the spec error block / the TAP YAML `error:` value),
-// scrubbed with the name rules and capped at MAX_MESSAGE_LEN characters.
+// scrubbed with the name rules (plus MESSAGE_SHAPES, see the msg-2 cells below)
+// and capped at MAX_MESSAGE_LEN characters.
 // Expected values below are written by hand; none is built by production code.
 const MSG_SEP = " -- ";
 const MSG_447 =
@@ -797,6 +798,270 @@ test("메시지 ⑹ 개수 · 종료 코드 무변: 메시지가 달린 실패 1
     );
     assert.equal(res.stderr, "");
   });
+});
+
+// ---------------------------------------------------------------------------
+// HYK-459-ci-fail-msg-2: the message has a stronger rule list than the names
+// ---------------------------------------------------------------------------
+// Keywords and fake secrets are glued at run time so no secret-shaped literal
+// sits in this file. Every expected string is written by hand.
+const KW_TOKEN = "TOK" + "EN";
+const KW_token = "tok" + "en";
+const KW_API_KEY = "API_" + "KEY";
+const KW_PASS = "PASS" + "WORD";
+const KW_Pass = "Pass" + "word";
+const KW_pass = "pass" + "word";
+const FAKE = "s3cr" + "et-V1";
+const FAKE_A = "alpha" + "-v2";
+const FAKE_B = "bravo" + "-v3";
+const HEX40 = "9f2c71ab".repeat(5);
+const HEX64 = "9f2c71ab".repeat(8);
+// every run between `+` / `/` is under 32 characters, so only a base64 rule
+// can see these as one value
+const B64_PARTS = [
+  "AbC1dEf2GhI3",
+  "jKl4MnO5pQr6",
+  "StU7vWx8YzA9",
+  "bCd0EfG1hIj2",
+];
+const B64_PLUS = B64_PARTS.join("+");
+const B64_PAD = `${B64_PARTS.slice(0, 3).join("/")}==`;
+
+// [cell, input, expected scrubMessage output, strings that must be gone]
+const HIDE_CASES = [
+  ["G1", `${KW_TOKEN}: ${FAKE}`, `${KW_TOKEN}: [filtered]`, [FAKE]],
+  ["G2", `${KW_API_KEY}: ${FAKE}`, `${KW_API_KEY}: [filtered]`, [FAKE]],
+  ["G3 lower", `${KW_pass}=${FAKE}`, `${KW_pass}=[filtered]`, [FAKE]],
+  ["G3 capital", `${KW_Pass}: ${FAKE}`, `${KW_Pass}: [filtered]`, [FAKE]],
+  [
+    "G4 json",
+    `{"${KW_token}":"${FAKE}"}`,
+    `{"${KW_token}":"[filtered]"}`,
+    [FAKE],
+  ],
+  [
+    "G4 escaped json",
+    `{\\"${KW_token}\\":\\"${FAKE}\\"}`,
+    `{\\"${KW_token}\\":\\"[filtered]\\"}`,
+    [FAKE],
+  ],
+  [
+    "G5 double quoted",
+    `${KW_pass}="${FAKE_A} ${FAKE_B}" next`,
+    `${KW_pass}="[filtered]" next`,
+    [FAKE_A, FAKE_B],
+  ],
+  [
+    "G5 single quoted",
+    `${KW_pass}: '${FAKE_A} ${FAKE_B}' next`,
+    `${KW_pass}: '[filtered]' next`,
+    [FAKE_A, FAKE_B],
+  ],
+  [
+    "G5 upper name",
+    `${KW_PASS}="${FAKE_A} ${FAKE_B}" next`,
+    "[filtered] next",
+    [FAKE_A, FAKE_B],
+  ],
+  [
+    "G5 escaped quoted",
+    `{\\"${KW_pass}\\":\\"${FAKE_A} ${FAKE_B}\\"}`,
+    `{\\"${KW_pass}\\":\\"[filtered]\\"}`,
+    [FAKE_A, FAKE_B],
+  ],
+  [
+    "G5 quote never closed",
+    `${KW_pass}="${FAKE_A} ${FAKE_B}`,
+    `${KW_pass}="[filtered]`,
+    [FAKE_A, FAKE_B],
+  ],
+  [
+    // the quote after `x_…:` opens nothing closed: the older shapes eat the
+    // glued text, so the quoted rule must not stop there
+    "G5 closing quote glued to text",
+    `${KW_API_KEY}:'x_${KW_token}:'${FAKE}`,
+    `${KW_API_KEY}:'[filtered]`,
+    [FAKE],
+  ],
+  ["G6", `x-api-key: ${FAKE}`, "x-api-key: [filtered]", [FAKE]],
+  [
+    "G6 dash upper",
+    `API-${"KEY"}: ${FAKE}`,
+    `API-${"KEY"}: [filtered]`,
+    [FAKE],
+  ],
+  ["G7", `Authorization: Bearer ${FAKE}`, "Authorization: [filtered]", [FAKE]],
+  [
+    "G7 after a keyword",
+    `${KW_token}: Bearer ${FAKE}`,
+    `${KW_token}: [filtered]`,
+    [FAKE],
+  ],
+  [
+    "G7 PEM header after a keyword",
+    `private_${"key"}: -----BEGIN RSA PRIVATE ${"KEY"}----- x`,
+    `private_${"key"}: [filtered] x`,
+    ["BEGIN RSA"],
+  ],
+  [
+    // only the older shapes recognise the inner key: they must run before the
+    // unquoted-value rule takes `db_…:` as the outer value
+    "G7 key after a key",
+    `${KW_token}=db_${KW_pass}: ${FAKE}`,
+    `${KW_token}=[filtered]`,
+    [FAKE],
+  ],
+  ["G8 hex40", `sha ${HEX40} end`, "sha [filtered] end", [HEX40]],
+  ["G8 hex64", `sha ${HEX64} end`, "sha [filtered] end", [HEX64]],
+  ["G9 plus", `blob ${B64_PLUS} end`, "blob [filtered] end", B64_PARTS],
+  ["G9 padded", `blob ${B64_PAD} end`, "blob [filtered] end", B64_PARTS],
+  [
+    "G9 after Basic",
+    `Authorization: Basic ${B64_PLUS}`,
+    "Authorization: [filtered]",
+    B64_PARTS,
+  ],
+];
+
+for (const [cell, input, want, gone] of HIDE_CASES) {
+  test(`메시지 ⑺ 강한 가림 ${cell}: scrubMessage 직접 — 값 글자 0 · 가림 글자 있음`, () => {
+    const got = annotateNs.scrubMessage(input);
+    for (const g of gone) {
+      assert.equal(got.includes(g), false, `${cell}: leaked ${g.slice(0, 4)}…`);
+    }
+    assert.ok(got.includes("[filtered]"), `${cell}: no mask in ${got}`);
+    assert.equal(got, want, cell);
+  });
+}
+
+test("메시지 ⑺ 강한 가림(G1~G9): spec 로그 · TAP 로그 -> annotateOutput 까지 지나도 값 0 · 가림 글자 있음", () => {
+  const loc = "scripts/check/foo.test.mjs:8:1";
+  const head =
+    "::error file=scripts/check/foo.test.mjs,line=8,title=failed test::plain name -- ";
+  for (const [cell, input, want, gone] of HIDE_CASES) {
+    const spec = specOutput([{ loc, name: "plain name", errLines: [input] }]);
+    const tap = tapLog([
+      tapFailure("plain name", loc, ["  error: |-", `    ${input}`]),
+    ]);
+    for (const [label, text] of [
+      ["spec", spec],
+      ["tap", tap],
+    ]) {
+      const lines = annotationLines(annotateOutput(text, { env: {} }));
+      assert.equal(lines.length, 1, `${cell} ${label}`);
+      for (const g of gone) {
+        assert.equal(
+          lines[0].includes(g),
+          false,
+          `${cell} ${label}: leaked ${g.slice(0, 4)}…`,
+        );
+      }
+      assert.equal(lines[0], `${head}${want}`, `${cell} ${label}`);
+    }
+  }
+});
+
+test("메시지 ⑻ 상한: 가림이 먼저 · 400 자 자름이 나중 — 상한 경계에 걸친 키워드 맨 앞 대입꼴도 값이 새지 않고 꼬리는 400 자 (G10)", () => {
+  const value = "Zq" + "9-secret-value-G10";
+  const filler = "word ".repeat(78); // 390 characters
+  const input = `${filler}${KW_TOKEN}: ${value}`;
+  const want = `${filler}${KW_TOKEN}: [f…`;
+  assert.equal(want.length, 400);
+  const got = annotateNs.scrubMessage(input);
+  assert.equal(got.includes("Zq"), false);
+  assert.equal(got, want);
+  const [line] = annotationLines(
+    annotateOutput(
+      specOutput([
+        {
+          loc: "scripts/check/foo.test.mjs:8:1",
+          name: "boundary",
+          errLines: [input],
+        },
+      ]),
+      { env: {} },
+    ),
+  );
+  assert.equal(line.includes("Zq"), false);
+  assert.ok(line.endsWith(`::boundary${MSG_SEP}${want}`), line);
+});
+
+// [cell, input, expected scrubMessage output]
+const KEEP_CASES = [
+  [
+    "K1 seat cause line",
+    'exit=1 signal=null err=- exits=[1,1] ms=[12,9] runs=2 stderr="Error: boom"',
+    'exit=1 signal=null err=- exits=[1,1] ms=[12,9] runs=2 stderr="Error: boom"',
+  ],
+  [
+    "K2 runner path",
+    "failed in /home/runner/work/HARNESSENGINEERING/HARNESSENGINEERING/scripts/supervisor/worker-seat-settings.test.mjs:352:10",
+    "failed in /home/runner/work/HARNESSENGINEERING/HARNESSENGINEERING/scripts/supervisor/worker-seat-settings.test.mjs:352:10",
+  ],
+  [
+    "K3 windows path",
+    "cannot find D:\\a\\HARNESSENGINEERING\\HARNESSENGINEERING\\scripts\\check\\foo.test.mjs:12:5",
+    "cannot find D:\\a\\HARNESSENGINEERING\\HARNESSENGINEERING\\scripts\\check\\foo.test.mjs:12:5",
+  ],
+  [
+    "K4 numbers",
+    "Expected values to be strictly equal: 41 !== 42",
+    "Expected values to be strictly equal: 41 !== 42",
+  ],
+  [
+    "K5 secret next to the cause",
+    `exit=1 {"${KW_token}":"${FAKE}","ms":12} runs=2`,
+    `exit=1 {"${KW_token}":"[filtered]","ms":12} runs=2`,
+  ],
+  [
+    "K6 keyword without an assignment",
+    `Unexpected ${KW_token} } in JSON`,
+    `Unexpected ${KW_token} } in JSON`,
+  ],
+];
+
+test("메시지 ⑼ 지나치지 않음(K1~K6): 원인 값(exit= · 경로 · 숫자)과 대입 없는 키워드 글은 그대로 — 직접 · spec · TAP", () => {
+  const loc = "scripts/check/foo.test.mjs:8:1";
+  const head =
+    "::error file=scripts/check/foo.test.mjs,line=8,title=failed test::plain name -- ";
+  for (const [cell, input, want] of KEEP_CASES) {
+    assert.equal(annotateNs.scrubMessage(input), want, cell);
+    const spec = specOutput([{ loc, name: "plain name", errLines: [input] }]);
+    const tap = tapLog([
+      tapFailure("plain name", loc, ["  error: |-", `    ${input}`]),
+    ]);
+    for (const text of [spec, tap]) {
+      assert.deepEqual(
+        annotationLines(annotateOutput(text, { env: {} })),
+        [`${head}${want}`],
+        cell,
+      );
+    }
+  }
+});
+
+test("이름 가림 무변(N1 · 이름 쪽 옛 구멍 · known-gaps 5): 강한 규칙은 메시지에만 — scrubName 은 옛 판과 같은 출력(일부러 둔 것)", () => {
+  assert.equal(scrubName(`${KW_TOKEN}: v1`), `${KW_TOKEN}: v1`);
+  const unchanged = [
+    `${KW_TOKEN}: ${FAKE}`,
+    `${KW_API_KEY}: ${FAKE}`,
+    `${KW_pass}=${FAKE}`,
+    `${KW_Pass}: ${FAKE}`,
+    `{"${KW_token}":"${FAKE}"}`,
+    `{\\"${KW_token}\\":\\"${FAKE}\\"}`,
+    `${KW_pass}="${FAKE_A} ${FAKE_B}" next`,
+    `x-api-key: ${FAKE}`,
+    `blob ${B64_PLUS} end`,
+    `blob ${B64_PAD} end`,
+  ];
+  for (const input of unchanged) {
+    assert.equal(scrubName(input), input);
+  }
+  assert.equal(
+    scrubName(`Authorization: Bearer ${FAKE}`),
+    "Authorization: [filtered]",
+  );
+  assert.equal(scrubName(`sha ${HEX40} end`), "sha [filtered] end");
 });
 
 // ---------------------------------------------------------------------------
