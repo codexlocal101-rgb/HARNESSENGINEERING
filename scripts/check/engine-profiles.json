@@ -30,22 +30,22 @@
   "roles": {
     "CODER": {
       "engine": "claude",
-      "model": "claude-sonnet-5-5",
+      "model": "claude-sonnet-5-6",
       "effort": "high"
     },
     "REVIEW": {
       "engine": "claude",
-      "model": "claude-opus-5-5",
+      "model": "claude-opus-5-6",
       "effort": "high"
     },
     "VERIFY": {
       "engine": "claude",
-      "model": "claude-sonnet-5-5",
+      "model": "claude-sonnet-5-6",
       "effort": "high"
     },
     "PM": {
       "engine": "claude",
-      "model": "claude-opus-5-5",
+      "model": "claude-opus-5-6",
       "effort": "high"
     }
   }
