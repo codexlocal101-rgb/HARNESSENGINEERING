@@ -62,6 +62,7 @@ import {
   readApproverAllowlist,
   APPROVAL_STATUS,
   APPROVAL_REASON,
+  MERGED_BY_KIND,
 } from "./approval-authority-adapter.mjs";
 import { collectLinearDoneBinding } from "./linear-done-binding.mjs";
 import {
@@ -128,6 +129,7 @@ import {
   isUncountableHandling,
   UNCOUNTABLE_HANDLING,
   QUALIFICATION_DIAG_PREFIX,
+  UNKNOWN_MERGE_ACCOUNT_ROW,
 } from "./partial-count-core.mjs";
 
 export const DEFAULT_DISPATCH_RECEIPTS_PATH =
@@ -651,17 +653,157 @@ export function collectMergeCandidates({ git, windowStartMs, windowEndMs }) {
   if (result.code !== 0) {
     return { ok: false, detail: result.stderr || "git log failed" };
   }
-  const candidates = [];
-  for (const line of String(result.stdout).split(/\r?\n/)) {
+  return {
+    ok: true,
+    candidates: commitsInWindow(result.stdout, windowStartMs, windowEndMs),
+  };
+}
+
+// «%H %cI» 로그 -> 창 안 커밋 [{sha, tsMs}].
+function commitsInWindow(stdout, windowStartMs, windowEndMs) {
+  const commits = [];
+  for (const line of String(stdout).split(/\r?\n/)) {
     const m = line.trim().match(/^([0-9a-f]{40}) (\S+)$/);
     if (!m) continue;
     const tsMs = Date.parse(m[2]);
     if (Number.isNaN(tsMs)) continue;
     if (tsMs >= windowStartMs && tsMs <= windowEndMs) {
-      candidates.push({ sha: m[1], tsMs });
+      commits.push({ sha: m[1], tsMs });
     }
   }
-  return { ok: true, candidates };
+  return commits;
+}
+
+// HYK-521 -- 창 안 master 첫 줄기의 «병합 커밋이 아닌 커밋»(squash · rebase 병합 · 직접 push). 위 후보는 병합 커밋만 읽으므로
+// 따로 센다. git 만 · REST 0.
+export function collectNonMergeMasterCommits({
+  git,
+  windowStartMs,
+  windowEndMs,
+}) {
+  const result = git.run([
+    "log",
+    "--first-parent",
+    "--no-merges",
+    "--format=%H %cI",
+    "-n",
+    "200",
+    "origin/master",
+  ]);
+  if (result.code !== 0) {
+    return { ok: false, detail: result.stderr || "git log failed" };
+  }
+  return {
+    ok: true,
+    commits: commitsInWindow(result.stdout, windowStartMs, windowEndMs),
+  };
+}
+
+// HYK-521 -- 병합한 계정(명단에 위임 칸이 있을 때만). 명단을 못 읽으면 false -- 그 실패는 명단을 쓰는 수집기들이 스스로 드러낸다.
+async function hasDelegateColumn({ git, allowlistPath }) {
+  try {
+    const read = await readExternalEvidenceAllowlist({ git, allowlistPath });
+    return read.ok && read.allowlist.delegates !== undefined;
+  } catch {
+    return false;
+  }
+}
+
+// 후보 한 건의 병합 계정 = 이번 회차 판정 증거 -> 없으면 캐시 항목에 적힌 값(병합은 한 번 일어난 사실이라 뒤 조회가 실패해도 남는다).
+function mergerOf(verdict, entry) {
+  const ev = verdict?.evidence;
+  if (ev?.merged_by_kind) {
+    return {
+      kind: ev.merged_by_kind,
+      login: ev.merged_by_login,
+      pullNumber: ev.pull_number,
+    };
+  }
+  if (!entry?.mergedByKind) return null;
+  return {
+    kind: entry.mergedByKind,
+    login: entry.mergedByLogin,
+    pullNumber: entry.pullNumber,
+  };
+}
+
+// 병합 계정 칸은 있을 때만 캐시 항목에 더한다(없으면 항목 모양 그대로).
+function withMerger(entry, merger) {
+  if (!merger) return entry;
+  return {
+    ...entry,
+    pullNumber: merger.pullNumber ?? null,
+    mergedByKind: merger.kind,
+    ...(merger.login ? { mergedByLogin: merger.login } : {}),
+  };
+}
+
+// 계정을 모르는 후보의 갈래: 아직 못 봄 · 조회 실패 · 옛 캐시(칸이 생기기 전 판정). 셋 다 빨강이 아니다.
+function mergeAccountBucket(picked, merger) {
+  if (merger) return merger.kind;
+  if (!picked) return "unchecked";
+  return picked.verdict.status === APPROVAL_STATUS.UNDECIDABLE
+    ? "lookupFailed"
+    : "oldCache";
+}
+
+function mergeAccountRedPiece({ kind, login, pullNumber }) {
+  const pull = `PR#${pullNumber ?? "?"}`;
+  if (kind === MERGED_BY_KIND.UNKNOWN) {
+    return `모르는 계정 병합 ${pull} login=${oneLineReason(login)}`;
+  }
+  return kind === MERGED_BY_KIND.UNREADABLE
+    ? `병합한 계정 못 읽음 ${pull}`
+    : null;
+}
+
+// «본 것»(하루 내내 남는 빨강)과 «못 읽음»(그 회차 값)은 섞지 않는다.
+const nonMergeRedPieces = (nonMerge) =>
+  nonMerge.ok
+    ? nonMerge.commits.map(
+        (c) => `병합 커밋이 아닌 master 커밋 ${c.sha.slice(0, 8)}`,
+      )
+    : [];
+
+const nonMergeReadFails = (nonMerge) =>
+  nonMerge.ok
+    ? []
+    : [`master 첫 줄기 읽기 실패: ${oneLineReason(nonMerge.detail)}`];
+
+// 창 안 후보의 병합 계정별 수 + 진단 행 재료(seen · readFails). 승인 수(tally)와 섞지 않는다.
+function summarizeMergeAccounts({ candidates, fresh, entries, nonMerge }) {
+  const counts = {
+    approver: 0,
+    delegate: 0,
+    unknown: 0,
+    unreadable: 0,
+    oldCache: 0,
+    unchecked: 0,
+    lookupFailed: 0,
+  };
+  const bothPulls = [];
+  const red = [];
+  for (const { sha } of candidates) {
+    const picked = pickCandidateVerdict({ sha, fresh, entries });
+    const merger = mergerOf(fresh.get(sha), entries.get(sha));
+    counts[mergeAccountBucket(picked, merger)] += 1;
+    if (!merger) continue;
+    const piece = mergeAccountRedPiece(merger);
+    if (piece) red.push(piece);
+    if (
+      merger.kind === MERGED_BY_KIND.DELEGATE &&
+      picked?.verdict.status === APPROVAL_STATUS.APPROVED
+    ) {
+      bothPulls.push(merger.pullNumber ?? "?");
+    }
+  }
+  red.push(...nonMergeRedPieces(nonMerge));
+  return {
+    counts,
+    bothPulls,
+    seen: red,
+    readFails: nonMergeReadFails(nonMerge),
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -717,10 +859,17 @@ function isValidChangeRequestRecord(rec) {
   );
 }
 
+// HYK-521 -- 병합 계정 두 칸(옛 항목에는 없다 · 그대로 읽는다).
+const MERGED_BY_VALUES = new Set(Object.values(MERGED_BY_KIND));
+const isValidMergedByFields = ({ mergedByKind, mergedByLogin }) =>
+  (mergedByKind === undefined || MERGED_BY_VALUES.has(mergedByKind)) &&
+  (mergedByLogin === undefined || typeof mergedByLogin === "string");
+
 function isValidApprovalCacheEntry(entry) {
   return (
     entry !== null &&
     typeof entry === "object" &&
+    isValidMergedByFields(entry) &&
     APPROVAL_STATUS_VALUES.has(entry.status) &&
     Number.isFinite(entry.checkedAtMs) &&
     (entry.changeRequests === undefined ||
@@ -830,7 +979,12 @@ function planApprovalLookups({ candidates, entries, nowMs, budget }) {
 }
 
 // changeRequests = 이 항목이 «양성으로 확인한» 사람 변경 요청 기록(없으면 칸 자체를 쓰지 않는다 -- «없다» 는 적지 않는다).
-function approvalCacheEntryFromVerdict(verdict, nowMs, changeRequests = []) {
+function approvalCacheEntryFromVerdict(
+  verdict,
+  nowMs,
+  changeRequests = [],
+  prior = undefined,
+) {
   const evidence = verdict.evidence ?? {};
   const entry = { status: verdict.status, checkedAtMs: nowMs };
   if (verdict.status === APPROVAL_STATUS.APPROVED) {
@@ -840,7 +994,7 @@ function approvalCacheEntryFromVerdict(verdict, nowMs, changeRequests = []) {
     entry.reason = String(evidence.reason);
   }
   if (changeRequests.length > 0) entry.changeRequests = changeRequests;
-  return entry;
+  return withMerger(entry, mergerOf(verdict, prior));
 }
 
 // HYK-255-c1-approval-cache-2 (판정 #20261119-2020) -- 양성 이월. 이번 회차에 조회한 sha 의 «받은 리뷰 응답» 에서 읽은 사람 변경 요청 기록을 항목에
@@ -879,7 +1033,7 @@ function buildFinalApprovalEntries({
     if (verdict) {
       finalEntries.set(
         c.sha,
-        approvalCacheEntryFromVerdict(verdict, nowMs, changeRequests),
+        approvalCacheEntryFromVerdict(verdict, nowMs, changeRequests, prior),
       );
     } else if (prior) {
       const kept = { ...prior };
@@ -1110,7 +1264,25 @@ function finishApprovalCache({
   };
 }
 
-export async function collectGate4Independent({
+export async function collectGate4Independent(args) {
+  const { gate4, merge } = await collectGate4Approvals(args);
+  // 위임 칸 확인은 판정 «뒤» 에 -- 판정이 쓰는 git 호출의 순서를 바꾸지 않는다.
+  if (!(await hasDelegateColumn(args))) return gate4;
+  // HYK-521 -- 후보 목록을 못 읽은 회차도 첫 줄기는 따로 읽는다(병합 커밋 아닌 커밋이 보이면 «본 것»).
+  const nonMerge = collectNonMergeMasterCommits(args);
+  const mergeAccounts = merge
+    ? summarizeMergeAccounts({ ...merge, nonMerge })
+    : {
+        seen: nonMergeRedPieces(nonMerge),
+        readFails: [
+          oneLineReason(gate4.reason),
+          ...nonMergeReadFails(nonMerge),
+        ],
+      };
+  return { ...gate4, mergeAccounts };
+}
+
+async function collectGate4Approvals({
   fetchJson,
   git,
   allowlistPath,
@@ -1121,7 +1293,9 @@ export async function collectGate4Independent({
 }) {
   const cand = collectMergeCandidates({ git, windowStartMs, windowEndMs });
   if (!cand.ok) {
-    return { known: false, reason: `병합 후보 조회 실패: ${cand.detail}` };
+    return {
+      gate4: { known: false, reason: `병합 후보 조회 실패: ${cand.detail}` },
+    };
   }
   // ★수집기 라이브 결선 지점: 헤더상 live=false였던
   // approval-authority-adapter.mjs를 여기서 실제로 부른다.
@@ -1173,21 +1347,24 @@ export async function collectGate4Independent({
     verdicts,
     undecidableReasons: summarizeUndecidableReasons(t.reasonVerdicts),
   };
-  if (!approvalCache) return out;
-  return {
-    ...out,
-    cache: finishApprovalCache({
-      approvalCache,
-      loaded,
-      candidates: cand.candidates,
-      fresh,
-      freshReviews,
-      tally: t,
-      lookedUp: toCheck.length,
-      nowMs: windowEndMs,
-      windowStartMs,
-    }),
+  const merge = {
+    candidates: cand.candidates,
+    fresh,
+    entries: loaded.entries,
   };
+  if (!approvalCache) return { gate4: out, merge };
+  const cache = finishApprovalCache({
+    approvalCache,
+    loaded,
+    candidates: cand.candidates,
+    fresh,
+    freshReviews,
+    tally: t,
+    lookedUp: toCheck.length,
+    nowMs: windowEndMs,
+    windowStartMs,
+  });
+  return { gate4: { ...out, cache }, merge };
 }
 
 // HYK-255-g-aux-render-1 커밋 2 (D3 ⑵) -- UNDECIDABLE 판정의 사유 분포. 사유는
@@ -2197,30 +2374,26 @@ export async function collectGithubHumanActions({
     (key) => listResults[key].state === "ok",
   );
   if (checked.length === 0) return githubNoListResult(listResults, attempted);
-  const counted = {};
-  for (const key of GITHUB_LIST_KEYS) {
-    const r = listResults[key];
-    counted[key] =
-      r.state === "ok"
-        ? {
-            state: "ok",
-            summary: summarizeGithubList({
-              listKey: key,
-              items: r.items,
-              botLogins: bots.logins,
-              windowStartMs: githubListStartOf(listStartMs, key, windowStartMs),
-              windowEndMs,
-            }),
-          }
-        : r;
-  }
+  const { delegates } = repo.allowlist;
+  const { others, mine } = separateDelegateActions({
+    delegates,
+    listResults,
+    reviewLists,
+    records: changeRequestCarry?.records,
+  });
   return {
     ...assembleGithubHumanActions({
-      listResults: counted,
+      listResults: summarizeListResults({
+        listResults: others.listResults,
+        botLogins: bots.logins,
+        listStartMs,
+        windowStartMs,
+        windowEndMs,
+      }),
       changeRequests: {
         ...summarizeChangeRequests({
-          reviewLists,
-          carriedRecords: changeRequestCarry?.records,
+          reviewLists: others.reviewLists,
+          carriedRecords: others.records,
           botLogins: bots.logins,
           windowStartMs,
           windowEndMs,
@@ -2234,7 +2407,115 @@ export async function collectGithubHumanActions({
     calls: attempted.length,
     budget,
     botListSize: bots.logins.size,
+    ...(delegates === undefined
+      ? {}
+      : {
+          delegate: countDelegateActions({
+            mine,
+            listStartMs,
+            windowStartMs,
+            windowEndMs,
+          }),
+        }),
   };
+}
+
+function summarizeListResults({
+  listResults,
+  botLogins,
+  listStartMs,
+  windowStartMs,
+  windowEndMs,
+}) {
+  const counted = {};
+  for (const key of GITHUB_LIST_KEYS) {
+    const r = listResults[key];
+    counted[key] =
+      r.state === "ok"
+        ? {
+            state: "ok",
+            summary: summarizeGithubList({
+              listKey: key,
+              items: r.items,
+              botLogins,
+              windowStartMs: githubListStartOf(listStartMs, key, windowStartMs),
+              windowEndMs,
+            }),
+          }
+        : r;
+  }
+  return counted;
+}
+
+// HYK-521 -- 위임 계정의 댓글 · 변경 요청은 사람 손도 봇도 아니다(따로 센다). 댓글 · 리뷰는 login 과 id 가 둘 다 같아야 · 캐시 이월
+// 기록(계정 id 칸 없음)은 login. 미병합 닫기(closedPrs)는 닫은 사람을 알 수 없어 지금대로 둔다.
+const DELEGATE_COMMENT_LISTS = ["issueComments", "reviewComments"];
+
+function separateDelegateActions({
+  delegates = [],
+  listResults,
+  reviewLists,
+  records,
+}) {
+  const byUser = (item) =>
+    delegates.some(
+      (d) => item?.user?.login === d.login && item.user.id === d.id,
+    );
+  const byLogin = (rec) =>
+    delegates.some(
+      (d) => String(rec?.login).toLowerCase() === d.login.toLowerCase(),
+    );
+  const lists = { ...listResults };
+  const comments = {};
+  for (const key of DELEGATE_COMMENT_LISTS) {
+    const r = listResults[key];
+    if (r.state !== "ok") continue;
+    lists[key] = { ...r, items: r.items.filter((i) => !byUser(i)) };
+    comments[key] = r.items.filter(byUser);
+  }
+  const reviews = Array.isArray(reviewLists) ? reviewLists : [];
+  const carried = Array.isArray(records) ? records : [];
+  const reviewsWhere = (keep) =>
+    reviews.map((l) => (Array.isArray(l) ? l.filter(keep) : l));
+  return {
+    others: {
+      listResults: lists,
+      reviewLists: reviewsWhere((i) => !byUser(i)),
+      records: carried.filter((r) => !byLogin(r)),
+    },
+    mine: {
+      comments,
+      reviewLists: reviewsWhere(byUser),
+      records: carried.filter(byLogin),
+    },
+  };
+}
+
+// 위임 계정의 창 안 댓글 · 변경 요청 수(같은 셈 규칙 · 중복 1).
+function countDelegateActions({
+  mine,
+  listStartMs,
+  windowStartMs,
+  windowEndMs,
+}) {
+  let comments = 0;
+  for (const [listKey, items] of Object.entries(mine.comments)) {
+    comments += summarizeGithubList({
+      listKey,
+      items,
+      botLogins: new Set(),
+      windowStartMs: githubListStartOf(listStartMs, listKey, windowStartMs),
+      windowEndMs,
+    }).count;
+  }
+  const { count } = summarizeChangeRequests({
+    reviewLists: mine.reviewLists,
+    carriedRecords: mine.records,
+    botLogins: new Set(),
+    windowStartMs,
+    windowEndMs,
+  });
+  return { comments, changeRequests: count };
 }
 
 // 수집기가 던져도(주입 포트 결함) 보고 전체를 죽이지 않는다 -- 수집 실패(사유)로 표면화한다.
@@ -4049,14 +4330,43 @@ function buildCollectors({
   if (permissionEntry) collectors.push(permissionEntry);
   const githubEntry = buildGithubHumanCollectorEntry(githubHumanActions);
   if (githubEntry) collectors.push(githubEntry);
-  // 꼬리 둘(ㄱ-3 기록 · Linear 결속)은 선택 행 -- 없으면(null) 행 0개.
+  // 꼬리 셋(ㄱ-3 기록 · Linear 결속 · 모르는 계정 병합)은 선택 행 -- 없으면(null) 행 0개.
   collectors.push(
     ...[
       buildGate3RecordCollectorEntry(gate3Record),
       buildLinearBindingCollectorEntry(linearBinding),
+      buildMergeAccountCollectorEntry(gate4),
     ].filter(Boolean),
   );
   return collectors;
+}
+
+// HYK-521 -- 병합 계정 진단 행(명단에 위임 칸이 있을 때만). FAIL 이면 행 이름이 일별 collectorFails 로 간다.
+// 본 것이 있으면 «모르는계정병합»(그날 끝까지 남는다) · 못 읽기만 했으면 «병합기록읽기»(마지막 회차 값만 남는다).
+const MERGE_READ_ROW = "병합기록읽기";
+
+function buildMergeAccountCollectorEntry(gate4) {
+  const m = gate4.mergeAccounts;
+  if (!m) return null;
+  if (m.seen.length > 0) {
+    return {
+      name: UNKNOWN_MERGE_ACCOUNT_ROW,
+      ok: false,
+      detail: [...m.seen, ...m.readFails].join(", "),
+    };
+  }
+  if (m.readFails.length > 0) {
+    return {
+      name: MERGE_READ_ROW,
+      ok: false,
+      detail: `못 읽었다(본 것 없음) · ${m.readFails.join(", ")}`,
+    };
+  }
+  return {
+    name: UNKNOWN_MERGE_ACCOUNT_ROW,
+    ok: true,
+    detail: "모르는 계정 0 · 못 읽음 0 · 병합 커밋 아닌 master 커밋 0",
+  };
 }
 
 // HYK-255-linear-binding-1 -- «Linear결속수집기» 진단 줄(관측 건강). ⛔ok 는 «항상 true» -- 일별 끊김 사유(failedCollectorNames -> collectorFails)에 이 수집기 실패가 들어가면
@@ -4115,7 +4425,10 @@ function buildGithubHumanCollectorEntry(githubHumanActions) {
     detail:
       `목록 ${okLists}/${GITHUB_LIST_KEYS.length} 조회 · 호출 ${g.calls}/${g.budget} · 항목 ${g.scanned}건 · 사람 ${g.humanTotal} · ` +
       `봇 제외 ${g.botSkipped} · 병합 PR 제외 ${githubMergedClosedTotal(g)} · 창 밖 ${g.outOfWindow} · 중복 ${g.duplicates} · ` +
-      `판정 불가 ${g.undecidable} · 변경 요청 PR ${g.changeRequestPrs}건`,
+      `판정 불가 ${g.undecidable} · 변경 요청 PR ${g.changeRequestPrs}건` +
+      (g.delegate
+        ? ` · 위임 댓글 ${g.delegate.comments} · 위임 변경 요청 ${g.delegate.changeRequests}(사람 손 · 봇에 안 셈)`
+        : ""),
   };
 }
 

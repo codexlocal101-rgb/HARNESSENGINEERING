@@ -84,11 +84,11 @@ function commitTree(cwd, { parents, message, committer, atMs }) {
 // 합성 저장소: GitHub «Merge pull request #n» 병합 커밋 prCount 개를 origin/master first-parent 줄에 쌓는다
 // (ㄱ-4 후보 = 이 병합 커밋들 · 창 안). mergeShas[i] 가 i+1 번째(오래된 쪽부터) -- git log 는 새 것부터라 후보 순서는 역순이다.
 // 병합 시각 = NOW - (60 - i*10)분 -> i=0 이 60분 전 · i=4 가 20분 전.
-function buildRepo(prCount) {
+function buildRepo(prCount, allowlistJson = ALLOWLIST_JSON) {
   const dir = tmpDir("nc-c1-cache-");
   git(dir, ["init", "-q"]);
   fs.mkdirSync(join(dir, "scripts", "supervisor"), { recursive: true });
-  fs.writeFileSync(join(dir, ALLOWLIST_PATH), ALLOWLIST_JSON, "utf8");
+  fs.writeFileSync(join(dir, ALLOWLIST_PATH), allowlistJson, "utf8");
   fs.writeFileSync(join(dir, BOTS_PATH), BOTS_JSON, "utf8");
   git(dir, ["add", "-A"]);
   const tree = git(dir, ["write-tree"]);
@@ -127,9 +127,12 @@ function buildRepo(prCount) {
 // pullsFor = ㄱ-4 조회가 sha 별 «첫 호출»(/commits/<sha>/pulls)을 부른 순서 -- 조회 1건 = 이 배열에 1개.
 // 2R: behavior[sha] = "openpr"(PR 상세가 merged:false = 열린 PR) 도 줄 수 있고, extraReviews[PR 번호] = 그 PR 리뷰 응답에 덧붙일 리뷰들
 // (사람 CHANGES_REQUESTED 합성용 -- 승인자 hykim82 의 마지막 리뷰는 그대로라 판정은 변하지 않는다).
+const FAIL_STATUS = { http500: 500, http403: 403 };
+
 function makeFetch(repo) {
   const behavior = {};
   const extraReviews = {};
+  const mergedBy = {}; // PR 번호 -> PR 상세의 merged_by(없으면 undefined = 못 읽음).
   const calls = { gate4: [], pullsFor: [], events: [], d1: [] };
   const mergeNumber = new Map(repo.mergeShas.map((s, i) => [s, i + 1]));
   const respond = (json) => ({ ok: true, status: 200, json, linkHeader: null });
@@ -156,9 +159,8 @@ function makeFetch(repo) {
     const pulls = /^\/commits\/([0-9a-f]{40})\/pulls$/.exec(path);
     if (pulls) {
       calls.pullsFor.push(pulls[1]);
-      if (behavior[pulls[1]] === "http500") {
-        return { ok: false, status: 500, json: null, linkHeader: null };
-      }
+      const status = FAIL_STATUS[behavior[pulls[1]]];
+      if (status) return { ok: false, status, json: null, linkHeader: null };
       const n = mergeNumber.get(pulls[1]);
       return respond(n ? [{ merge_commit_sha: pulls[1], number: n }] : []);
     }
@@ -170,6 +172,7 @@ function makeFetch(repo) {
         base: { ref: "master" },
         head: { sha: PULL_HEAD_SHA },
         user: { login: "harness-bot", id: 999 },
+        merged_by: mergedBy[num],
       });
     }
     const reviews = /^\/pulls\/(\d+)\/reviews\?per_page=100$/.exec(path);
@@ -190,7 +193,7 @@ function makeFetch(repo) {
     }
     return { ok: false, status: 404, json: null, linkHeader: null };
   };
-  return { fetchJson, calls, behavior, extraReviews };
+  return { fetchJson, calls, behavior, extraReviews, mergedBy };
 }
 
 // 프로덕션 진입점 1회 -- ⛔기본 몫: maxMergeChecks 인자를 주지 않는다(예약 감시 watch-run.mjs 가 부르는 모양 그대로).
@@ -211,8 +214,8 @@ async function cycle(rig, i, extra = {}) {
   });
 }
 
-function makeRig(prCount) {
-  const repo = buildRepo(prCount);
+function makeRig(prCount, allowlistJson) {
+  const repo = buildRepo(prCount, allowlistJson);
   const root = tmpDir("nc-c1-cache-run-");
   return {
     repo,
@@ -1735,4 +1738,544 @@ test("3R 사전 확인 값 고정: 캐시 끔 + 기본 몫(1) = 몇 회차를 �
     cleanup(rig);
     cleanup(rigAll);
   }
+});
+
+// ---- HYK-521 책임자 전용 계정(위임) 병합을 한용과 가려 센다 --------------------
+// 기대 문면은 전부 손으로 적은 값이다(프로덕션 함수로 만들지 않는다). 응답은 합성 · 네트워크 0.
+const DELEGATE = { login: "1ttrara", id: 373003961 };
+const HANYONG = { login: "hykim82", id: 286230306 };
+const BOT_MERGER = { login: "bot-fixture-a", id: 999 };
+const DELEGATE_ALLOWLIST_JSON = JSON.stringify({
+  schema_version: "approver-allowlist/v1",
+  repo: REPO,
+  delegates: [DELEGATE],
+  approvers: [HANYONG],
+});
+const ROW = "모르는계정병합";
+const ROW_OK = `${ROW} OK(모르는 계정 0 · 못 읽음 0 · 병합 커밋 아닌 master 커밋 0)`;
+const rowOf = (text) => {
+  const line = lineOf(text, "- 수집 성공/실패:");
+  const at = line.indexOf(`${ROW} `);
+  return at < 0 ? "" : line.slice(at);
+};
+const accountLine = (text) => lineOf(text, "  · 병합한 계정");
+const accounts = ([a, d, u, r, old, unchecked, failed], tail = "") =>
+  `  · 병합한 계정(명단에 위임 칸 있음 · 한용 승인 수와 별개): 한용 ${a} · 책임자 ${d} · 모르는 계정 ${u} · 못 읽음 ${r} · 옛 캐시라 모름 ${old} · 미조회 ${unchecked} · 조회 실패 ${failed}${tail}`;
+const readCache = (rig) =>
+  JSON.parse(fs.readFileSync(rig.cachePath, "utf8")).entries;
+
+async function withRig(prCount, fn, allowlistJson = DELEGATE_ALLOWLIST_JSON) {
+  const rig = makeRig(prCount, allowlistJson);
+  try {
+    await fn(rig);
+  } finally {
+    cleanup(rig);
+  }
+}
+
+test("HYK-521 D1: 위임 계정이 병합 · 승인 리뷰 0(PR #451 꼴) -> 한용 승인 0 · 책임자 병합 1 · 진단 행 OK", async () => {
+  await withRig(1, async (rig) => {
+    rig.fetch.behavior[rig.repo.mergeShas[0]] = "notapproved";
+    rig.fetch.mergedBy[1] = DELEGATE;
+    const r = await cycle(rig, 0);
+    assert.equal(r.gate4.approved, 0);
+    assert.equal(r.gate4.notApproved, 1);
+    assert.equal(accountLine(r.reportText), accounts([0, 1, 0, 0, 0, 0, 0]));
+    assert.equal(rowOf(r.reportText), ROW_OK);
+    assert.equal(r.dailyTick.collectorFails.includes(ROW), false);
+    assert.equal(
+      readCache(rig)[rig.repo.mergeShas[0]].mergedByKind,
+      "delegate",
+    );
+  });
+});
+
+test("HYK-521 D2: 한용 승인 + 한용 병합 -> 승인 1 · 책임자 병합 0", async () => {
+  await withRig(1, async (rig) => {
+    rig.fetch.mergedBy[1] = HANYONG;
+    const r = await cycle(rig, 0);
+    assert.equal(r.gate4.approved, 1);
+    assert.equal(accountLine(r.reportText), accounts([1, 0, 0, 0, 0, 0, 0]));
+    assert.equal(rowOf(r.reportText), ROW_OK);
+  });
+});
+
+test("HYK-521 D3: 한용 승인 + 책임자 병합 -> 승인 1 · 책임자 병합 1 · 한 사건 표시(캐시 재사용 회차도 같다)", async () => {
+  await withRig(1, async (rig) => {
+    rig.fetch.mergedBy[1] = DELEGATE;
+    const expected = accounts(
+      [0, 1, 0, 0, 0, 0, 0],
+      " · 한용 승인 + 책임자 병합 1건 = 같은 한 사건(PR#1)",
+    );
+    for (const i of [0, 1]) {
+      const r = await cycle(rig, i);
+      assert.equal(r.gate4.approved, 1, `회차 ${i}`);
+      assert.equal(accountLine(r.reportText), expected, `회차 ${i}`);
+    }
+  });
+});
+
+test("HYK-521 D4: 책임자가 승인 리뷰도 남기고 병합(요건이 켜진 꼴) -> 한용 승인 0 · 책임자 병합 1", async () => {
+  await withRig(1, async (rig) => {
+    rig.fetch.behavior[rig.repo.mergeShas[0]] = "notapproved";
+    rig.fetch.extraReviews[1] = [
+      {
+        id: 5,
+        user: DELEGATE,
+        state: "APPROVED",
+        commit_id: PULL_HEAD_SHA,
+        submitted_at: "2026-11-13T09:00:00Z",
+      },
+    ];
+    rig.fetch.mergedBy[1] = DELEGATE;
+    const r = await cycle(rig, 0);
+    assert.equal(r.gate4.approved, 0);
+    assert.equal(accountLine(r.reportText), accounts([0, 1, 0, 0, 0, 0, 0]));
+  });
+});
+
+test("HYK-521 D5: 이름은 같고 id 가 다름 -> 모르는 계정 · merged_by 없음 -> 못 읽음 · 둘 다 빨강", async () => {
+  await withRig(1, async (rig) => {
+    rig.fetch.mergedBy[1] = { login: "1ttrara", id: 1 };
+    const r = await cycle(rig, 0);
+    assert.equal(accountLine(r.reportText), accounts([0, 0, 1, 0, 0, 0, 0]));
+    assert.equal(
+      rowOf(r.reportText),
+      `${ROW} FAIL(모르는 계정 병합 PR#1 login=1ttrara)`,
+    );
+    assert.equal(r.dailyTick.collectorFails.includes(ROW), true);
+  });
+  await withRig(1, async (rig) => {
+    const r = await cycle(rig, 0);
+    assert.equal(accountLine(r.reportText), accounts([0, 0, 0, 1, 0, 0, 0]));
+    assert.equal(rowOf(r.reportText), `${ROW} FAIL(병합한 계정 못 읽음 PR#1)`);
+  });
+});
+
+test("HYK-521 D5b: 봇이 병합 -> 모르는 계정 1 · 진단 행 FAIL · 그날 끊김 사유에 «모르는계정병합» · 한용 승인 0", async () => {
+  await withRig(1, async (rig) => {
+    rig.fetch.behavior[rig.repo.mergeShas[0]] = "notapproved";
+    rig.fetch.mergedBy[1] = BOT_MERGER;
+    const r = await cycle(rig, 0);
+    assert.equal(r.gate4.approved, 0);
+    assert.equal(
+      rowOf(r.reportText),
+      `${ROW} FAIL(모르는 계정 병합 PR#1 login=bot-fixture-a)`,
+    );
+    assert.equal(r.dailyTick.collectorFails.includes(ROW), true);
+  });
+});
+
+test("HYK-521 D5b 재조회 실패: 이미 본 «모르는 계정» 병합은 다음 조회가 실패해도 빨강 그대로다", async () => {
+  await withRig(1, async (rig) => {
+    const sha = rig.repo.mergeShas[0];
+    rig.fetch.behavior[sha] = "notapproved";
+    rig.fetch.mergedBy[1] = BOT_MERGER;
+    await cycle(rig, 0);
+    rig.fetch.behavior[sha] = "http500";
+    const r = await cycle(rig, 25); // 6시간 15분 뒤 = NOT_APPROVED 재확인 시한 지남
+    assert.equal(r.gate4.checked, 1);
+    assert.equal(
+      rowOf(r.reportText),
+      `${ROW} FAIL(모르는 계정 병합 PR#1 login=bot-fixture-a)`,
+    );
+    // 실패한 조회가 덮어쓴 캐시 항목에도 병합 계정이 남아 그다음 회차도 빨강이다.
+    const next = await cycle(rig, 26);
+    assert.equal(
+      rowOf(next.reportText),
+      `${ROW} FAIL(모르는 계정 병합 PR#1 login=bot-fixture-a)`,
+    );
+  });
+});
+
+test("HYK-521 D7: delegates 없는 명단 -> 새 줄 · 새 행 · 새 캐시 칸 · 새 git 읽기가 전부 0", async () => {
+  await withRig(
+    1,
+    async (rig) => {
+      rig.fetch.mergedBy[1] = BOT_MERGER;
+      const gitCalls = [];
+      const port = report.createProcessGitPort(rig.repo.dir);
+      const r = await cycle(rig, 0, {
+        git: {
+          run: (args) => {
+            gitCalls.push(args.join(" "));
+            return port.run(args);
+          },
+        },
+      });
+      assert.equal(accountLine(r.reportText), "");
+      assert.equal(rowOf(r.reportText), "");
+      assert.equal(r.reportText.includes("위임"), false);
+      assert.deepEqual(Object.keys(readCache(rig)[rig.repo.mergeShas[0]]), [
+        "status",
+        "checkedAtMs",
+        "pullNumber",
+        "reviewerLogin",
+      ]);
+      assert.equal(
+        gitCalls.some((c) => c.includes("--no-merges")),
+        false,
+      );
+    },
+    ALLOWLIST_JSON,
+  );
+});
+
+test("HYK-521 D10: 옛 캐시 항목 -> «옛 캐시라 모름» · 빨강 아님 · 끊김 아님 · 승인 아님 항목은 시한 뒤 병합한 계정이 채워진다", async () => {
+  await withRig(2, async (rig) => {
+    const [first, second] = rig.repo.mergeShas;
+    fs.writeFileSync(
+      rig.cachePath,
+      JSON.stringify({
+        schema: "partial-count-approval-cache/v1",
+        entries: {
+          [first]: {
+            status: "APPROVED",
+            checkedAtMs: NOW - HOUR,
+            pullNumber: 1,
+            reviewerLogin: "hykim82",
+          },
+          [second]: {
+            status: "NOT_APPROVED",
+            checkedAtMs: NOW - HOUR,
+            reason: "NO_APPROVING_REVIEW",
+          },
+        },
+      }),
+      "utf8",
+    );
+    rig.fetch.behavior[second] = "notapproved";
+    rig.fetch.mergedBy[1] = BOT_MERGER;
+    rig.fetch.mergedBy[2] = DELEGATE;
+    const early = await cycle(rig, 0);
+    assert.equal(early.gate4.checked, 0);
+    assert.equal(early.gate4.approved, 1);
+    assert.equal(
+      accountLine(early.reportText),
+      accounts([0, 0, 0, 0, 2, 0, 0]),
+    );
+    assert.equal(rowOf(early.reportText), ROW_OK);
+    assert.equal(early.dailyTick.collectorFails.includes(ROW), false);
+    const later = await cycle(rig, 21); // 캐시 시각 +6시간 15분
+    assert.equal(later.gate4.checked, 1);
+    assert.equal(
+      accountLine(later.reportText),
+      accounts([0, 1, 0, 0, 1, 0, 0]),
+    );
+    assert.equal(rowOf(later.reportText), ROW_OK);
+  });
+});
+
+test("HYK-521 D11: 낮 회차 빨강 · 마지막 회차에는 창 밖 -> 그날 줄에 이름이 남아 끊김 · 다음 날은 새로 시작", async () => {
+  await withRig(1, async (rig) => {
+    rig.fetch.mergedBy[1] = BOT_MERGER;
+    const noon = await cycle(rig, 0);
+    const after = await cycle(rig, 0, { now: NOW + 25 * HOUR });
+    assert.equal(rowOf(after.reportText), ROW_OK);
+    assert.equal(after.dailyTick.collectorFails.includes(ROW), false);
+    const at = (iso) => Date.parse(iso);
+    const step = (state, iso, tick) =>
+      core.recordDailyTick({ state, nowMs: at(iso), tick });
+    let state = step(null, "2026-11-13T12:00:00+09:00", noon.dailyTick);
+    state = step(state, "2026-11-13T23:45:00+09:00", after.dailyTick);
+    assert.equal(state.collectorFails.includes(ROW), true);
+    const rolled = core.rolloverDailyState({
+      state,
+      nowMs: at("2026-11-14T00:00:00+09:00"),
+      closedDays: new Set(),
+    });
+    assert.equal(rolled.closedLine.collectorFails.includes(ROW), true);
+    const streak = core.computeConfirmedZeroStreak({
+      lines: [rolled.closedLine],
+      nowMs: at("2026-11-14T12:00:00+09:00"),
+    });
+    assert.equal(
+      streak.lastBreak.reasons.some((x) => x.includes(ROW)),
+      true,
+    );
+    const next = step(
+      rolled.state,
+      "2026-11-14T00:00:00+09:00",
+      after.dailyTick,
+    );
+    assert.equal(next.collectorFails.includes(ROW), false);
+  });
+});
+
+const READ_ROW = "병합기록읽기";
+const readRowOf = (text) => {
+  const line = lineOf(text, "- 수집 성공/실패:");
+  const at = line.indexOf(`${READ_ROW} `);
+  return at < 0 ? "" : line.slice(at);
+};
+
+test("HYK-521 D12: 병합 커밋이 아닌 master 커밋 1 -> 빨강 · 첫 줄기 읽기 실패(본 것 0) -> «병합기록읽기» 빨강 · 후보 목록 실패 + 본 커밋 -> 까닭 둘", async () => {
+  await withRig(1, async (rig) => {
+    rig.fetch.mergedBy[1] = HANYONG;
+    const direct = commitTree(rig.repo.dir, {
+      parents: [rig.repo.headSha],
+      message: "feat: squash merged (#2)",
+      committer: GITHUB_COMMITTER,
+      atMs: NOW - 5 * MIN,
+    });
+    git(rig.repo.dir, ["update-ref", "refs/remotes/origin/master", direct]);
+    rig.repo.headSha = direct;
+    const r = await cycle(rig, 0);
+    assert.equal(
+      rowOf(r.reportText),
+      `${ROW} FAIL(병합 커밋이 아닌 master 커밋 ${direct.slice(0, 8)})`,
+    );
+    const port = report.createProcessGitPort(rig.repo.dir);
+    const failing = (flag) => ({
+      run: (args) =>
+        args.includes(flag)
+          ? { code: 1, stdout: "", stderr: "boom" }
+          : port.run(args),
+    });
+    const noRead = await cycle(rig, 1, { git: failing("--no-merges") });
+    assert.equal(
+      readRowOf(noRead.reportText),
+      `${READ_ROW} FAIL(못 읽었다(본 것 없음) · master 첫 줄기 읽기 실패: boom)`,
+    );
+    const noList = await cycle(rig, 2, { git: failing("--merges") });
+    assert.equal(
+      rowOf(noList.reportText),
+      `${ROW} FAIL(병합 커밋이 아닌 master 커밋 ${direct.slice(0, 8)}, 병합 후보 조회 실패: boom)`,
+    );
+    assert.equal(noList.dailyTick.collectorFails.includes(ROW), true);
+  });
+});
+
+// git 읽기 중 flag 를 든 호출만 실패시킨다("--no-merges" = 첫 줄기 · "--merges" = 후보 목록).
+const failingGit = (rig, flag) => {
+  const port = report.createProcessGitPort(rig.repo.dir);
+  return {
+    run: (args) =>
+      args.includes(flag)
+        ? { code: 1, stdout: "", stderr: "boom" }
+        : port.run(args),
+  };
+};
+// 그날 회차들을 차례로 상태에 적고 자정에 마감한 줄.
+const closeDay = (ticks) => {
+  const at = (iso) => Date.parse(iso);
+  let state = null;
+  ticks.forEach((tick, i) => {
+    state = core.recordDailyTick({
+      state,
+      nowMs: at(`2026-11-13T${12 + i}:00:00+09:00`),
+      tick,
+    });
+  });
+  return core.rolloverDailyState({
+    state,
+    nowMs: at("2026-11-14T00:00:00+09:00"),
+    closedDays: new Set(),
+  }).closedLine;
+};
+const assertReadFailOnly = (r, expected) => {
+  assert.equal(rowOf(r.reportText), "");
+  const row = readRowOf(r.reportText);
+  assert.equal(row, `${READ_ROW} FAIL(${expected})`);
+  assert.equal(row.includes("모르는"), false);
+  assert.equal(r.dailyTick.collectorFails.includes(READ_ROW), true);
+  assert.equal(r.dailyTick.collectorFails.includes(ROW), false);
+};
+
+test("HYK-521 R1: 본 것 0 · 첫 줄기 읽기 실패 -> «병합기록읽기» FAIL · «모르는계정병합» 행 없음", async () => {
+  await withRig(1, async (rig) => {
+    rig.fetch.mergedBy[1] = HANYONG;
+    const r = await cycle(rig, 0, { git: failingGit(rig, "--no-merges") });
+    assertReadFailOnly(
+      r,
+      "못 읽었다(본 것 없음) · master 첫 줄기 읽기 실패: boom",
+    );
+  });
+});
+
+test("HYK-521 R2: 본 것 0 · 후보 목록 읽기 실패 -> «병합기록읽기» FAIL · «모르는계정병합» 행 없음", async () => {
+  await withRig(1, async (rig) => {
+    rig.fetch.mergedBy[1] = HANYONG;
+    const r = await cycle(rig, 0, { git: failingGit(rig, "--merges") });
+    assertReadFailOnly(r, "못 읽었다(본 것 없음) · 병합 후보 조회 실패: boom");
+  });
+});
+
+test("HYK-521 R3: 낮 회차 읽기 실패 -> 다음 회차 성공 -> 그날 마감 줄에 두 이름 모두 없음", async () => {
+  for (const flag of ["--no-merges", "--merges"]) {
+    await withRig(1, async (rig) => {
+      rig.fetch.mergedBy[1] = HANYONG;
+      const bad = await cycle(rig, 0, { git: failingGit(rig, flag) });
+      const good = await cycle(rig, 1);
+      const line = closeDay([bad.dailyTick, good.dailyTick]);
+      assert.equal(line.collectorFails.includes(ROW), false, flag);
+      assert.equal(line.collectorFails.includes(READ_ROW), false, flag);
+    });
+  }
+});
+
+test("HYK-521 R4: 낮 회차에 봇 병합을 봄 -> 뒤 회차가 읽기 실패로 끝남 -> 마감 줄에 «모르는계정병합» 이 남음", async () => {
+  await withRig(1, async (rig) => {
+    rig.fetch.mergedBy[1] = BOT_MERGER;
+    const seen = await cycle(rig, 0);
+    const bad = await cycle(rig, 0, {
+      now: NOW + 25 * HOUR,
+      git: failingGit(rig, "--no-merges"),
+    });
+    assert.equal(rowOf(bad.reportText), "");
+    const line = closeDay([seen.dailyTick, bad.dailyTick]);
+    assert.equal(line.collectorFails.includes(ROW), true);
+  });
+});
+
+test("HYK-521 R5: 본 것과 읽기 실패가 한 회차에 같이 -> «모르는계정병합» FAIL 하나에 까닭 둘", async () => {
+  await withRig(1, async (rig) => {
+    rig.fetch.mergedBy[1] = BOT_MERGER;
+    const r = await cycle(rig, 0, { git: failingGit(rig, "--no-merges") });
+    assert.equal(
+      rowOf(r.reportText),
+      `${ROW} FAIL(모르는 계정 병합 PR#1 login=bot-fixture-a, master 첫 줄기 읽기 실패: boom)`,
+    );
+    assert.equal(readRowOf(r.reportText), "");
+    assert.equal(r.dailyTick.collectorFails.includes(ROW), true);
+    assert.equal(r.dailyTick.collectorFails.includes(READ_ROW), false);
+  });
+});
+
+test("HYK-521 R6: 마지막 회차가 읽기 실패 -> 그날이 끊기고 까닭에 «병합기록읽기»", async () => {
+  await withRig(1, async (rig) => {
+    rig.fetch.mergedBy[1] = HANYONG;
+    const good = await cycle(rig, 0);
+    const bad = await cycle(rig, 1, { git: failingGit(rig, "--no-merges") });
+    const line = closeDay([good.dailyTick, bad.dailyTick]);
+    const streak = core.computeConfirmedZeroStreak({
+      lines: [line],
+      nowMs: Date.parse("2026-11-14T12:00:00+09:00"),
+    });
+    assert.equal(
+      streak.lastBreak.reasons.some((x) => x.includes(READ_ROW)),
+      true,
+    );
+    assert.equal(line.collectorFails.includes(ROW), false);
+  });
+});
+
+test("HYK-521 D13: 한용만 병합 · 책임자만 병합 · 창 안 병합 0 -> 셋 다 OK · 끊김 사유 0", async () => {
+  for (const [prCount, merger] of [
+    [1, HANYONG],
+    [1, DELEGATE],
+    [0, null],
+  ]) {
+    await withRig(prCount, async (rig) => {
+      rig.fetch.mergedBy[1] = merger;
+      const r = await cycle(rig, 0);
+      assert.equal(rowOf(r.reportText), ROW_OK);
+      assert.equal(r.dailyTick.collectorFails.includes(ROW), false);
+    });
+  }
+});
+
+test("HYK-521 D13b: 한 회차에 정상 병합 둘(몫 1) -> 미조회 1 로 세고 OK · 다음 회차에 채워짐 · 한도 초과 -> OK · 수만 적음", async () => {
+  await withRig(2, async (rig) => {
+    rig.fetch.mergedBy[1] = HANYONG;
+    rig.fetch.mergedBy[2] = HANYONG;
+    const one = await cycle(rig, 0);
+    assert.equal(accountLine(one.reportText), accounts([1, 0, 0, 0, 0, 1, 0]));
+    assert.equal(rowOf(one.reportText), ROW_OK);
+    const two = await cycle(rig, 1);
+    assert.equal(accountLine(two.reportText), accounts([2, 0, 0, 0, 0, 0, 0]));
+  });
+  await withRig(1, async (rig) => {
+    rig.fetch.behavior[rig.repo.mergeShas[0]] = "http403";
+    const r = await cycle(rig, 0);
+    assert.equal(accountLine(r.reportText), accounts([0, 0, 0, 0, 0, 0, 1]));
+    assert.equal(rowOf(r.reportText), ROW_OK);
+  });
+});
+
+const comment = (id, user) => ({
+  id,
+  user,
+  created_at: CR_AT_ISO,
+  issue_url: "u",
+  pull_request_url: "u",
+});
+
+test("HYK-521 D8: 위임 댓글 · 변경 요청 -> 사람 0 · 위임 따로 · 봇 0 · 같은 이름 다른 id 는 사람", async () => {
+  await withRig(1, async (rig) => {
+    const review = (id, user) => ({
+      id,
+      user,
+      state: "CHANGES_REQUESTED",
+      submitted_at: CR_AT_ISO,
+    });
+    const collect = (issueComments, reviewLists, carried) =>
+      report.collectGithubHumanActions({
+        fetchJson: async ({ url }) => ({
+          ok: true,
+          status: 200,
+          json: url.includes("/issues/comments") ? issueComments : [],
+        }),
+        git: report.createProcessGitPort(rig.repo.dir),
+        allowlistPath: ALLOWLIST_PATH,
+        botAccountsPath: BOTS_PATH,
+        windowStartMs: NOW - 24 * HOUR,
+        windowEndMs: NOW,
+        budget: 3,
+        reviewLists,
+        changeRequestCarry: { records: carried, skipped: 0 },
+      });
+    const g = await collect(
+      [comment(1, DELEGATE)],
+      [[review(2, DELEGATE)]],
+      [{ id: "3", login: "1ttrara", atMs: NOW - HOUR }],
+    );
+    assert.equal(g.humanTotal, 0);
+    assert.equal(g.botSkipped, 0);
+    assert.deepEqual(g.humanEventIds, []);
+    assert.deepEqual(g.delegate, { comments: 1, changeRequests: 2 });
+    const other = await collect(
+      [comment(4, { login: "1ttrara", id: 1 })],
+      [],
+      [],
+    );
+    assert.equal(other.humanTotal, 1);
+    assert.deepEqual(other.delegate, { comments: 0, changeRequests: 0 });
+    rig.fetch.mergedBy[1] = DELEGATE;
+    const r = await cycle(rig, 0);
+    assert.ok(r.reportText.includes("위임 댓글 0 · 위임 변경 요청 0"));
+  });
+});
+
+test("HYK-521 D9: 게이트 3 결정 PR 을 위임 계정이 병합 -> «명단 밖» · 확인 0", async () => {
+  await withRig(1, async (rig) => {
+    const pr = {
+      number: 77,
+      base: { ref: "gate3-record" },
+      head: { ref: "g3-20261113-0900" },
+      title: "[게이트3 승인 기록] #20261113-0900 결정",
+      user: BOT_MERGER,
+      state: "closed",
+      merged_at: new Date(NOW - 30 * MIN).toISOString(),
+    };
+    const run = (mergedBy) =>
+      report.collectGate3Record({
+        fetchJson: async ({ url }) => ({
+          ok: true,
+          status: 200,
+          json: url.endsWith("/pulls/77") ? { merged_by: mergedBy } : [pr],
+        }),
+        git: report.createProcessGitPort(rig.repo.dir),
+        allowlistPath: ALLOWLIST_PATH,
+        botAccountsPath: BOTS_PATH,
+        windowStartMs: NOW - 24 * HOUR,
+        windowEndMs: NOW,
+        budget: 2,
+        recordBase: "gate3-record",
+      });
+    const delegated = await run(DELEGATE);
+    assert.equal(delegated.confirmed, 0);
+    assert.equal(delegated.invalidNotAllowlisted, 1);
+    assert.equal((await run(HANYONG)).confirmed, 1);
+  });
 });

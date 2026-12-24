@@ -365,8 +365,53 @@ function isWellFormedAllowlistSchema(parsed) {
     isNonEmptyString(parsed.repo) &&
     Array.isArray(parsed.approvers) &&
     parsed.approvers.length > 0 &&
-    parsed.approvers.every(isWellFormedApprover)
+    parsed.approvers.every(isWellFormedApprover) &&
+    isWellFormedDelegates(parsed)
   );
+}
+
+// HYK-521 -- 위임(책임자 전용) 계정 칸. 없으면 옛 명단 그대로. 승인자와 login(대소문자 무관) 이나 id 가 겹치면 명단 전체가 깨짐
+// (위임 계정이 승인자로 읽히는 길을 막는다).
+function isWellFormedDelegates({ approvers, delegates }) {
+  if (delegates === undefined) return true;
+  return (
+    Array.isArray(delegates) &&
+    delegates.every(
+      (d) =>
+        isWellFormedApprover(d) &&
+        approvers.every(
+          (a) =>
+            a.id !== d.id && a.login.toLowerCase() !== d.login.toLowerCase(),
+        ),
+    )
+  );
+}
+
+export const MERGED_BY_KIND = Object.freeze({
+  APPROVER: "approver",
+  DELEGATE: "delegate",
+  UNKNOWN: "unknown",
+  UNREADABLE: "unreadable",
+});
+
+const isListedAccount = (list, who) =>
+  list.some((a) => a.login === who.login && a.id === who.id);
+
+// 병합된 PR 상세의 merged_by 를 넷 중 하나로 가른다(login 과 id 가 둘 다 같아야 그 명단의 계정이다).
+function classifyMergedBy(mergedBy, { approvers, delegates }) {
+  if (!isWellFormedApprover(mergedBy)) {
+    return { merged_by_kind: MERGED_BY_KIND.UNREADABLE };
+  }
+  let kind = MERGED_BY_KIND.UNKNOWN;
+  if (isListedAccount(approvers, mergedBy)) kind = MERGED_BY_KIND.APPROVER;
+  else if (isListedAccount(delegates, mergedBy)) kind = MERGED_BY_KIND.DELEGATE;
+  return { merged_by_kind: kind, merged_by_login: mergedBy.login };
+}
+
+// 판정 증거에 싣는 병합 계정 칸. 위임 칸이 없는 명단 · 병합되지 않은 PR 은 칸을 만들지 않는다. 승인 판정(status · reason)에는 닿지 않는다.
+function mergedByEvidence(pull, allowlist) {
+  if (allowlist.delegates === undefined || pull?.merged !== true) return {};
+  return classifyMergedBy(pull.merged_by, allowlist);
 }
 
 // safeFetchJson -- 주입된 fetchJson이 throw해도 이 모듈 안 **모든** 직접
@@ -609,7 +654,11 @@ async function measurePullDetail({
     return { ok: false, reason: APPROVAL_REASON.PR_NOT_MERGED };
   }
   if (pull.base.ref !== protectedBranchName) {
-    return { ok: false, reason: APPROVAL_REASON.BASE_NOT_PROTECTED_BRANCH };
+    return {
+      ok: false,
+      reason: APPROVAL_REASON.BASE_NOT_PROTECTED_BRANCH,
+      pull,
+    };
   }
   return { ok: true, pull };
 }
@@ -854,6 +903,7 @@ async function resolvePullData({
       reason: detail.reason,
       detail: detail.detail,
       evidence: { pull_number: pullNumber },
+      pull: detail.pull,
     };
   }
 
@@ -868,6 +918,7 @@ async function resolvePullData({
       reason: reviewsResult.reason,
       detail: reviewsResult.detail,
       evidence: { pull_number: pullNumber },
+      pull: detail.pull,
     };
   }
 
@@ -933,10 +984,15 @@ export function createGitHubApprovalPort(deps = {}) {
         sha,
         protectedBranchName: context.branch.protectedBranchName,
       });
+      const mergedBy = mergedByEvidence(
+        pullData.pull,
+        context.allowlistResult.allowlist,
+      );
       if (!pullData.ok) {
         return verdictFor(pullData.reason, {
           ...context.baseEvidence,
           ...pullData.evidence,
+          ...mergedBy,
           detail: pullData.detail,
           rest_call_count: state.count,
         });
@@ -952,6 +1008,7 @@ export function createGitHubApprovalPort(deps = {}) {
         ...context.baseEvidence,
         pull_number: pullData.pullNumber,
         ...evidenceForDecision(decision, pullData.pull, sha),
+        ...mergedBy,
         rest_call_count: state.count,
       };
       if (decision.approved) {

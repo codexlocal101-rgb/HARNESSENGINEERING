@@ -1753,3 +1753,123 @@ test("readApproverAllowlist: missing arguments -> ok:false/INVALID_ARGUMENTS", a
   assert.equal(result.ok, false);
   assert.equal(result.reason, APPROVAL_REASON.INVALID_ARGUMENTS);
 });
+
+// ---- HYK-521 위임(책임자 전용) 계정 -- 병합한 계정 가르기 ----------------------
+
+const DELEGATE = { login: "1ttrara", id: 373003961 };
+
+async function mergedByVerdict({
+  mergedBy,
+  delegates = [DELEGATE],
+  reviews = pull71ReviewJson(),
+  detail = {},
+  reviewsStatus,
+}) {
+  const pullDetail = pull71DetailJson({
+    ...(mergedBy === undefined ? {} : { merged_by: mergedBy }),
+    ...detail,
+  });
+  const routes = normalRoutes({
+    headSha: PULL_71_BASE_SHA,
+    pullDetail,
+    reviews,
+  });
+  if (reviewsStatus) {
+    routes.unshift(["/pulls/71/reviews", () => errorResp(reviewsStatus)]);
+  }
+  return isHumanApprovedFor({
+    routes,
+    git: normalGitPort({
+      blobs: {
+        [ALLOWLIST_PATH]: allowlistJsonText(
+          delegates === null ? {} : { delegates },
+        ),
+      },
+    }),
+  });
+}
+
+test("HYK-521: merged_by 를 한용 · 책임자 · 모르는 계정 · 못 읽음 넷으로 가른다(승인 판정 · 호출 수는 그대로)", async () => {
+  for (const [mergedBy, kind, login] of [
+    [OWNER, "approver", "hykim82"],
+    [DELEGATE, "delegate", "1ttrara"],
+    [{ login: "1ttrara", id: 1 }, "unknown", "1ttrara"],
+    [{ login: "someone", id: DELEGATE.id }, "unknown", "someone"],
+    [BOT_AUTHOR, "unknown", "codexlocal101-rgb"],
+    [undefined, "unreadable", undefined],
+    [{ login: "1ttrara" }, "unreadable", undefined],
+  ]) {
+    const { verdict, calls } = await mergedByVerdict({ mergedBy });
+    assert.equal(verdict.status, APPROVAL_STATUS.APPROVED, kind);
+    assert.equal(verdict.evidence.merged_by_kind, kind);
+    assert.equal(verdict.evidence.merged_by_login, login);
+    assert.equal(calls.length, 5, "REST 호출 수 무변");
+  }
+});
+
+test("HYK-521: 책임자의 승인 리뷰는 한용 승인이 아니다 · 리뷰 조회 실패 · 보호 브랜치 아닌 base 에서도 병합한 계정은 싣는다", async () => {
+  const delegateReview = pull71ReviewJson({ user: DELEGATE });
+  const own = await mergedByVerdict({
+    mergedBy: DELEGATE,
+    reviews: delegateReview,
+  });
+  assert.equal(own.verdict.status, APPROVAL_STATUS.NOT_APPROVED);
+  assert.equal(own.verdict.evidence.merged_by_kind, "delegate");
+
+  const noReviews = await mergedByVerdict({
+    mergedBy: BOT_AUTHOR,
+    reviewsStatus: 500,
+  });
+  assert.equal(noReviews.verdict.status, APPROVAL_STATUS.UNDECIDABLE);
+  assert.equal(noReviews.verdict.evidence.merged_by_kind, "unknown");
+
+  const otherBase = await mergedByVerdict({
+    mergedBy: BOT_AUTHOR,
+    detail: { base: { ref: "side" } },
+  });
+  assert.equal(otherBase.verdict.status, APPROVAL_STATUS.UNDECIDABLE);
+  assert.equal(otherBase.verdict.evidence.merged_by_kind, "unknown");
+});
+
+test("HYK-521: delegates 없는 명단은 증거에 병합 계정 칸이 없다 · 열린 PR 도 없다", async () => {
+  const old = await mergedByVerdict({
+    mergedBy: BOT_AUTHOR,
+    delegates: null,
+  });
+  assert.equal(old.verdict.status, APPROVAL_STATUS.APPROVED);
+  assert.equal("merged_by_kind" in old.verdict.evidence, false);
+  assert.equal("merged_by_login" in old.verdict.evidence, false);
+  const open = await mergedByVerdict({ detail: { merged: false } });
+  assert.equal(open.verdict.evidence.reason, APPROVAL_REASON.PR_NOT_MERGED);
+  assert.equal("merged_by_kind" in open.verdict.evidence, false);
+});
+
+test("HYK-521 D6: delegates 모양 오류 · approvers 와 login 또는 id 겹침 -> 명단 전체가 깨짐 · 승인 0", async () => {
+  for (const delegates of [
+    null,
+    "1ttrara",
+    {},
+    [{ login: "1ttrara" }],
+    [{ id: 373003961 }],
+    [{ login: "", id: 373003961 }],
+    [{ login: "hykim82", id: 1 }],
+    [{ login: "HYKIM82", id: 1 }],
+    [{ login: "someone", id: 286230306 }],
+    [DELEGATE, { login: "hykim82", id: 286230306 }],
+  ]) {
+    const { verdict } = await isHumanApprovedFor({
+      git: normalGitPort({
+        blobs: {
+          [ALLOWLIST_PATH]: allowlistJsonText({ delegates }),
+        },
+      }),
+    });
+    const label = JSON.stringify(delegates);
+    assert.equal(verdict.status, APPROVAL_STATUS.UNDECIDABLE, label);
+    assert.equal(
+      verdict.evidence.reason,
+      APPROVAL_REASON.ALLOWLIST_MALFORMED,
+      label,
+    );
+  }
+});
