@@ -125,11 +125,12 @@ function restInput({
   today = null,
   fromDay = REST_FROM,
   maxAwakeMinutes = MAX_AWAKE_MIN,
+  deliveries = [],
 } = {}) {
   return {
     fromDay,
     maxAwakeMinutes,
-    evidence: { markers, sleeps, unreadable },
+    evidence: { markers, sleeps, unreadable, deliveries },
     today,
   };
 }
@@ -1545,7 +1546,13 @@ const v4Config = (over = {}) =>
     ...over,
   });
 
-// 보고서 바이트 비교 칸이 있어 «경로 값» 이 회차마다 달라지면 안 된다 -- 보고 입력 폴더는 시험 파일 하나에 하나(합성 · 없는 파일 경로)다.
+// 보고서 바이트 비교 칸이 있어 «경로 값» 이 회차마다 달라지면 안 된다 -- 보고 입력 폴더는 시험 파일 하나에 하나(합성 · 배달 영수증만 빈 파일 · 나머지는 없는 파일 경로)다.
+// 배달 0건 = 빈 합성 영수증 파일(파일 없음은 «배달 모름» 이라 쉼 판정이 안 된다).
+const emptyReceipts = (root) => {
+  const file = path.join(root, "none.jsonl");
+  fs.writeFileSync(file, "", "utf8");
+  return file;
+};
 let sharedRunRoot = null;
 async function runReport(repoDir, nowMs, extra = {}) {
   sharedRunRoot ??= tmpDir("nc-rest-night-run-");
@@ -1553,7 +1560,7 @@ async function runReport(repoDir, nowMs, extra = {}) {
   return report.runPartialCountOnce({
     now: nowMs,
     repoRoot: repoDir,
-    dispatchReceiptsPath: path.join(root, "none.jsonl"),
+    dispatchReceiptsPath: emptyReceipts(root),
     watchLogPath: path.join(root, "watch.log"),
     extraRepoRoots: [],
     archiveRoot: path.join(root, "archive-missing"),
@@ -1799,7 +1806,7 @@ async function runStep({ configText, nowMs, lines, ports }) {
     restPorts: ports,
     options: {
       repoRoot: repo,
-      dispatchReceiptsPath: path.join(root, "none.jsonl"),
+      dispatchReceiptsPath: emptyReceipts(root),
       watchLogPath: path.join(root, "watch.log"),
       extraRepoRoots: [],
       archiveRoot: path.join(root, "archive-missing"),

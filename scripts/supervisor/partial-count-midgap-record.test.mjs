@@ -421,6 +421,7 @@ const REST_INPUT = {
       },
     ],
     unreadable: [],
+    deliveries: [],
   },
   today: { firstTickAtMs: NOW8, windowStartMs: NOW8 - DAY },
 };
@@ -433,7 +434,7 @@ const KINDS = [
   },
 ];
 
-test("W8 같은 일별 줄 묶음을 midGaps 있는 판 · 없는 판 둘로 -- parseDailyLines(깨진 줄 0) · 연속 확인-0 줄 · 계수 범위 줄(쉼 없는 판 · 있는 판) · 자격 줄이 바이트 같다", () => {
+test("W8 같은 일별 줄 묶음을 midGaps 있는 판 · 없는 판 둘로(중간 공백을 덮는 절전 없음) -- parseDailyLines(깨진 줄 0) · 연속 확인-0 줄 · 계수 범위 줄(쉼 없는 판 · 있는 판) · 자격 줄이 바이트 같다", () => {
   const plain = BASE_DAYS();
   const rich = withMidGaps(BASE_DAYS());
   assert.notEqual(
@@ -495,7 +496,7 @@ test("W8 같은 일별 줄 묶음을 midGaps 있는 판 · 없는 판 둘로 -- 
   assert.equal(JSON.parse(a.restOn).sleptDays, 0);
 });
 
-test("W8 쉼 증거 있는 판 -- dayGapIntervals 를 지나는 계수 경로: 중간 공백 있는 줄의 끊김 사유가 «관측 공백 N구간» 그대로(새 칸을 읽지 않는다)", () => {
+test("W8 쉼 증거 있는 판 -- dayGapIntervals 를 지나는 계수 경로: 중간 공백을 덮는 절전이 없으면 끊김 사유가 «관측 공백 N구간» 그대로", () => {
   const rich = withMidGaps(BASE_DAYS());
   const plain = BASE_DAYS();
   // 12-17 한 줄만 · 어제 = 12-17 이 되게 now = 12-18 01:00.
@@ -521,7 +522,7 @@ test("W8 쉼 증거 있는 판 -- dayGapIntervals 를 지나는 계수 경로: �
   assert.deepEqual(
     b.lastBreak.reasons,
     ["관측 공백 1구간"],
-    "중간 공백은 이번 조각에서 여전히 끊김 사유",
+    "절전 증거가 없는 중간 공백은 끊김 사유 그대로",
   );
   assert.equal(b.days, 0);
 });
@@ -565,10 +566,13 @@ let sharedRoot = null;
 async function reportText(lines, scopeJson, restSource) {
   sharedRoot ??= tmp();
   const root = sharedRoot;
+  // 배달 0건 = 빈 합성 영수증 파일(파일 없음은 «배달 모름» 이라 쉼 판정이 안 된다).
+  const receipts = path.join(root, "none.jsonl");
+  fs.writeFileSync(receipts, "", "utf8");
   const result = await report.runPartialCountOnce({
     now: NOW8,
     repoRoot: root,
-    dispatchReceiptsPath: path.join(root, "none.jsonl"),
+    dispatchReceiptsPath: receipts,
     watchLogPath: path.join(root, "watch.log"),
     extraRepoRoots: [],
     archiveRoot: path.join(root, "archive-missing"),
@@ -678,7 +682,7 @@ test("W9 계수 경로 모의 하루(회차 -> recordDailyTick -> 날 넘김 -> 
   assert.equal(state.day, "2026-12-24");
 });
 
-test("W9 같은 모의 하루를 읽는 계수 경로(computeConfirmedZeroStreak · computeMachineScope · dayGapIntervals 경유): 끊김 사유 문자열은 키 없는 줄과 같다", () => {
+test("W9 같은 모의 하루를 읽는 계수 경로(computeConfirmedZeroStreak · computeMachineScope · dayGapIntervals 경유): 연속 확인-0 끊김 사유는 키 없는 줄과 같고, 계수 범위(쉼 켜짐)는 새벽 중간 공백을 쉼으로 풀어 «관측 공백» 사유가 빠진다", () => {
   const { closed } = simulateDay2223();
   const l22 = closed[0];
   const l23 = closed[1];
@@ -698,7 +702,7 @@ test("W9 같은 모의 하루를 읽는 계수 경로(computeConfirmedZeroStreak
     true,
     "끊김 사유에 «관측 공백 1구간»",
   );
-  // 계수 범위 경로(dayGapIntervals 를 지난다 · 쉼 켜짐) -- 새 칸이 있어도 없어도 같다.
+  // 계수 범위 경로(dayGapIntervals 를 지난다 · 쉼 켜짐) -- 새 칸이 있으면 새벽 중간 공백이 쉼, 없으면 옛 규칙 = 끊김.
   const rest = {
     fromDay: "2026-12-10",
     maxAwakeMinutes: 20,
@@ -713,6 +717,7 @@ test("W9 같은 모의 하루를 읽는 계수 경로(computeConfirmedZeroStreak
         },
       ],
       unreadable: [],
+      deliveries: [],
     },
     today: { firstTickAtMs: nowMs, windowStartMs: nowMs - DAY },
   };
@@ -728,12 +733,17 @@ test("W9 같은 모의 하루를 읽는 계수 경로(computeConfirmedZeroStreak
     ...SCOPE_CFG,
     rest,
   });
-  assert.deepEqual(
-    scopeWith,
-    scopeWithout,
-    "이번 조각은 중간 공백을 쉼으로 풀지 않는다(판정은 다음 조각)",
-  );
+  // 손값: 표지 00:55 -> 절전 01:19:35 ~ 08:28:30 · 깨어 있던 토막 6분 5초 · 15분 -> «관측 공백» 사유가 빠진다. 이 모의 줄은 GitHub 칸이 없어 12-23 끊김 자체는 남는다.
   assert.equal(scopeWith.lastBreak.day, "2026-12-23");
+  assert.deepEqual(scopeWith.lastBreak.reasons, [
+    "GitHub 사람 손 조작 칸 없음",
+  ]);
+  // 새 칸이 없는 줄 = 옛 규칙.
+  assert.equal(scopeWithout.lastBreak.day, "2026-12-23");
+  assert.deepEqual(scopeWithout.lastBreak.reasons, [
+    "관측 공백 1구간",
+    "GitHub 사람 손 조작 칸 없음",
+  ]);
 });
 
 // ===========================================================================================================================
