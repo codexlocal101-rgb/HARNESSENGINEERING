@@ -527,6 +527,22 @@ function buildGate4CacheLines(gate4) {
   return lines;
 }
 
+// HYK-521 -- 병합한 계정별 수. 한용 승인 수(위 줄)와 «별개» 이고 더하지 않는다. 위임 칸이 없는 명단(mergeAccounts 없음) = 줄 0개.
+function renderGate4MergeAccountLines(gate4) {
+  const counts = gate4.mergeAccounts?.counts;
+  if (!counts) return [];
+  const both = gate4.mergeAccounts.bothPulls.map((n) => `PR#${n}`);
+  const bothNote =
+    both.length > 0
+      ? ` · 한용 승인 + 책임자 병합 ${both.length}건 = 같은 한 사건(${both.join(" · ")})`
+      : "";
+  return [
+    `  · 병합한 계정(명단에 위임 칸 있음 · 한용 승인 수와 별개): 한용 ${counts.approver} · 책임자 ${counts.delegate}` +
+      ` · 모르는 계정 ${counts.unknown} · 못 읽음 ${counts.unreadable} · 옛 캐시라 모름 ${counts.oldCache}` +
+      ` · 미조회 ${counts.unchecked} · 조회 실패 ${counts.lookupFailed}${bothNote}`,
+  ];
+}
+
 // gateExtras = {gate3Record, gate3RecordStatus, linearBinding} -- 셋 다 «별개 입력»(커버리지 · 확인 수에 더하지 않는다 · 없으면 줄 0개).
 function buildGaSection(gate4, auxNote, gateAux, gateExtras = {}) {
   const { gate3Record, gate3RecordStatus, linearBinding } = gateExtras;
@@ -547,6 +563,7 @@ function buildGaSection(gate4, auxNote, gateAux, gateExtras = {}) {
         `  · 확인 사건: ${ev.sha.slice(0, 7)} PR#${ev.pullNumber} 승인자 ${ev.reviewerLogin} (승인+병합 결속 1사건${cacheMark})`,
       );
     }
+    lines.push(...renderGate4MergeAccountLines(gate4));
   } else {
     lines.push(`- 외부 독립 앵커로 확인: UNKNOWN(${gate4.reason})`);
   }
@@ -1496,6 +1513,16 @@ function nextMidGapsColumn({ base, gap, nowMs }) {
   return midGaps.length > DAILY_MID_GAPS_CAP ? {} : { midGaps };
 }
 
+// HYK-521 -- 모르는 계정 병합 진단 행 이름(끊김 사유 · selfcheck 가 같은 글자를 읽는다). 이 이름만은 그날 앞 회차에 있었으면
+// 마지막 회차까지 남긴다(다른 이름은 마지막 회차 값 그대로 · 한 번도 없던 날은 옛 줄과 같다).
+export const UNKNOWN_MERGE_ACCOUNT_ROW = "모르는계정병합";
+
+const keepMergeAccountFail = (before, now) =>
+  before?.includes(UNKNOWN_MERGE_ACCOUNT_ROW) &&
+  !now.includes(UNKNOWN_MERGE_ACCOUNT_ROW)
+    ? [...now, UNKNOWN_MERGE_ACCOUNT_ROW]
+    : now;
+
 // 이 회차를 오늘 상태에 적는다 -- 값은 덮어쓰고(마지막 회차 값) 동시 배달은 최대, 공백은 누적.
 // 확인 사건 식별자는 «덮어쓰지 않고 합집합»(마감 때 확인 값을 만든다).
 // 간격 기준점 = 오늘 첫 회차면 00:00, 아니면 직전 회차. 초과(> 20분)만 공백(정확히 20분은 아님).
@@ -1541,7 +1568,7 @@ export function recordDailyTick({ state, nowMs, tick, concurrentActive }) {
     gapTotalMs: base.gapTotalMs + (gap ? spanMs : 0),
     lnConfirmed: t.lnConfirmed,
     lnUnchecked: t.lnUnchecked,
-    collectorFails: t.collectorFails,
+    collectorFails: keepMergeAccountFail(base.collectorFails, t.collectorFails),
     delivered: t.delivered,
     uncountedExampleIds: t.uncountedExampleIds,
     uncountedVersion: t.uncountedVersion,

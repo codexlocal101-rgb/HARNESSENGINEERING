@@ -31,6 +31,7 @@ import {
   computeQualification,
   renderQualificationLine,
 } from "./partial-count-core.mjs";
+import * as core from "./partial-count-core.mjs";
 
 // 실물 watch.log 한 줄과 같은 형식(reach-report.test.mjs의 관례 재사용).
 // verdict 인자로 최상위 판정(PROGRESSING/WAITING_HUMAN_GATE)을 바꾼다.
@@ -927,4 +928,29 @@ test("D3 ⑵ UNDECIDABLE 0 이면 사유 칸이 없고(기존 문면 그대로) 
     baseInput({ gate4: gate4WithUndecidable() }),
   );
   assert.ok(unknown.includes("UNDECIDABLE 2(사유 미상) · 미조회(예산) 0건"));
+});
+
+test("HYK-521 하루 안 유지: «모르는계정병합» 만 마지막 회차까지 남고 · 다른 이름은 마지막 회차 값 · 이 이름이 없던 날은 회차 값 그대로", () => {
+  const ROW = "모르는계정병합";
+  const run = (perTickFails) => {
+    let state = null;
+    perTickFails.forEach((collectorFails, i) => {
+      state = core.recordDailyTick({
+        state,
+        nowMs: Date.parse(`2026-11-13T12:${10 + i}:00+09:00`),
+        tick: { collectorFails },
+      });
+    });
+    return state.collectorFails;
+  };
+  assert.deepEqual(run([[ROW, "watch.log"], ["독립ㄴ수집기"]]), [
+    "독립ㄴ수집기",
+    ROW,
+  ]);
+  assert.deepEqual(run([[ROW], [], [ROW, "watch.log"]]), [ROW, "watch.log"]);
+  assert.deepEqual(run([["watch.log"], []]), []);
+  assert.deepEqual(run([[], ["watch.log", "독립ㄴ수집기"]]), [
+    "watch.log",
+    "독립ㄴ수집기",
+  ]);
 });
