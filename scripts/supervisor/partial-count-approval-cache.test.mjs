@@ -1879,6 +1879,12 @@ test("HYK-521 D5b 재조회 실패: 이미 본 «모르는 계정» 병합은 �
       rowOf(r.reportText),
       `${ROW} FAIL(모르는 계정 병합 PR#1 login=bot-fixture-a)`,
     );
+    // 실패한 조회가 덮어쓴 캐시 항목에도 병합 계정이 남아 그다음 회차도 빨강이다.
+    const next = await cycle(rig, 26);
+    assert.equal(
+      rowOf(next.reportText),
+      `${ROW} FAIL(모르는 계정 병합 PR#1 login=bot-fixture-a)`,
+    );
   });
 });
 
