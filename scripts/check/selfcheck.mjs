@@ -11,6 +11,7 @@ import { runSmokeSuite } from "./selfcheck-smoke.mjs";
 import { buildReport, writeReport } from "./selfcheck-report.mjs";
 import {
   UNKNOWN_MERGE_ACCOUNT_ROW,
+  isValidDailyState,
   kstDayOf,
   parseDailyLines,
   parseKstTimestampMs,
@@ -112,15 +113,18 @@ export function buildReceipts({
   return receipts;
 }
 
-// HYK-521 -- «모르는 계정 병합» 행. 관제실 watch 파일 둘을 «읽기만» 한다(보고서의 진단 행 · 최근 7일 일별 줄).
+// HYK-521 -- «모르는 계정 병합» 행. 관제실 watch 파일 셋을 «읽기만» 한다(보고서의 진단 행 · 최근 7일 일별 줄 · 오늘 상태).
 const UNKNOWN_MERGE_CHECK = {
   id: "unknown-merge-account",
   substrate: "controlroom-watch",
   owner: "ORCH",
-  expected_good: "모르는 계정 병합 0 · 최근 7일 일별 줄에 끊김 이름 0",
+  expected_good:
+    "모르는 계정 병합 0 · 최근 7일 일별 줄과 오늘 상태에 끊김 이름 0",
 };
 const MERGE_REPORT_MAX_AGE_MS = 2 * 60 * 60 * 1000;
+const MERGE_REPORT_MAX_AHEAD_MS = 5 * 60 * 1000;
 const MERGE_DAILY_LOOKBACK_MS = 7 * 24 * 60 * 60 * 1000;
+const MERGE_DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
 const MERGE_ROW_RE = new RegExp(
   `(?:: | · )${UNKNOWN_MERGE_ACCOUNT_ROW} (OK|FAIL)(?=\\(| · |$)`,
   "g",
@@ -154,13 +158,27 @@ function judgeMergeReport(text, now) {
   if (!Number.isFinite(generatedMs)) unknown.push("보고서 생성 시각을 못 읽음");
   else if (now - generatedMs > MERGE_REPORT_MAX_AGE_MS)
     unknown.push(`보고서가 2시간 넘게 낡음(생성 ${generated})`);
+  else if (generatedMs - now > MERGE_REPORT_MAX_AHEAD_MS)
+    unknown.push(`보고서 생성 시각이 5분 넘게 미래(생성 ${generated})`);
   return { red, unknown };
 }
 
+const isDayText = (day) => typeof day === "string" && MERGE_DAY_RE.test(day);
+
 function judgeMergeDaily(text, now) {
-  if (text === null) return { red: [], unknown: ["일별 파일을 못 읽음"] };
+  if (text === null)
+    return { red: [], unknown: ["일별 파일을 못 읽음"], read: 0 };
   const { lines, malformed } = parseDailyLines(text);
   const fromDay = kstDayOf(now - MERGE_DAILY_LOOKBACK_MS);
+  const recent = lines.filter((l) => isDayText(l.day) && l.day >= fromDay);
+  const badDays = lines.filter((l) => !isDayText(l.day)).length;
+  const unknown = recent
+    .filter((l) => !Array.isArray(l.collectorFails))
+    .map((l) => `일별 ${l.day} 끊김 사유 칸이 배열이 아님`);
+  if (badDays > 0)
+    unknown.push(`일별 파일에 day 가 날짜가 아닌 줄 ${badDays}개`);
+  if (malformed > 0) unknown.push(`일별 파일 깨진 줄 ${malformed}개`);
+  // 빨강은 day 모양과 무관하게 잡는다(모양 검사가 빨강을 줄이지 않게).
   const red = lines
     .filter(
       (l) =>
@@ -169,10 +187,31 @@ function judgeMergeDaily(text, now) {
         l.collectorFails.includes(UNKNOWN_MERGE_ACCOUNT_ROW),
     )
     .map((l) => `일별 ${l.day} 끊김 사유에 «${UNKNOWN_MERGE_ACCOUNT_ROW}»`);
-  return {
-    red,
-    unknown: malformed > 0 ? [`일별 파일 깨진 줄 ${malformed}개`] : [],
-  };
+  return { red, unknown, read: recent.length };
+}
+
+function parseJsonOrNull(text) {
+  try {
+    return JSON.parse(text);
+  } catch {
+    return null;
+  }
+}
+
+// 오늘 상태 -- 일별 줄로 마감되기 «전» 의 끊김은 여기에만 있다.
+function judgeMergeState(text, now) {
+  const fail = (why) => ({ red: [], unknown: [why], day: null });
+  if (text === null) return fail("오늘 상태 파일을 못 읽음");
+  const state = parseJsonOrNull(text);
+  if (!isValidDailyState(state)) return fail("오늘 상태 파일 모양이 틀림");
+  if (!Array.isArray(state.collectorFails))
+    return fail("오늘 상태의 끊김 사유 칸이 배열이 아님");
+  const red =
+    state.day >= kstDayOf(now - MERGE_DAILY_LOOKBACK_MS) &&
+    state.collectorFails.includes(UNKNOWN_MERGE_ACCOUNT_ROW)
+      ? [`오늘 상태 ${state.day} 끊김 사유에 «${UNKNOWN_MERGE_ACCOUNT_ROW}»`]
+      : [];
+  return { red, unknown: [], day: state.day };
 }
 
 export function judgeUnknownMergeAccount({
@@ -180,22 +219,16 @@ export function judgeUnknownMergeAccount({
   now,
   readFn = readFileSync,
 }) {
-  const report = judgeMergeReport(
-    readOrNull(
-      readFn,
-      join(controlRoomPath, "watch", "partial-count-report.md"),
-    ),
+  const readWatch = (name) =>
+    readOrNull(readFn, join(controlRoomPath, "watch", name));
+  const report = judgeMergeReport(readWatch("partial-count-report.md"), now);
+  const daily = judgeMergeDaily(readWatch("partial-count-daily.jsonl"), now);
+  const state = judgeMergeState(
+    readWatch("partial-count-daily-state.json"),
     now,
   );
-  const daily = judgeMergeDaily(
-    readOrNull(
-      readFn,
-      join(controlRoomPath, "watch", "partial-count-daily.jsonl"),
-    ),
-    now,
-  );
-  const red = [...report.red, ...daily.red];
-  const unknown = [...report.unknown, ...daily.unknown];
+  const red = [...report.red, ...daily.red, ...state.red];
+  const unknown = [...report.unknown, ...daily.unknown, ...state.unknown];
   const { id } = UNKNOWN_MERGE_CHECK;
   if (red.length > 0) return { id, status: "DRIFT", evidence: red };
   if (unknown.length > 0)
@@ -203,7 +236,9 @@ export function judgeUnknownMergeAccount({
   return {
     id,
     status: "ALIVE",
-    evidence: ["보고서 행 OK · 최근 7일 일별 줄에 이름 0"],
+    evidence: [
+      `보고서 행 OK · 최근 7일 일별 줄 ${daily.read}개에 이름 0 · 오늘 상태 ${state.day} 에 이름 0`,
+    ],
   };
 }
 

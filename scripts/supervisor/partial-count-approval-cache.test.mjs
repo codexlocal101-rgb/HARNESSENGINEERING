@@ -2002,7 +2002,14 @@ test("HYK-521 D11: 낮 회차 빨강 · 마지막 회차에는 창 밖 -> 그날
   });
 });
 
-test("HYK-521 D12: 병합 커밋이 아닌 master 커밋 1 -> 빨강 · git 읽기 실패 -> 빨강 · 후보 목록 실패 -> 빨강", async () => {
+const READ_ROW = "병합기록읽기";
+const readRowOf = (text) => {
+  const line = lineOf(text, "- 수집 성공/실패:");
+  const at = line.indexOf(`${READ_ROW} `);
+  return at < 0 ? "" : line.slice(at);
+};
+
+test("HYK-521 D12: 병합 커밋이 아닌 master 커밋 1 -> 빨강 · 첫 줄기 읽기 실패(본 것 0) -> «병합기록읽기» 빨강 · 후보 목록 실패 + 본 커밋 -> 까닭 둘", async () => {
   await withRig(1, async (rig) => {
     rig.fetch.mergedBy[1] = HANYONG;
     const direct = commitTree(rig.repo.dir, {
@@ -2027,15 +2034,129 @@ test("HYK-521 D12: 병합 커밋이 아닌 master 커밋 1 -> 빨강 · git 읽�
     });
     const noRead = await cycle(rig, 1, { git: failing("--no-merges") });
     assert.equal(
-      rowOf(noRead.reportText),
-      `${ROW} FAIL(master 첫 줄기 읽기 실패: boom)`,
+      readRowOf(noRead.reportText),
+      `${READ_ROW} FAIL(못 읽었다(본 것 없음) · master 첫 줄기 읽기 실패: boom)`,
     );
     const noList = await cycle(rig, 2, { git: failing("--merges") });
     assert.equal(
       rowOf(noList.reportText),
-      `${ROW} FAIL(병합 후보 조회 실패: boom)`,
+      `${ROW} FAIL(병합 커밋이 아닌 master 커밋 ${direct.slice(0, 8)}, 병합 후보 조회 실패: boom)`,
     );
     assert.equal(noList.dailyTick.collectorFails.includes(ROW), true);
+  });
+});
+
+// git 읽기 중 flag 를 든 호출만 실패시킨다("--no-merges" = 첫 줄기 · "--merges" = 후보 목록).
+const failingGit = (rig, flag) => {
+  const port = report.createProcessGitPort(rig.repo.dir);
+  return {
+    run: (args) =>
+      args.includes(flag)
+        ? { code: 1, stdout: "", stderr: "boom" }
+        : port.run(args),
+  };
+};
+// 그날 회차들을 차례로 상태에 적고 자정에 마감한 줄.
+const closeDay = (ticks) => {
+  const at = (iso) => Date.parse(iso);
+  let state = null;
+  ticks.forEach((tick, i) => {
+    state = core.recordDailyTick({
+      state,
+      nowMs: at(`2026-11-13T${12 + i}:00:00+09:00`),
+      tick,
+    });
+  });
+  return core.rolloverDailyState({
+    state,
+    nowMs: at("2026-11-14T00:00:00+09:00"),
+    closedDays: new Set(),
+  }).closedLine;
+};
+const assertReadFailOnly = (r, expected) => {
+  assert.equal(rowOf(r.reportText), "");
+  const row = readRowOf(r.reportText);
+  assert.equal(row, `${READ_ROW} FAIL(${expected})`);
+  assert.equal(row.includes("모르는"), false);
+  assert.equal(r.dailyTick.collectorFails.includes(READ_ROW), true);
+  assert.equal(r.dailyTick.collectorFails.includes(ROW), false);
+};
+
+test("HYK-521 R1: 본 것 0 · 첫 줄기 읽기 실패 -> «병합기록읽기» FAIL · «모르는계정병합» 행 없음", async () => {
+  await withRig(1, async (rig) => {
+    rig.fetch.mergedBy[1] = HANYONG;
+    const r = await cycle(rig, 0, { git: failingGit(rig, "--no-merges") });
+    assertReadFailOnly(
+      r,
+      "못 읽었다(본 것 없음) · master 첫 줄기 읽기 실패: boom",
+    );
+  });
+});
+
+test("HYK-521 R2: 본 것 0 · 후보 목록 읽기 실패 -> «병합기록읽기» FAIL · «모르는계정병합» 행 없음", async () => {
+  await withRig(1, async (rig) => {
+    rig.fetch.mergedBy[1] = HANYONG;
+    const r = await cycle(rig, 0, { git: failingGit(rig, "--merges") });
+    assertReadFailOnly(r, "못 읽었다(본 것 없음) · 병합 후보 조회 실패: boom");
+  });
+});
+
+test("HYK-521 R3: 낮 회차 읽기 실패 -> 다음 회차 성공 -> 그날 마감 줄에 두 이름 모두 없음", async () => {
+  for (const flag of ["--no-merges", "--merges"]) {
+    await withRig(1, async (rig) => {
+      rig.fetch.mergedBy[1] = HANYONG;
+      const bad = await cycle(rig, 0, { git: failingGit(rig, flag) });
+      const good = await cycle(rig, 1);
+      const line = closeDay([bad.dailyTick, good.dailyTick]);
+      assert.equal(line.collectorFails.includes(ROW), false, flag);
+      assert.equal(line.collectorFails.includes(READ_ROW), false, flag);
+    });
+  }
+});
+
+test("HYK-521 R4: 낮 회차에 봇 병합을 봄 -> 뒤 회차가 읽기 실패로 끝남 -> 마감 줄에 «모르는계정병합» 이 남음", async () => {
+  await withRig(1, async (rig) => {
+    rig.fetch.mergedBy[1] = BOT_MERGER;
+    const seen = await cycle(rig, 0);
+    const bad = await cycle(rig, 0, {
+      now: NOW + 25 * HOUR,
+      git: failingGit(rig, "--no-merges"),
+    });
+    assert.equal(rowOf(bad.reportText), "");
+    const line = closeDay([seen.dailyTick, bad.dailyTick]);
+    assert.equal(line.collectorFails.includes(ROW), true);
+  });
+});
+
+test("HYK-521 R5: 본 것과 읽기 실패가 한 회차에 같이 -> «모르는계정병합» FAIL 하나에 까닭 둘", async () => {
+  await withRig(1, async (rig) => {
+    rig.fetch.mergedBy[1] = BOT_MERGER;
+    const r = await cycle(rig, 0, { git: failingGit(rig, "--no-merges") });
+    assert.equal(
+      rowOf(r.reportText),
+      `${ROW} FAIL(모르는 계정 병합 PR#1 login=bot-fixture-a, master 첫 줄기 읽기 실패: boom)`,
+    );
+    assert.equal(readRowOf(r.reportText), "");
+    assert.equal(r.dailyTick.collectorFails.includes(ROW), true);
+    assert.equal(r.dailyTick.collectorFails.includes(READ_ROW), false);
+  });
+});
+
+test("HYK-521 R6: 마지막 회차가 읽기 실패 -> 그날이 끊기고 까닭에 «병합기록읽기»", async () => {
+  await withRig(1, async (rig) => {
+    rig.fetch.mergedBy[1] = HANYONG;
+    const good = await cycle(rig, 0);
+    const bad = await cycle(rig, 1, { git: failingGit(rig, "--no-merges") });
+    const line = closeDay([good.dailyTick, bad.dailyTick]);
+    const streak = core.computeConfirmedZeroStreak({
+      lines: [line],
+      nowMs: Date.parse("2026-11-14T12:00:00+09:00"),
+    });
+    assert.equal(
+      streak.lastBreak.reasons.some((x) => x.includes(READ_ROW)),
+      true,
+    );
+    assert.equal(line.collectorFails.includes(ROW), false);
   });
 });
 

@@ -757,14 +757,20 @@ function mergeAccountRedPiece({ kind, login, pullNumber }) {
     : null;
 }
 
+// «본 것»(하루 내내 남는 빨강)과 «못 읽음»(그 회차 값)은 섞지 않는다.
 const nonMergeRedPieces = (nonMerge) =>
   nonMerge.ok
     ? nonMerge.commits.map(
         (c) => `병합 커밋이 아닌 master 커밋 ${c.sha.slice(0, 8)}`,
       )
+    : [];
+
+const nonMergeReadFails = (nonMerge) =>
+  nonMerge.ok
+    ? []
     : [`master 첫 줄기 읽기 실패: ${oneLineReason(nonMerge.detail)}`];
 
-// 창 안 후보의 병합 계정별 수 + 진단 행(ok · detail). 승인 수(tally)와 섞지 않는다.
+// 창 안 후보의 병합 계정별 수 + 진단 행 재료(seen · readFails). 승인 수(tally)와 섞지 않는다.
 function summarizeMergeAccounts({ candidates, fresh, entries, nonMerge }) {
   const counts = {
     approver: 0,
@@ -795,11 +801,8 @@ function summarizeMergeAccounts({ candidates, fresh, entries, nonMerge }) {
   return {
     counts,
     bothPulls,
-    ok: red.length === 0,
-    detail:
-      red.length > 0
-        ? red.join(", ")
-        : "모르는 계정 0 · 못 읽음 0 · 병합 커밋 아닌 master 커밋 0",
+    seen: red,
+    readFails: nonMergeReadFails(nonMerge),
   };
 }
 
@@ -1265,13 +1268,17 @@ export async function collectGate4Independent(args) {
   const { gate4, merge } = await collectGate4Approvals(args);
   // 위임 칸 확인은 판정 «뒤» 에 -- 판정이 쓰는 git 호출의 순서를 바꾸지 않는다.
   if (!(await hasDelegateColumn(args))) return gate4;
-  // HYK-521 -- 후보 목록을 못 읽은 회차는 병합 계정 행도 FAIL.
+  // HYK-521 -- 후보 목록을 못 읽은 회차도 첫 줄기는 따로 읽는다(병합 커밋 아닌 커밋이 보이면 «본 것»).
+  const nonMerge = collectNonMergeMasterCommits(args);
   const mergeAccounts = merge
-    ? summarizeMergeAccounts({
-        ...merge,
-        nonMerge: collectNonMergeMasterCommits(args),
-      })
-    : { ok: false, detail: oneLineReason(gate4.reason) };
+    ? summarizeMergeAccounts({ ...merge, nonMerge })
+    : {
+        seen: nonMergeRedPieces(nonMerge),
+        readFails: [
+          oneLineReason(gate4.reason),
+          ...nonMergeReadFails(nonMerge),
+        ],
+      };
   return { ...gate4, mergeAccounts };
 }
 
@@ -4334,12 +4341,32 @@ function buildCollectors({
   return collectors;
 }
 
-// HYK-521 -- «모르는계정병합» 진단 행(명단에 위임 칸이 있을 때만). FAIL 이면 그 이름이 일별 collectorFails 로 가서 그날이 끊긴다.
+// HYK-521 -- 병합 계정 진단 행(명단에 위임 칸이 있을 때만). FAIL 이면 행 이름이 일별 collectorFails 로 간다.
+// 본 것이 있으면 «모르는계정병합»(그날 끝까지 남는다) · 못 읽기만 했으면 «병합기록읽기»(마지막 회차 값만 남는다).
+const MERGE_READ_ROW = "병합기록읽기";
+
 function buildMergeAccountCollectorEntry(gate4) {
   const m = gate4.mergeAccounts;
-  return m
-    ? { name: UNKNOWN_MERGE_ACCOUNT_ROW, ok: m.ok, detail: m.detail }
-    : null;
+  if (!m) return null;
+  if (m.seen.length > 0) {
+    return {
+      name: UNKNOWN_MERGE_ACCOUNT_ROW,
+      ok: false,
+      detail: [...m.seen, ...m.readFails].join(", "),
+    };
+  }
+  if (m.readFails.length > 0) {
+    return {
+      name: MERGE_READ_ROW,
+      ok: false,
+      detail: `못 읽었다(본 것 없음) · ${m.readFails.join(", ")}`,
+    };
+  }
+  return {
+    name: UNKNOWN_MERGE_ACCOUNT_ROW,
+    ok: true,
+    detail: "모르는 계정 0 · 못 읽음 0 · 병합 커밋 아닌 master 커밋 0",
+  };
 }
 
 // HYK-255-linear-binding-1 -- «Linear결속수집기» 진단 줄(관측 건강). ⛔ok 는 «항상 true» -- 일별 끊김 사유(failedCollectorNames -> collectorFails)에 이 수집기 실패가 들어가면

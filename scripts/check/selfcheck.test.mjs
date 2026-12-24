@@ -12,6 +12,7 @@ import {
   runSelfcheck,
 } from "./selfcheck.mjs";
 import * as selfcheck from "./selfcheck.mjs";
+import * as core from "../supervisor/partial-count-core.mjs";
 
 const REPO_ROOT = fileURLToPath(new URL("../../", import.meta.url));
 
@@ -190,11 +191,34 @@ const reportText = ({
 const dayLine = (day, collectorFails = []) =>
   JSON.stringify({ schema: "partial-count-daily/v1", day, collectorFails });
 
+const stateText = (extra = {}) =>
+  JSON.stringify({
+    schema: "partial-count-daily-state/v1",
+    day: "2026-12-24",
+    firstTickAtMs: MERGE_NOW - 60_000,
+    lastTickAtMs: MERGE_NOW - 60_000,
+    ticks: 1,
+    gapCount: 0,
+    gapTotalMs: 0,
+    collectorFails: [],
+    ...extra,
+  });
+
 function writeControlRoom(
   dir,
-  { report = reportText(), daily = [dayLine("2026-12-23")] },
+  {
+    report = reportText(),
+    daily = [dayLine("2026-12-23")],
+    state = stateText(),
+  },
 ) {
   mkdirSync(join(dir, "watch"));
+  if (state !== null)
+    writeFileSync(
+      join(dir, "watch", "partial-count-daily-state.json"),
+      state,
+      "utf8",
+    );
   if (report !== null)
     writeFileSync(
       join(dir, "watch", "partial-count-report.md"),
@@ -279,6 +303,154 @@ test("HYK-521 D14: 보고서 없음 · 행 없음 · 낡음 · 생성 시각 없
     assert.equal(row.status, "UNJUDGABLE", label);
     assert.ok(row.evidence.length > 0, label);
   }
+});
+
+const assertUnjudgable = (spec, evidence, label) => {
+  const row = judgeRow(spec);
+  assert.equal(row.status, "UNJUDGABLE", label);
+  assert.match(row.evidence.join(" "), evidence, label);
+};
+const rawDayLine = (fields) =>
+  JSON.stringify({ schema: "partial-count-daily/v1", ...fields });
+
+test("HYK-521 S1: 최근 7일 줄의 collectorFails 가 배열이 아니면 판정 못 함(날짜를 적는다)", () => {
+  for (const [label, fields] of [
+    ["칸 없음", {}],
+    ["문자열(내용이 그 이름)", { collectorFails: "모르는계정병합" }],
+    ["null", { collectorFails: null }],
+    ["객체", { collectorFails: { name: "모르는계정병합" } }],
+  ]) {
+    assertUnjudgable(
+      { daily: [rawDayLine({ day: "2026-12-23", ...fields })] },
+      /2026-12-23/,
+      label,
+    );
+  }
+});
+
+test("HYK-521 S2: day 가 날짜 글자가 아닌 줄은 판정 못 함 · 7일보다 앞선 줄의 모양 오류는 보지 않는다", () => {
+  for (const [label, fields] of [
+    ["day 없음", { collectorFails: [] }],
+    ["day 가 수", { day: 20261223, collectorFails: [] }],
+    ["day 모양 틀림", { day: "12-23", collectorFails: [] }],
+  ]) {
+    assertUnjudgable({ daily: [rawDayLine(fields)] }, /day/, label);
+  }
+  assert.equal(
+    judgeRow({
+      daily: [rawDayLine({ day: "2026-12-16", collectorFails: "x" })],
+    }).status,
+    "ALIVE",
+  );
+  assertUnjudgable(
+    { daily: [rawDayLine({ day: "2026-12-17", collectorFails: "x" })] },
+    /2026-12-17/,
+    "7일 경계",
+  );
+});
+
+test("HYK-521 S3: 보고서 생성 시각이 5분 넘게 미래면 판정 못 함(정확히 5분은 받는다)", () => {
+  const at = (generated) => ({ report: reportText({ generated }) });
+  assert.equal(judgeRow(at("2026-12-24 12:05:00 KST")).status, "ALIVE");
+  for (const [label, generated] of [
+    ["5분 1초", "2026-12-24 12:05:01 KST"],
+    ["3일 뒤", "2026-12-27 12:00:00 KST"],
+    ["13월 45일", "2026-13-45 11:50:00 KST"],
+  ]) {
+    assertUnjudgable(at(generated), /미래/, label);
+  }
+});
+
+test("HYK-521 S4: 오늘 상태에 이름이 있으면 DRIFT(보고서 OK · 일별 줄에 이름 0)", () => {
+  const withName = judgeRow({
+    state: stateText({ collectorFails: ["모르는계정병합"] }),
+  });
+  assert.equal(withName.status, "DRIFT");
+  assert.match(withName.evidence.join(" "), /2026-12-24.*모르는계정병합/);
+  const onDay = (day) =>
+    judgeRow({
+      state: stateText({ day, collectorFails: ["모르는계정병합"] }),
+    }).status;
+  assert.equal(onDay("2026-12-17"), "DRIFT");
+  assert.equal(onDay("2026-12-16"), "ALIVE");
+  assert.equal(
+    judgeRow({
+      state: stateText({
+        ticks: 0,
+        firstTickAtMs: null,
+        lastTickAtMs: null,
+      }),
+    }).status,
+    "ALIVE",
+  );
+});
+
+test("HYK-521 S4b: 오늘 상태를 못 읽거나 모양이 틀리면 판정 못 함", () => {
+  for (const [label, state] of [
+    ["파일 없음", null],
+    ["깨진 JSON", "{broken"],
+    ["모양 틀림", stateText({ schema: "other/v1" })],
+    ["칸 없음", stateText({ collectorFails: undefined })],
+    ["칸이 문자열", stateText({ collectorFails: "모르는계정병합" })],
+  ]) {
+    assertUnjudgable({ state }, /오늘 상태/, label);
+  }
+});
+
+test("HYK-521 S5: 빨강이 이긴다 -- 모양이 틀린 줄이 있어도 보고서 FAIL 은 DRIFT", () => {
+  assert.equal(
+    judgeRow({
+      report: reportText({ row: failRow }),
+      daily: [rawDayLine({ day: "2026-12-23" })],
+      state: "{broken",
+    }).status,
+    "DRIFT",
+  );
+});
+
+test("HYK-521 S6: 작성기 recordDailyTick 이 만든 상태 글자 그대로 -- 이름 있으면 DRIFT · 없으면 ALIVE", () => {
+  const written = (collectorFails) =>
+    JSON.stringify(
+      core.recordDailyTick({
+        state: null,
+        nowMs: MERGE_NOW - 60_000,
+        tick: { collectorFails },
+      }),
+    );
+  assert.equal(
+    judgeRow({ state: written(["모르는계정병합"]) }).status,
+    "DRIFT",
+  );
+  assert.equal(judgeRow({ state: written([]) }).status, "ALIVE");
+});
+
+test("HYK-521 S7: 보고서에 «병합기록읽기 FAIL» 만 있으면 판정 못 함(«모르는계정병합» 행이 없음)", () => {
+  assertUnjudgable(
+    {
+      report: reportText({
+        row: "병합기록읽기 FAIL(못 읽었다(본 것 없음) · master 첫 줄기 읽기 실패: boom)",
+      }),
+    },
+    /행이 없음/,
+    "읽기 실패 행만",
+  );
+});
+
+test("HYK-521 S8: ALIVE 증거 줄에 읽은 최근 7일 줄 수와 오늘 상태의 날짜 -- 0줄이어도 ALIVE", () => {
+  const evidenceOf = (daily) => {
+    const row = judgeRow({ daily });
+    assert.equal(row.status, "ALIVE");
+    return row.evidence.join(" ");
+  };
+  assert.match(
+    evidenceOf([
+      dayLine("2026-12-16"),
+      dayLine("2026-12-22"),
+      dayLine("2026-12-23"),
+    ]),
+    /최근 7일 일별 줄 2개.*오늘 상태 2026-12-24/,
+  );
+  assert.match(evidenceOf([]), /최근 7일 일별 줄 0개/);
 });
 
 test("HYK-521 D14: runSelfcheck 가 그 행을 인벤토리 · 요약 · 보고 본문에 싣는다(합성 저장소 · 합성 관제실)", () => {
