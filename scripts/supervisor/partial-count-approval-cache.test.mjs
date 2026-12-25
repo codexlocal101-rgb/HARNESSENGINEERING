@@ -18,6 +18,7 @@ import { execFileSync } from "node:child_process";
 import * as report from "./partial-count-report.mjs";
 import * as core from "./partial-count-core.mjs";
 import { runReachOnce } from "./reach-report.mjs";
+import { judgeUnknownMergeAccount } from "../check/selfcheck.mjs";
 import { DEFAULT_CALL_BUDGET } from "./approval-authority-adapter.mjs";
 
 const MIN = 60 * 1000;
@@ -2035,7 +2036,7 @@ test("HYK-521 D12: 병합 커밋이 아닌 master 커밋 1 -> 빨강 · 첫 줄�
     const noRead = await cycle(rig, 1, { git: failing("--no-merges") });
     assert.equal(
       readRowOf(noRead.reportText),
-      `${READ_ROW} FAIL(못 읽었다(본 것 없음) · master 첫 줄기 읽기 실패: boom)`,
+      `${READ_ROW} FAIL(못 읽었다(이번 회차에 본 것 없음) · master 첫 줄기 읽기 실패: boom)`,
     );
     const noList = await cycle(rig, 2, { git: failing("--merges") });
     assert.equal(
@@ -2088,7 +2089,7 @@ test("HYK-521 R1: 본 것 0 · 첫 줄기 읽기 실패 -> «병합기록읽기�
     const r = await cycle(rig, 0, { git: failingGit(rig, "--no-merges") });
     assertReadFailOnly(
       r,
-      "못 읽었다(본 것 없음) · master 첫 줄기 읽기 실패: boom",
+      "못 읽었다(이번 회차에 본 것 없음) · master 첫 줄기 읽기 실패: boom",
     );
   });
 });
@@ -2097,7 +2098,10 @@ test("HYK-521 R2: 본 것 0 · 후보 목록 읽기 실패 -> «병합기록읽�
   await withRig(1, async (rig) => {
     rig.fetch.mergedBy[1] = HANYONG;
     const r = await cycle(rig, 0, { git: failingGit(rig, "--merges") });
-    assertReadFailOnly(r, "못 읽었다(본 것 없음) · 병합 후보 조회 실패: boom");
+    assertReadFailOnly(
+      r,
+      "못 읽었다(이번 회차에 본 것 없음) · 병합 후보 조회 실패: boom",
+    );
   });
 });
 
@@ -2190,6 +2194,64 @@ test("HYK-521 D13b: 한 회차에 정상 병합 둘(몫 1) -> 미조회 1 로 �
     const r = await cycle(rig, 0);
     assert.equal(accountLine(r.reportText), accounts([0, 0, 0, 0, 0, 0, 1]));
     assert.equal(rowOf(r.reportText), ROW_OK);
+  });
+});
+
+test("HYK-521 R7: 줄바꿈으로 끝나는 git 오류 글이 앞 수집기에 실려도 «모르는계정병합» · «병합기록읽기» 행은 수집 줄 안에 남고 selfcheck 가 그 줄을 읽는다", async () => {
+  await withRig(1, async (rig) => {
+    rig.fetch.mergedBy[1] = HANYONG;
+    const port = report.createProcessGitPort(rig.repo.dir);
+    const failingList = {
+      run: (args) =>
+        args.includes("--merges")
+          ? { code: 128, stdout: "", stderr: "fatal: boom\r\nhint: again\n" }
+          : port.run(args),
+    };
+    // 보고서를 합성 관제실에 그대로 두고 selfcheck 가 읽는다(일별 · 상태 파일은 없음).
+    const judge = (r, i) => {
+      const controlRoom = join(rig.root, `control-${i}`);
+      fs.mkdirSync(join(controlRoom, "watch"), { recursive: true });
+      fs.writeFileSync(
+        join(controlRoom, "watch", "partial-count-report.md"),
+        r.reportText,
+        "utf8",
+      );
+      return judgeUnknownMergeAccount({
+        controlRoomPath: controlRoom,
+        now: NOW + i * STEP,
+      });
+    };
+
+    const readOnly = await cycle(rig, 0, { git: failingList });
+    const readLine = lineOf(readOnly.reportText, "- 수집 성공/실패:");
+    assert.match(
+      readLine,
+      /GitHub승인수집기 FAIL\(병합 후보 조회 실패: fatal: boom hint: again \)/,
+    );
+    assert.match(readLine, /병합기록읽기 FAIL\(/);
+    assert.equal(
+      judge(readOnly, 0).evidence.some((e) => e.includes("행이 없음")),
+      true,
+    );
+
+    const direct = commitTree(rig.repo.dir, {
+      parents: [rig.repo.headSha],
+      message: "feat: squash merged (#2)",
+      committer: GITHUB_COMMITTER,
+      atMs: NOW - 5 * MIN,
+    });
+    git(rig.repo.dir, ["update-ref", "refs/remotes/origin/master", direct]);
+    const seen = await cycle(rig, 1, { git: failingList });
+    assert.match(
+      lineOf(seen.reportText, "- 수집 성공/실패:"),
+      /GitHub승인수집기 FAIL\(.*모르는계정병합 FAIL\(/,
+    );
+    const row = judge(seen, 1);
+    assert.equal(row.status, "DRIFT");
+    assert.match(
+      row.evidence.join(" "),
+      /보고서\(생성 .*\) 모르는계정병합 FAIL\(병합 커밋이 아닌 master 커밋/,
+    );
   });
 });
 

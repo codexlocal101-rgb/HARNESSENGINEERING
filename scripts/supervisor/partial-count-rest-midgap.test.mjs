@@ -1,4 +1,4 @@
-// HYK-255-midgap-rest (책임자 판정 2026-12-23 1417 §2 · 2026-12-24 0817 · PM 설계 2026-12-23-255-중간공백쉼 (나) ~ (라) · (바) 조각 2) --
+// HYK-255-midgap-rest (책임자 판정 2026-12-23 1417 §2 · 2026-12-24 0817 · PM 설계 2026-12-23-255-중간공백쉼 (나) ~ (라) · (바) 조각 2 · S7 ~ S9 = HYK-521-count-small-fix-1) --
 // 하루 «중간» 의 관측 공백(자정을 넘겨 정리한 뒤의 새벽 잠)도 여는 · 꼬리 간격과 같은 쉼 판정에 넘긴다. 표지 창은 중간 공백만 전날 0시부터,
 // 표지 뒤 배달(그 공백의 마지막 절전 시작까지)이나 20분 넘는 절전(첫 절전 시작까지)이 있으면 그 표지는 «다 씀».
 //
@@ -390,7 +390,7 @@ test("J14 보고 줄 -- «다 씀» 토막은 «≤ 20분» 뒤에 덧붙고 앞
   );
   assert.ok(
     on.includes(
-      "밤 정리 뒤 쉼 규칙 켜짐(2026-12-23부터 · 받는함 표지 ∧ 전원 기록 절전 ∧ 깨어 있던 토막마다 ≤ 20분 · 표지 뒤 배달이나 20분 넘는 절전이 있으면 그 표지는 다 씀 · 정리 뒤 사람 손 · 수집 실패는 그대로 셈)",
+      "밤 정리 뒤 쉼 규칙 켜짐(2026-12-23부터 · 받는함 표지 ∧ 전원 기록 절전 ∧ 깨어 있던 토막마다 ≤ 20분 · 표지 뒤부터 마지막 절전 시작까지의 배달이나, 첫 절전 전의 20분 넘는 절전이 있으면 그 표지는 다 씀 · 정리 뒤 사람 손 · 수집 실패는 그대로 셈)",
     ),
     on,
   );
@@ -634,6 +634,57 @@ test("S6 한 공백의 잠 -> 깸 -> 잠(둘 다 20분 넘음 · 배달 0) -> �
   const verdict = judge({ gap: NIGHT_MID, sleeps });
   assert.equal(verdict.cause, "rest");
   assert.deepEqual(verdict.awakeSegmentsMs, [894_752, 600_000, 1_193_668]);
+});
+
+test("S7 절전 셋인 공백: 둘째 절전 뒤 ~ 셋째 절전 앞 배달 -> 상한은 «마지막» 절전 = 끊김 · 배달만 빼면 쉼", () => {
+  const sleeps = [
+    sleep("2026-12-24 03:00:00", "2026-12-24 03:00:15"),
+    sleep("2026-12-24 03:13:25", "2026-12-24 05:00:00"),
+    sleep("2026-12-24 05:10:00", "2026-12-24 07:53:37"),
+  ];
+  const deliveries = [kst("2026-12-24 05:05:00")];
+  assertBreak(count({ lines: [PREV(), nightDay()], sleeps, deliveries }), [
+    "관측 공백 1구간",
+  ]);
+  assert.equal(
+    judge({ gap: NIGHT_MID, sleeps, deliveries }).cause,
+    "marker-spent",
+  );
+  assertWorked(count({ lines: [PREV(), nightDay()], sleeps }));
+});
+
+// 여는 · 꼬리 간격 -- 짧은 절전 00:05 → 배달 00:10 → 긴 잠 00:15(«첫» 절전까지만 보면 배달이 안 보인다).
+const shortThenLongAt = (day) => [
+  sleep(`${day} 00:05:00`, `${day} 00:05:15`),
+  sleep(`${day} 00:15:00`, `${day} 07:55:00`),
+];
+
+test("S8 여는 간격: 짧은 절전 -> 배달 -> 긴 잠 = 끊김 · 배달만 빼면 쉼", () => {
+  const run = (deliveries) =>
+    count({
+      lines: [
+        PREV(),
+        dayLine("2026-12-24", { first: "08:13:30", gaps: [1, 29_610_000] }),
+      ],
+      sleeps: shortThenLongAt("2026-12-24"),
+      deliveries,
+    });
+  assertBreak(run([kst("2026-12-24 00:10")]), ["관측 공백 1구간"]);
+  assertWorked(run([]));
+});
+
+test("S9 꼬리 간격: 짧은 절전 -> 배달 -> 긴 잠 = 끊김 · 배달만 빼면 쉼", () => {
+  const run = (deliveries) =>
+    count({
+      lines: [PREV(), dayLine("2026-12-24", { gaps: [1, 90_000] })],
+      markers: [marker("2026-12-24 20:32:55")],
+      sleeps: shortThenLongAt("2026-12-25"),
+      deliveries,
+      nowMs: kst("2026-12-25 09:00"),
+      todayFirstMs: kst("2026-12-25 08:13:30"),
+    });
+  assertBreak(run([kst("2026-12-25 00:10")]), ["관측 공백 1구간"]);
+  assertWorked(run([]));
 });
 
 // ---- 보고 진입점 결선(프로덕션 runPartialCountOnce · 합성 설정 · 합성 배달 영수증 파일) ----------------------------------------

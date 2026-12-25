@@ -930,6 +930,28 @@ test("D3 ⑵ UNDECIDABLE 0 이면 사유 칸이 없고(기존 문면 그대로) 
   assert.ok(unknown.includes("UNDECIDABLE 2(사유 미상) · 미조회(예산) 0건"));
 });
 
+test("HYK-521 진단 줄은 한 줄: 실패 상세의 줄바꿈(CR · LF · 둘레 공백)은 공백 하나 · 줄바꿈이 없는 상세는 글자 그대로", () => {
+  const fail = (name, detail) => ({ name, ok: false, detail });
+  const text = buildPartialCountReport(
+    baseInput({
+      collectors: [
+        fail("가", "fatal: bad\n"),
+        fail("나", "fatal: a \r\n\r\n  hint: b\r\n"),
+        fail("다", "c\rd\ne"),
+        fail("라", "두  칸\t탭 (줄바꿈 없음) "),
+        fail("마", undefined),
+        { name: "바", ok: true },
+      ],
+    }),
+  );
+  const line = text.split("\n").find((l) => l.startsWith("- 수집 성공/실패:"));
+  assert.equal(
+    line,
+    "- 수집 성공/실패: 가 FAIL(fatal: bad ) · 나 FAIL(fatal: a hint: b ) · 다 FAIL(c d e) · 라 FAIL(두  칸\t탭 (줄바꿈 없음) ) · 마 FAIL(사유 미상) · 바 OK",
+  );
+  assert.equal(text.includes("\r"), false);
+});
+
 test("HYK-521 하루 안 유지: «모르는계정병합» 만 마지막 회차까지 남고 · 다른 이름은 마지막 회차 값 · 이 이름이 없던 날은 회차 값 그대로", () => {
   const ROW = "모르는계정병합";
   const run = (perTickFails) => {
