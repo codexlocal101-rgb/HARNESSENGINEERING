@@ -52,8 +52,11 @@ profiles, each backed by a real instance:
 
 - **`solo-full`** — this repository. A single operator, GitHub-public,
   server-side enforcement: protected default branch (PR + green `enforce`
-  CI + one human approval, `enforce_admins` on), a Write-only bot
-  collaborator doing the pushing (identity separation, B1/HYK-87), gitleaks
+  CI, `enforce_admins` on; the one-approval requirement was switched off on
+  2026-12-24 and a delegated supervisor account does the merging), a bot
+  account doing the pushing (identity separation, B1/HYK-87; since 2026-12-25
+  it has no write access to this repository and pushes to its own fork,
+  before that it was a Write-only collaborator), gitleaks
   in CI, plus the local `hooks/commit-msg` / `hooks/pre-commit` and
   role-guard `PreToolUse` hook for fast local feedback.
 - **`team-local`** — a repo this account does not own or administer (e.g. a
