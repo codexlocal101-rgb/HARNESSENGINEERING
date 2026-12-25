@@ -21,8 +21,11 @@
 // message are free text, so both are scrubbed (VAR=value, token shapes, long
 // opaque strings, and the values of sensitive-named process env vars). The
 // message, being a runtime value, is also masked from the first secret name
-// followed by `:` or `=` to the end of the line, and gets long base64 masked.
-// Names do not. The rest of the error body and stack traces are never printed.
+// followed by `:` or `=` to the end of the line (spaces, quotes, backslashes,
+// spelled-out color codes, charset switches and zero-width characters in between
+// do not break that), and gets long base64 masked. Names do not. The rest of
+// the error body and stack traces are never printed. All of it matches shapes,
+// so it is not a guarantee.
 // WHY the message: a red cell's cause (e.g. the `exit= stderr=` line a seat
 // test builds) otherwise sits only in a step log that needs a login, while
 // annotations are readable anonymously (owner ruling 2026-12-23 0917 section 3).
@@ -87,11 +90,17 @@ const OPAQUE_RUN_RE = /[A-Za-z0-9]{32,}/g;
 // lists above, byte for byte. From a secret name followed by `:` or `=` to the
 // end of the line is ONE mask: where a value ends (quotes, nesting, a second
 // key) is not worked out. Text before the name stays readable.
-// A keyword anywhere in a name (also first), an optional closing quote of the
-// key, then `:` or `=`. The lookbehind scans each name run once, so a word full
-// of keywords does not go quadratic.
+// A keyword anywhere in a name (also first), then any run of spaces, quotes,
+// backslashes and terminal codes spelled out as text (`\x1B[39m`,
+// `\u001b[39m`), then `:` or `=`. The lookbehind scans each name run once and
+// the run after it has one way to match, so long input does not go quadratic.
 const SECRET_NAME_ASSIGN_RE =
-  /(?<![\w-])(?=[\w-]*?(?:TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|API[-_]?KEY|PRIVATE[-_]?KEY|ACCESS[-_]?KEY))[\w-]+(?:\\*["'`])?\s*[:=]/i;
+  /(?<![\w-])(?=[\w-]*?(?:TOKEN|SECRET|PASSWORD|PASSWD|CREDENTIAL|API[-_]?KEY|PRIVATE[-_]?KEY|ACCESS[-_]?KEY))[\w-]+[\s"'`\\]*(?:(?<=\\)(?:x1B|u001b)(?:\[[0-9;]*m|[()][A-Z0-9])[\s"'`\\]*)*[:=]/i;
+// what a terminal shows nothing for: a charset switch (`ESC ( B`) and zero-width
+// characters. The captured split keeps them, to map a place back.
+const UNSEEN_RE =
+  // eslint-disable-next-line no-control-regex -- matching a terminal escape
+  /(\u001b[()][A-Z0-9]|\p{Default_Ignorable_Code_Point}+)/u;
 // base64 is told apart from a path by `+` or a trailing `=`; `/` alone is not
 const MESSAGE_BASE64_RE =
   /(?<![A-Za-z0-9+/])[A-Za-z0-9+/]+={0,2}(?![A-Za-z0-9+/=])/g;
@@ -147,13 +156,34 @@ function otherSpans(line, env) {
   return spans;
 }
 
+const plainLine = (text) => text.replace(CONTROL_RE, "").replace(/\t/g, " ");
+
+// The first place in `line` where the name starts, looked for in the line as it
+// is AND as a terminal shows it (`shown` still has its control characters). The
+// earlier of the two wins, so the second look can only hide more.
+function secretNameAt(line, shown) {
+  const asIs = SECRET_NAME_ASSIGN_RE.exec(line)?.index ?? Infinity;
+  // even places are seen, odd places are not
+  const pieces = shown.split(UNSEEN_RE).map(plainLine);
+  if (pieces.length === 1) return asIs;
+  const seen = pieces.filter((_, i) => i % 2 === 0).join("");
+  let left = SECRET_NAME_ASSIGN_RE.exec(seen)?.index;
+  if (left === undefined) return asIs;
+  let passed = 0;
+  let i = 0;
+  for (; left >= pieces[i].length; i += 2) {
+    left -= pieces[i].length;
+    passed += pieces[i].length + pieces[i + 1].length;
+  }
+  return Math.min(asIs, passed + left);
+}
+
 // Where the message is cut: the first secret name with `:` or `=`, moved left
 // while another rule's match starts before the cut and runs across it (cutting
 // inside that match would leave its front readable). null = nothing to cut.
-function secretCut(line, env) {
-  const found = SECRET_NAME_ASSIGN_RE.exec(line);
-  if (!found) return null;
-  let cut = found.index;
+function secretCut(line, shown, env) {
+  let cut = secretNameAt(line, shown);
+  if (cut === Infinity) return null;
   // furthest end first, so one pass is enough
   for (const [from, to] of otherSpans(line, env).sort((a, b) => b[1] - a[1])) {
     if (from < cut && to > cut) cut = from;
@@ -162,12 +192,10 @@ function secretCut(line, env) {
 }
 
 function scrubText(raw, env, maxLen, isMessage = false) {
-  let s = String(raw ?? "")
-    .replace(ANSI_RE, "")
-    .replace(CONTROL_RE, "")
-    .replace(/\t/g, " ");
+  const shown = String(raw ?? "").replace(ANSI_RE, "");
+  let s = plainLine(shown);
   // found on the line as it came: masking first could erase the name
-  const cut = isMessage ? secretCut(s, env) : null;
+  const cut = isMessage ? secretCut(s, shown, env) : null;
   if (cut !== null) s = s.slice(0, cut);
   s = scrubEnvValues(s, env);
   for (const re of SECRET_SHAPES) s = s.replace(re, FILTERED);
