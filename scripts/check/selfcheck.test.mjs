@@ -512,11 +512,98 @@ test("HYK-521 D14: runSelfcheck 가 그 행을 인벤토리 · 요약 · 보고 
     });
     assert.deepEqual(
       result.inventoryResults.map((r) => [r.id, r.status]),
-      [[MERGE_ROW_ID, "DRIFT"]],
+      [
+        [MERGE_ROW_ID, "DRIFT"],
+        ["unpaired-delegate-merge", "UNJUDGABLE"],
+      ],
     );
     assert.equal(result.summary.DRIFT, 1);
     assert.match(result.text, /DRIFT 1/);
     assert.match(result.text, /\| unknown-merge-account \| DRIFT \|/);
+  });
+});
+
+const PAIR_NAME = "짝없는책임자병합";
+const judgePair = (spec) =>
+  withFixtureDir((dir) => {
+    writeControlRoom(dir, spec);
+    return selfcheck.judgeUnpairedDelegateMerge({
+      controlRoomPath: dir,
+      now: MERGE_NOW,
+    });
+  });
+const pairReport = (row) => ({ report: reportText({ row }) });
+
+test("HYK-521 통지 짝 S1: 새 행은 새 이름만 읽는다 -- OK -> ALIVE · FAIL(보고서 · 일별 · 오늘 상태) -> DRIFT · 행 없음과 «병합통지읽기» 만 -> 판정 못 함", () => {
+  const ok = judgePair(pairReport(`${PAIR_NAME} OK`));
+  assert.equal(ok.id, "unpaired-delegate-merge");
+  assert.equal(ok.status, "ALIVE");
+  for (const [label, spec] of [
+    ["보고서", pairReport(`${PAIR_NAME} FAIL(PR#1 01234567)`)],
+    [
+      "일별",
+      {
+        ...pairReport(`${PAIR_NAME} OK`),
+        daily: [dayLine("2026-12-23", [PAIR_NAME])],
+      },
+    ],
+    [
+      "오늘 상태",
+      {
+        ...pairReport(`${PAIR_NAME} OK`),
+        state: stateText({ collectorFails: [PAIR_NAME] }),
+      },
+    ],
+  ]) {
+    const row = judgePair(spec);
+    assert.equal(row.status, "DRIFT", label);
+    assert.match(row.evidence.join(" "), /짝없는책임자병합/, label);
+  }
+  for (const row of [okRow, "병합통지읽기 FAIL(PR#1 01234567)", failRow]) {
+    const judged = judgePair(pairReport(row));
+    assert.equal(judged.status, "UNJUDGABLE", row);
+    assert.match(judged.evidence.join(" "), /«짝없는책임자병합» 행이 없음/);
+  }
+});
+
+test("HYK-521 통지 짝 S2: 앞 행은 새 이름에 움직이지 않는다 · 두 행의 ALIVE 근거 글은 같다", () => {
+  const rows = `${okRow} · ${PAIR_NAME} FAIL(PR#1 01234567)`;
+  const spec = {
+    report: reportText({ row: rows }),
+    daily: [dayLine("2026-12-23", [PAIR_NAME])],
+    state: stateText({ collectorFails: [PAIR_NAME] }),
+  };
+  assert.equal(judgeRow(spec).status, "ALIVE");
+  assert.equal(judgePair(spec).status, "DRIFT");
+  const both = { report: reportText({ row: `${okRow} · ${PAIR_NAME} OK` }) };
+  assert.deepEqual(judgePair(both).evidence, judgeRow(both).evidence);
+});
+
+test("HYK-521 통지 짝 S3: runSelfcheck 가 두 행을 모두 인벤토리 · 요약 · 보고 본문에 싣는다", () => {
+  withFixtureDir((dir) => {
+    mkdirSync(join(dir, "scripts", "check"), { recursive: true });
+    const manifestPath = join(dir, "manifest.json");
+    writeFileSync(manifestPath, JSON.stringify({ checks: [] }), "utf8");
+    writeControlRoom(
+      dir,
+      pairReport(`${okRow} · ${PAIR_NAME} FAIL(PR#1 01234567)`),
+    );
+    const result = runSelfcheck({
+      repoRoot: dir,
+      manifestPath,
+      controlRoomPath: dir,
+      userHome: dir,
+      now: MERGE_NOW,
+    });
+    assert.deepEqual(
+      result.inventoryResults.map((r) => [r.id, r.status]),
+      [
+        [MERGE_ROW_ID, "ALIVE"],
+        ["unpaired-delegate-merge", "DRIFT"],
+      ],
+    );
+    assert.equal(result.summary.DRIFT, 1);
+    assert.match(result.text, /\| unpaired-delegate-merge \| DRIFT \|/);
   });
 });
 

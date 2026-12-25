@@ -18,7 +18,10 @@ import { execFileSync } from "node:child_process";
 import * as report from "./partial-count-report.mjs";
 import * as core from "./partial-count-core.mjs";
 import { runReachOnce } from "./reach-report.mjs";
-import { judgeUnknownMergeAccount } from "../check/selfcheck.mjs";
+import {
+  judgeUnknownMergeAccount,
+  judgeUnpairedDelegateMerge,
+} from "../check/selfcheck.mjs";
 import { DEFAULT_CALL_BUDGET } from "./approval-authority-adapter.mjs";
 
 const MIN = 60 * 1000;
@@ -2339,5 +2342,361 @@ test("HYK-521 D9: 게이트 3 결정 PR 을 위임 계정이 병합 -> «명단 
     assert.equal(delegated.confirmed, 0);
     assert.equal(delegated.invalidNotAllowlisted, 1);
     assert.equal((await run(HANYONG)).confirmed, 1);
+  });
+});
+
+// ---- HYK-521 위임 계정 병합의 통지 짝 ---------------------------------------
+// 통지 폴더 · 세션 홈 · 관제실은 전부 mkdtemp 합성 · 시각은 now 주입(병합 시각은 합성 커밋의 값).
+const PAIR_ROW = "짝없는책임자병합";
+const NOTICE_READ_ROW = "병합통지읽기";
+const PAIR_PREFIX = "  · 책임자 병합의 통지 짝";
+const pairLine = ([target, paired, waiting, unpaired, unreadable]) =>
+  `${PAIR_PREFIX}: 대상 ${target} · 짝 있음 ${paired} · 기다림 ${waiting} · 짝 없음 ${unpaired} · 못 읽음 ${unreadable} · 통지 폴더는 좌석도 쓸 수 있다 — 독립 증거가 아니다`;
+const collectorRow = (text, name) =>
+  lineOf(text, "- 수집 성공/실패:")
+    .split(" · ")
+    .map((p) => p.replace(/^- 수집 성공\/실패: /, ""))
+    .find((p) => p === `${name} OK` || p.startsWith(`${name} FAIL(`)) ?? "";
+// 병합 i(0 부터)의 시각 + 2시간.
+const graceEnd = (i) => NOW - (60 - i * 10) * MIN + 2 * HOUR;
+const LATE = NOW + 3 * HOUR;
+
+const noticeDirOf = (rig) => join(rig.root, "interp", "outbox");
+function writeNotice(rig, name, text) {
+  fs.mkdirSync(noticeDirOf(rig), { recursive: true });
+  fs.writeFileSync(join(noticeDirOf(rig), name), text, "utf8");
+}
+const goodNotice = (rig, i) =>
+  `[책임자 병합 · 통지]\n\n병합 커밋 ${rig.repo.mergeShas[i].slice(0, 7)}\n`;
+const resetNotices = (rig) => {
+  fs.rmSync(noticeDirOf(rig), { recursive: true, force: true });
+  fs.mkdirSync(noticeDirOf(rig), { recursive: true });
+};
+const noticeOpts = (rig, now, extra = {}) => ({
+  now,
+  outboxDir: noticeDirOf(rig),
+  sessionHomeDir: join(rig.root, "home"),
+  ...extra,
+});
+const pairCycle = (rig, now, extra) =>
+  cycle(rig, 0, noticeOpts(rig, now, extra));
+const delegateRig = (prCount, fn) =>
+  withRig(prCount, async (rig) => {
+    for (let i = 1; i <= prCount; i++) rig.fetch.mergedBy[i] = DELEGATE;
+    resetNotices(rig);
+    await fn(rig);
+  });
+
+test("HYK-521 통지 짝 P1: 짝 있는 위임 병합 -> 행 OK · 계정 줄 바로 뒤에 수 줄 · 끊김 이름 0 · 2시간 뒤에도 같다", async () => {
+  await delegateRig(1, async (rig) => {
+    writeNotice(rig, "PR 1 병합.md", goodNotice(rig, 0));
+    for (const now of [NOW, LATE]) {
+      const r = await pairCycle(rig, now);
+      const lines = r.reportText.split("\n");
+      const at = lines.findIndex((l) => l.startsWith("  · 병합한 계정"));
+      assert.equal(lines[at + 1], pairLine([1, 1, 0, 0, 0]));
+      assert.equal(collectorRow(r.reportText, PAIR_ROW), `${PAIR_ROW} OK`);
+      assert.equal(collectorRow(r.reportText, NOTICE_READ_ROW), "");
+      assert.equal(r.dailyTick.collectorFails.includes(PAIR_ROW), false);
+    }
+  });
+});
+
+test("HYK-521 통지 짝 P2: 통지 0 -> 2시간까지(경계 포함) 기다림 · 1ms 뒤 짝 없음 FAIL(PR 번호 · 커밋 앞 8자) · 끊김 이름", async () => {
+  await delegateRig(1, async (rig) => {
+    const edge = await pairCycle(rig, graceEnd(0));
+    assert.equal(edge.reportText.includes(pairLine([1, 0, 1, 0, 0])), true);
+    assert.equal(collectorRow(edge.reportText, PAIR_ROW), `${PAIR_ROW} OK`);
+    assert.equal(edge.dailyTick.collectorFails.includes(PAIR_ROW), false);
+    const late = await pairCycle(rig, graceEnd(0) + 1);
+    assert.equal(late.reportText.includes(pairLine([1, 0, 0, 1, 0])), true);
+    assert.equal(
+      collectorRow(late.reportText, PAIR_ROW),
+      `${PAIR_ROW} FAIL(PR#1 ${rig.repo.mergeShas[0].slice(0, 8)})`,
+    );
+    assert.equal(late.dailyTick.collectorFails.includes(PAIR_ROW), true);
+    assert.equal(late.dailyTick.collectorFails.includes(ROW), false);
+    assert.equal(rowOf(late.reportText).startsWith(ROW_OK), true);
+  });
+});
+
+test("HYK-521 통지 짝 P3: 조건 셋을 하나씩만 어김 -> 짝 없음 · BOM · CRLF 는 짝 · 하위 폴더의 통지는 안 본다 · 이름만 맞는 폴더는 파일이 아니다", async () => {
+  await delegateRig(1, async (rig) => {
+    const sha = rig.repo.mergeShas[0];
+    const status = async () =>
+      collectorRow((await pairCycle(rig, LATE)).reportText, PAIR_ROW);
+    const red = `${PAIR_ROW} FAIL(PR#1 ${sha.slice(0, 8)})`;
+    const green = `${PAIR_ROW} OK`;
+    for (const [label, name, text, expected] of [
+      ["이름의 번호", "PR 2 병합.md", goodNotice(rig, 0), red],
+      ["이름의 낱말", "PR 1 대기.md", goodNotice(rig, 0), red],
+      ["첫 줄", "PR 1 병합.md", `병합 통지\n${sha.slice(0, 7)}\n`, red],
+      ["커밋 6자", "PR 1 병합.md", `[책임자 병합]\n${sha.slice(0, 6)}\n`, red],
+      ["확장자", "PR 1 병합.txt", goodNotice(rig, 0), red],
+      ["두 PR 묶음", "PR 1 · 2 병합.md", goodNotice(rig, 0), red],
+      ["BOM", "PR #1 병합.md", `\uFEFF${goodNotice(rig, 0)}`, green],
+      [
+        "CRLF",
+        "PR 1 병합.md",
+        goodNotice(rig, 0).replace(/\n/g, "\r\n"),
+        green,
+      ],
+    ]) {
+      resetNotices(rig);
+      writeNotice(rig, name, text);
+      assert.equal(await status(), expected, label);
+    }
+    resetNotices(rig);
+    const sub = join(noticeDirOf(rig), "지난 것");
+    fs.mkdirSync(sub);
+    fs.writeFileSync(join(sub, "PR 1 병합.md"), goodNotice(rig, 0), "utf8");
+    assert.equal(await status(), red, "하위 폴더");
+    fs.mkdirSync(join(noticeDirOf(rig), "PR 1 병합.md"));
+    assert.equal(await status(), red, "폴더 이름");
+  });
+});
+
+test("HYK-521 통지 짝 P4: 위임 병합 둘 가운데 하나만 짝 -> 짝 없는 쪽만 적는다 · 한 통지에 두 PR 이름이면 둘 다 짝 없음", async () => {
+  await delegateRig(2, async (rig) => {
+    const both = { maxMergeChecks: 2 };
+    const [first, second] = rig.repo.mergeShas.map((s) => s.slice(0, 8));
+    writeNotice(rig, "PR 1 병합.md", goodNotice(rig, 0));
+    const one = await pairCycle(rig, LATE, both);
+    assert.equal(one.reportText.includes(pairLine([2, 1, 0, 1, 0])), true);
+    assert.equal(
+      collectorRow(one.reportText, PAIR_ROW),
+      `${PAIR_ROW} FAIL(PR#2 ${second})`,
+    );
+    resetNotices(rig);
+    writeNotice(rig, "PR 1 · 2 병합.md", `[책임자 병합]\n${first} ${second}\n`);
+    const bundled = await pairCycle(rig, LATE, both);
+    assert.equal(bundled.reportText.includes(pairLine([2, 0, 0, 2, 0])), true);
+    assert.equal(
+      collectorRow(bundled.reportText, PAIR_ROW),
+      `${PAIR_ROW} FAIL(PR#2 ${second}, PR#1 ${first})`,
+    );
+  });
+});
+
+test("HYK-521 통지 짝 P5: 폴더 없음 -> 2시간 안은 기다림 · 뒤는 못 읽음(«병합통지읽기» FAIL · 짝 없음으로 접지 않음) · 다음 회차에 읽히면 마감 줄에서 사라진다", async () => {
+  await delegateRig(1, async (rig) => {
+    fs.rmSync(noticeDirOf(rig), { recursive: true, force: true });
+    const early = await pairCycle(rig, NOW);
+    assert.equal(early.reportText.includes(pairLine([1, 0, 1, 0, 0])), true);
+    assert.equal(collectorRow(early.reportText, PAIR_ROW), `${PAIR_ROW} OK`);
+    const late = await pairCycle(rig, LATE);
+    assert.equal(late.reportText.includes(pairLine([1, 0, 0, 0, 1])), true);
+    assert.equal(collectorRow(late.reportText, PAIR_ROW), "");
+    assert.equal(
+      collectorRow(late.reportText, NOTICE_READ_ROW),
+      `${NOTICE_READ_ROW} FAIL(PR#1 ${rig.repo.mergeShas[0].slice(0, 8)})`,
+    );
+    assert.equal(late.dailyTick.collectorFails.includes(NOTICE_READ_ROW), true);
+    assert.equal(late.dailyTick.collectorFails.includes(PAIR_ROW), false);
+    resetNotices(rig);
+    writeNotice(rig, "PR 1 병합.md", goodNotice(rig, 0));
+    const fixed = await pairCycle(rig, LATE + STEP);
+    const line = closeDay([late.dailyTick, fixed.dailyTick]);
+    assert.equal(line.collectorFails.includes(NOTICE_READ_ROW), false);
+    assert.equal(line.collectorFails.includes(PAIR_ROW), false);
+  });
+});
+
+test("HYK-521 통지 짝 P6: 이름 맞는 파일 읽기 실패 -> 못 읽음 · 다른 짝이 있으면 짝 있음 · 이름이 안 맞는 파일은 열지 않는다", async () => {
+  await delegateRig(1, async (rig) => {
+    writeNotice(rig, "PR 1 병합.md", goodNotice(rig, 0));
+    writeNotice(rig, "PR 2 병합.md", goodNotice(rig, 0));
+    writeNotice(rig, "메모.md", goodNotice(rig, 0));
+    const opened = [];
+    const failing = (path, ...rest) => {
+      const p = String(path);
+      if (p.startsWith(noticeDirOf(rig))) opened.push(p);
+      if (p.endsWith("PR 1 병합.md")) {
+        throw Object.assign(new Error("denied"), { code: "EACCES" });
+      }
+      return fs.readFileSync(path, ...rest);
+    };
+    // 보내는함의 다른 수집기도 같은 readFn 을 쓰므로 «통지 짝» 읽기만 가르려고 두 번 잰다.
+    const without = [];
+    await cycle(rig, 0, {
+      ...noticeOpts(rig, LATE, { git: failingGit(rig, "--merges") }),
+      readFn: (path, ...rest) => {
+        const p = String(path);
+        if (p.startsWith(noticeDirOf(rig))) without.push(p);
+        return fs.readFileSync(path, ...rest);
+      },
+    });
+    const r = await pairCycle(rig, LATE, { readFn: failing });
+    assert.equal(r.reportText.includes(pairLine([1, 0, 0, 0, 1])), true);
+    const reads = (list, name) => list.filter((p) => p.endsWith(name)).length;
+    assert.equal(
+      reads(opened, "PR 1 병합.md"),
+      reads(without, "PR 1 병합.md") + 1,
+    );
+    assert.equal(reads(opened, "PR 2 병합.md"), reads(without, "PR 2 병합.md"));
+    assert.equal(reads(opened, "메모.md"), reads(without, "메모.md"));
+    writeNotice(rig, "다시 PR #1 병합.md", goodNotice(rig, 0));
+    const paired = await pairCycle(rig, LATE, { readFn: failing });
+    assert.equal(paired.reportText.includes(pairLine([1, 1, 0, 0, 0])), true);
+  });
+});
+
+test("HYK-521 통지 짝 P7: 한용 병합 · 모르는 계정 병합은 대상이 아니다 · 대상 0 이면 통지 폴더가 없어도 OK", async () => {
+  for (const merger of [HANYONG, BOT_MERGER]) {
+    await withRig(1, async (rig) => {
+      rig.fetch.mergedBy[1] = merger;
+      const r = await pairCycle(rig, LATE);
+      assert.equal(r.reportText.includes(pairLine([0, 0, 0, 0, 0])), true);
+      assert.equal(collectorRow(r.reportText, PAIR_ROW), `${PAIR_ROW} OK`);
+      assert.equal(r.dailyTick.collectorFails.includes(PAIR_ROW), false);
+    });
+  }
+});
+
+test("HYK-521 통지 짝 P8: 위임 칸 없는 명단 · 후보 목록 읽기 실패 -> 행 0개 · 줄 0개", async () => {
+  await withRig(
+    1,
+    async (rig) => {
+      rig.fetch.mergedBy[1] = DELEGATE;
+      const r = await pairCycle(rig, LATE);
+      assert.equal(r.reportText.includes("통지"), false);
+      assert.equal(r.reportText.includes(PAIR_ROW), false);
+    },
+    ALLOWLIST_JSON,
+  );
+  await delegateRig(1, async (rig) => {
+    const r = await pairCycle(rig, LATE, {
+      git: failingGit(rig, "--merges"),
+    });
+    assert.equal(r.reportText.includes("통지"), false);
+    assert.equal(r.reportText.includes(PAIR_ROW), false);
+  });
+});
+
+test("HYK-521 통지 짝 P9: 통지 폴더 인자가 없는 실행 = 통지 짝 줄 · 행 0 · 인자를 주면 생기고 GitHub 호출 수는 같다", async () => {
+  const run = async (extra) => {
+    let out;
+    await delegateRig(1, async (rig) => {
+      writeNotice(rig, "PR 1 병합.md", goodNotice(rig, 0));
+      const r = await cycle(rig, 0, extra(rig));
+      out = {
+        text: r.reportText,
+        fails: r.dailyTick.collectorFails,
+        calls: rig.fetch.calls.gate4.length + rig.fetch.calls.events.length,
+      };
+    });
+    return out;
+  };
+  const off = await run(() => ({}));
+  assert.equal(off.text.includes("통지"), false);
+  assert.equal(off.text.includes(PAIR_ROW), false);
+  const on = await run((rig) => noticeOpts(rig, NOW));
+  assert.equal(on.text.includes(pairLine([1, 1, 0, 0, 0])), true);
+  assert.equal(collectorRow(on.text, PAIR_ROW), `${PAIR_ROW} OK`);
+  assert.equal(on.calls, off.calls);
+  assert.equal(on.fails.includes(PAIR_ROW), false);
+});
+
+// 밤 11시(KST) 병합 하나 -- 병합 시각이 고정인 저장소에 병합 커밋을 직접 올린다.
+function lateNightRig(mergedAtMs) {
+  const repo = buildRepo(0, DELEGATE_ALLOWLIST_JSON);
+  const branch = commitTree(repo.dir, {
+    parents: [repo.headSha],
+    message: "feat: late work",
+    committer: HUMAN_COMMITTER,
+    atMs: NOW - 90 * 24 * HOUR,
+  });
+  const merge = commitTree(repo.dir, {
+    parents: [repo.headSha, branch],
+    message: "Merge pull request #1 from hykim82/late",
+    committer: GITHUB_COMMITTER,
+    atMs: mergedAtMs,
+  });
+  git(repo.dir, ["update-ref", "refs/remotes/origin/master", merge]);
+  repo.mergeShas.push(merge);
+  repo.headSha = merge;
+  const root = tmpDir("nc-c1-cache-run-");
+  return {
+    repo,
+    root,
+    fetch: makeFetch(repo),
+    cachePath: join(root, CACHE_NAME),
+  };
+}
+
+test("HYK-521 통지 짝 P10: 밤 11시 병합 -> 그날 줄에는 없고 · 다음 날 마지막 회차에 창 밖이어도 다음 날 줄에 이름이 남는다", async () => {
+  const at = (iso) => Date.parse(iso);
+  const rig = lateNightRig(at("2026-11-13T23:00:00+09:00"));
+  try {
+    rig.fetch.mergedBy[1] = DELEGATE;
+    resetNotices(rig);
+    let state = null;
+    const step = async (iso) => {
+      const r = await pairCycle(rig, at(iso));
+      const rolled = core.rolloverDailyState({
+        state,
+        nowMs: at(iso),
+        closedDays: new Set(),
+      });
+      state = core.recordDailyTick({
+        state: rolled.state,
+        nowMs: at(iso),
+        tick: r.dailyTick,
+      });
+      return { r, closed: rolled.closedLine };
+    };
+    await step("2026-11-13T23:15:00+09:00");
+    await step("2026-11-13T23:50:00+09:00");
+    const first = await step("2026-11-14T00:05:00+09:00");
+    assert.equal(first.closed.collectorFails.includes(PAIR_ROW), false);
+    assert.equal(state.collectorFails.includes(PAIR_ROW), false);
+    await step("2026-11-14T01:05:00+09:00");
+    assert.equal(state.collectorFails.includes(PAIR_ROW), true);
+    const last = await step("2026-11-14T23:30:00+09:00");
+    assert.equal(last.r.reportText.includes(pairLine([0, 0, 0, 0, 0])), true);
+    const next = await step("2026-11-15T00:05:00+09:00");
+    assert.equal(next.closed.day, "2026-11-14");
+    assert.equal(next.closed.collectorFails.includes(PAIR_ROW), true);
+    assert.equal(state.collectorFails.includes(PAIR_ROW), false);
+  } finally {
+    cleanup(rig);
+  }
+});
+
+test("HYK-521 통지 짝 P11: 보고서 만들기 -> 합성 관제실 -> selfcheck: 짝 없음 = DRIFT · 짝 있음 = ALIVE · 통지 폴더 인자 없는 보고서 = 판정 못 함", async () => {
+  await delegateRig(1, async (rig) => {
+    const judge = async (label, opts) => {
+      const r = await cycle(rig, 0, opts);
+      const controlRoom = join(rig.root, `control-${label}`);
+      const watch = join(controlRoom, "watch");
+      fs.mkdirSync(watch, { recursive: true });
+      const put = (name, text) =>
+        fs.writeFileSync(join(watch, name), text, "utf8");
+      put("partial-count-report.md", r.reportText);
+      put("partial-count-daily.jsonl", "");
+      put(
+        "partial-count-daily-state.json",
+        JSON.stringify(
+          core.recordDailyTick({ state: null, nowMs: LATE, tick: r.dailyTick }),
+        ),
+      );
+      return judgeUnpairedDelegateMerge({
+        controlRoomPath: controlRoom,
+        now: LATE,
+      });
+    };
+    const red = await judge("red", noticeOpts(rig, LATE));
+    assert.equal(red.status, "DRIFT");
+    assert.match(
+      red.evidence.join(" "),
+      /보고서\(생성 .*\) 짝없는책임자병합 FAIL\(PR#1 [0-9a-f]{8}\)/,
+    );
+    assert.match(red.evidence.join(" "), /오늘 상태 .*짝없는책임자병합/);
+    writeNotice(rig, "PR 1 병합.md", goodNotice(rig, 0));
+    const green = await judge("green", noticeOpts(rig, LATE));
+    assert.equal(green.status, "ALIVE");
+    const unwired = await judge("unwired", { now: LATE });
+    assert.equal(unwired.status, "UNJUDGABLE");
+    assert.match(unwired.evidence.join(" "), /«짝없는책임자병합» 행이 없음/);
   });
 });

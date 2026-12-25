@@ -130,6 +130,10 @@ import {
   UNCOUNTABLE_HANDLING,
   QUALIFICATION_DIAG_PREFIX,
   UNKNOWN_MERGE_ACCOUNT_ROW,
+  UNPAIRED_DELEGATE_ROW,
+  isMergeNoticeName,
+  isMergeNoticeText,
+  judgeMergePair,
 } from "./partial-count-core.mjs";
 
 export const DEFAULT_DISPATCH_RECEIPTS_PATH =
@@ -782,18 +786,18 @@ function summarizeMergeAccounts({ candidates, fresh, entries, nonMerge }) {
     lookupFailed: 0,
   };
   const bothPulls = [];
+  const delegateMerges = [];
   const red = [];
-  for (const { sha } of candidates) {
+  for (const { sha, tsMs } of candidates) {
     const picked = pickCandidateVerdict({ sha, fresh, entries });
     const merger = mergerOf(fresh.get(sha), entries.get(sha));
     counts[mergeAccountBucket(picked, merger)] += 1;
     if (!merger) continue;
     const piece = mergeAccountRedPiece(merger);
     if (piece) red.push(piece);
-    if (
-      merger.kind === MERGED_BY_KIND.DELEGATE &&
-      picked?.verdict.status === APPROVAL_STATUS.APPROVED
-    ) {
+    if (merger.kind !== MERGED_BY_KIND.DELEGATE) continue;
+    delegateMerges.push({ sha, tsMs, pullNumber: merger.pullNumber });
+    if (picked?.verdict.status === APPROVAL_STATUS.APPROVED) {
       bothPulls.push(merger.pullNumber ?? "?");
     }
   }
@@ -801,8 +805,87 @@ function summarizeMergeAccounts({ candidates, fresh, entries, nonMerge }) {
   return {
     counts,
     bothPulls,
+    delegateMerges,
     seen: red,
     readFails: nonMergeReadFails(nonMerge),
+  };
+}
+
+// HYK-521 -- 위임 계정 병합마다 통지 폴더(바로 아래 .md · 이름이 맞는 파일만 연다)에서 짝을 찾는다. 시각은 후보의 병합 시각과 창 끝.
+// 폴더 · 파일을 못 읽은 것은 «짝 없음» 으로 접지 않는다. 이름이 맞는 «폴더»(EISDIR)는 파일이 아니라 건너뛴다.
+function listNoticeNames(noticeDir, readdirFn) {
+  try {
+    return readdirFn(noticeDir).map(String);
+  } catch {
+    return null;
+  }
+}
+
+function findMergeNotice({ noticeDir, names, sha, pullNumber, readFn }) {
+  let unread = names === null;
+  for (const name of names ?? []) {
+    if (!isMergeNoticeName(name, pullNumber)) continue;
+    try {
+      const text = readFn(path.join(noticeDir, name), "utf8");
+      if (isMergeNoticeText(text, sha)) return { paired: true, unread };
+    } catch (err) {
+      if (err?.code !== "EISDIR") unread = true;
+    }
+  }
+  return { paired: false, unread };
+}
+
+function collectMergeNotices({
+  noticeDir,
+  delegateMerges,
+  nowMs,
+  readdirFn,
+  readFn,
+}) {
+  const names =
+    delegateMerges.length > 0 ? listNoticeNames(noticeDir, readdirFn) : [];
+  const counts = {
+    target: delegateMerges.length,
+    paired: 0,
+    waiting: 0,
+    unpaired: 0,
+    unreadable: 0,
+  };
+  const pieces = { unpaired: [], unreadable: [] };
+  for (const { sha, tsMs, pullNumber } of delegateMerges) {
+    const found = findMergeNotice({
+      noticeDir,
+      names,
+      sha,
+      pullNumber,
+      readFn,
+    });
+    const status = judgeMergePair({
+      ...found,
+      pullNumber,
+      ageMs: nowMs - tsMs,
+    });
+    counts[status] += 1;
+    pieces[status]?.push(`PR#${pullNumber ?? "?"} ${sha.slice(0, 8)}`);
+  }
+  return { counts, ...pieces };
+}
+
+// 통지 폴더 인자(--outbox-dir)가 없거나 위임 칸 확인 · 후보 목록이 없는 회차는 받은 값 그대로(행 0개 · 줄 0개).
+function withMergeNotices(inputs, ports) {
+  const { outboxDir, windowEndMs, readdirFn, readFn } = ports;
+  const mergeAccounts = inputs.gate4.mergeAccounts;
+  if (!outboxDir || !mergeAccounts?.delegateMerges) return inputs;
+  const notices = collectMergeNotices({
+    noticeDir: outboxDir,
+    delegateMerges: mergeAccounts.delegateMerges,
+    nowMs: windowEndMs,
+    readdirFn,
+    readFn,
+  });
+  return {
+    ...inputs,
+    gate4: { ...inputs.gate4, mergeAccounts: { ...mergeAccounts, notices } },
   };
 }
 
@@ -4330,15 +4413,39 @@ function buildCollectors({
   if (permissionEntry) collectors.push(permissionEntry);
   const githubEntry = buildGithubHumanCollectorEntry(githubHumanActions);
   if (githubEntry) collectors.push(githubEntry);
-  // 꼬리 셋(ㄱ-3 기록 · Linear 결속 · 모르는 계정 병합)은 선택 행 -- 없으면(null) 행 0개.
+  // 꼬리 넷(ㄱ-3 기록 · Linear 결속 · 모르는 계정 병합 · 통지 짝)은 선택 행 -- 없으면(null) 행 0개.
   collectors.push(
     ...[
       buildGate3RecordCollectorEntry(gate3Record),
       buildLinearBindingCollectorEntry(linearBinding),
       buildMergeAccountCollectorEntry(gate4),
+      buildMergeNoticeCollectorEntry(gate4),
     ].filter(Boolean),
   );
   return collectors;
+}
+
+// HYK-521 -- 통지 짝 진단 행. 짝 없음 = «짝없는책임자병합»(그날 끝까지 남는다) · 못 읽음만 = «병합통지읽기»(마지막 회차 값만).
+const MERGE_NOTICE_READ_ROW = "병합통지읽기";
+
+function buildMergeNoticeCollectorEntry(gate4) {
+  const n = gate4.mergeAccounts?.notices;
+  if (!n) return null;
+  if (n.unpaired.length > 0) {
+    return {
+      name: UNPAIRED_DELEGATE_ROW,
+      ok: false,
+      detail: n.unpaired.join(", "),
+    };
+  }
+  if (n.unreadable.length > 0) {
+    return {
+      name: MERGE_NOTICE_READ_ROW,
+      ok: false,
+      detail: n.unreadable.join(", "),
+    };
+  }
+  return { name: UNPAIRED_DELEGATE_ROW, ok: true };
 }
 
 // HYK-521 -- 병합 계정 진단 행(명단에 위임 칸이 있을 때만). FAIL 이면 행 이름이 일별 collectorFails 로 간다.
@@ -5154,7 +5261,7 @@ export async function runPartialCountOnce(options = {}) {
     windowStartMs,
     windowEndMs,
     dailyWindowStartMs: catchUp.rangeStartMs,
-    ...inputs,
+    ...withMergeNotices(inputs, { outboxDir, windowEndMs, readdirFn, readFn }),
     // HYK-255-g3-record-1 -- ㄱ-3 기록 결과는 보조 묶음(aux)에 실어 조립으로 넘긴다(opt-in 아니면 null).
     aux: withGateExtras(aux, inputs, options.gate3RecordStatus),
     confirmedZeroStreakLine: options.confirmedZeroStreakLine,
