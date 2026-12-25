@@ -165,6 +165,14 @@ function judgeMergeReport(text, now) {
 
 const isDayText = (day) => typeof day === "string" && MERGE_DAY_RE.test(day);
 
+// 끊김 사유 칸의 모양 흠 -- 흠이 있으면 «이름이 없다» 를 믿지 못한다.
+function failListFlaw(list) {
+  if (!Array.isArray(list)) return "끊김 사유 칸이 배열이 아님";
+  return list.every((name) => typeof name === "string")
+    ? null
+    : "끊김 사유 칸에 글자가 아닌 값이 있음";
+}
+
 function judgeMergeDaily(text, now) {
   if (text === null)
     return { red: [], unknown: ["일별 파일을 못 읽음"], read: 0 };
@@ -172,9 +180,10 @@ function judgeMergeDaily(text, now) {
   const fromDay = kstDayOf(now - MERGE_DAILY_LOOKBACK_MS);
   const recent = lines.filter((l) => isDayText(l.day) && l.day >= fromDay);
   const badDays = lines.filter((l) => !isDayText(l.day)).length;
-  const unknown = recent
-    .filter((l) => !Array.isArray(l.collectorFails))
-    .map((l) => `일별 ${l.day} 끊김 사유 칸이 배열이 아님`);
+  const unknown = recent.flatMap((l) => {
+    const flaw = failListFlaw(l.collectorFails);
+    return flaw ? [`일별 ${l.day} ${flaw}`] : [];
+  });
   if (badDays > 0)
     unknown.push(`일별 파일에 day 가 날짜가 아닌 줄 ${badDays}개`);
   if (malformed > 0) unknown.push(`일별 파일 깨진 줄 ${malformed}개`);
@@ -204,14 +213,15 @@ function judgeMergeState(text, now) {
   if (text === null) return fail("오늘 상태 파일을 못 읽음");
   const state = parseJsonOrNull(text);
   if (!isValidDailyState(state)) return fail("오늘 상태 파일 모양이 틀림");
-  if (!Array.isArray(state.collectorFails))
-    return fail("오늘 상태의 끊김 사유 칸이 배열이 아님");
+  const flaw = failListFlaw(state.collectorFails);
+  const unknown = flaw ? [`오늘 상태의 ${flaw}`] : [];
+  if (!Array.isArray(state.collectorFails)) return fail(unknown[0]);
   const red =
     state.day >= kstDayOf(now - MERGE_DAILY_LOOKBACK_MS) &&
     state.collectorFails.includes(UNKNOWN_MERGE_ACCOUNT_ROW)
       ? [`오늘 상태 ${state.day} 끊김 사유에 «${UNKNOWN_MERGE_ACCOUNT_ROW}»`]
       : [];
-  return { red, unknown: [], day: state.day };
+  return { red, unknown, day: state.day };
 }
 
 export function judgeUnknownMergeAccount({
