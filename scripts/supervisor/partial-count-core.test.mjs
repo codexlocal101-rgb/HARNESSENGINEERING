@@ -13,6 +13,10 @@ import { readFileSync } from "node:fs";
 import { parseWatchLog } from "./reach-report-core.mjs";
 import {
   buildPartialCountReport,
+  isMergeNoticeName,
+  isMergeNoticeText,
+  judgeMergePair,
+  MERGE_NOTICE_GRACE_MS,
   computeSuspectedStallResumeIntervals,
   computeCoverageGaps,
   parseKstTimestampMs,
@@ -994,4 +998,111 @@ test("HYK-521 하루 안 유지: «모르는계정병합» 만 마지막 회차�
     "watch.log",
     "독립ㄴ수집기",
   ]);
+});
+
+test("HYK-521 통지 짝 하루 안 유지: «짝없는책임자병합» 도 마지막 회차까지 남고 · 두 이름은 서로를 지우거나 만들지 않고 · «병합통지읽기» 는 남지 않는다", () => {
+  const PAIR = "짝없는책임자병합";
+  const ACCOUNT = "모르는계정병합";
+  const run = (perTickFails) =>
+    perTickFails.reduce(
+      (state, collectorFails, i) =>
+        core.recordDailyTick({
+          state,
+          nowMs: Date.parse(`2026-11-13T12:${10 + i}:00+09:00`),
+          tick: { collectorFails },
+        }),
+      null,
+    ).collectorFails;
+  assert.deepEqual(run([[PAIR], ["watch.log"]]), ["watch.log", PAIR]);
+  assert.deepEqual(run([[PAIR], [ACCOUNT]]), [ACCOUNT, PAIR]);
+  assert.deepEqual(run([[ACCOUNT], [PAIR]]), [PAIR, ACCOUNT]);
+  assert.deepEqual(run([[ACCOUNT, PAIR], []]), [ACCOUNT, PAIR]);
+  assert.deepEqual(run([[PAIR], []]), [PAIR]);
+  assert.deepEqual(run([[ACCOUNT], []]), [ACCOUNT]);
+  assert.deepEqual(run([["병합통지읽기"], []]), []);
+});
+
+test("HYK-521 통지 짝 ㄱ: 파일 이름 -- «PR N 병합» · «PR #N 병합» · N 앞뒤 숫자 · PR 앞 영문자 · 두 PR 묶음 · .md 아님", () => {
+  const hit = [
+    "PR 46 병합.md",
+    "PR #46 병합.md",
+    "2026-11-13-1200 병합 통지-PR 46 병합.md",
+    "통지PR 46 병합 끝.md",
+    "(PR 46 병합).md",
+  ];
+  for (const name of hit) assert.equal(isMergeNoticeName(name, 46), true, name);
+  const miss = [
+    "PR 460 병합.md",
+    "PR 4601 병합.md",
+    "PR 146 병합.md",
+    "PR 046 병합.md",
+    "XPR 46 병합.md",
+    "PR46 병합.md",
+    "PR 46병합.md",
+    "PR 46 병합 대기.txt",
+    "PR 46.md",
+    "46 병합.md",
+  ];
+  for (const name of miss)
+    assert.equal(isMergeNoticeName(name, 46), false, name);
+  assert.equal(isMergeNoticeName("PR 460 병합.md", 460), true);
+  assert.equal(isMergeNoticeName("PR 4601 병합.md", 460), false);
+  assert.equal(isMergeNoticeName("PR 461 · 462 병합.md", 461), false);
+  assert.equal(isMergeNoticeName("PR 461 · 462 병합.md", 462), false);
+  assert.equal(isMergeNoticeName("PR null 병합.md", null), false);
+});
+
+test("HYK-521 통지 짝 ㄴ·ㄷ: 첫 줄 «[책임자» (BOM 은 뗀다) · 병합 커밋 앞 7자 이상 16진수 토막 · 6자 · 40자 · 뒤가 다른 토막 · CRLF", () => {
+  const sha = "0123456789abcdef0123456789abcdef01234567";
+  const notice = (body, first = "[책임자 병합 · 통지]") =>
+    `${first}\n\n${body}\n`;
+  const yes = [
+    notice(`커밋 ${sha.slice(0, 7)}`),
+    notice(`커밋 ${sha.slice(0, 8)}를 병합했다`),
+    notice(sha),
+    notice(`(${sha.slice(0, 12)})`),
+    `\uFEFF${notice(sha.slice(0, 7))}`,
+    notice(sha.slice(0, 7)).replace(/\n/g, "\r\n"),
+    `[책임자] ${sha.slice(0, 7)}`,
+    notice(`다른 토막 fffffff 그리고 ${sha.slice(0, 7)}`),
+  ];
+  for (const text of yes)
+    assert.equal(isMergeNoticeText(text, sha), true, text);
+  const no = [
+    notice(`커밋 ${sha.slice(0, 6)}`),
+    notice(`커밋 ${sha.slice(0, 7)}ffff`),
+    notice(`커밋 ${sha.slice(0, 39)}f`),
+    notice(`커밋 ${sha}8`),
+    notice(`커밋 a${sha.slice(0, 7)}`),
+    notice(`커밋 ${sha.slice(0, 7)}z`),
+    notice(`커밋 z${sha.slice(0, 7)}`),
+    notice("커밋 없음"),
+    notice(sha, "책임자 병합 통지"),
+    notice(sha, " [책임자 병합]"),
+    notice(sha, "[병합 대기 · 책임자]"),
+    `\n[책임자 병합]\n${sha}`,
+    "",
+  ];
+  for (const text of no)
+    assert.equal(isMergeNoticeText(text, sha), false, text);
+});
+
+test("HYK-521 통지 짝 답 넷: 짝 있음 -> 기다림(2시간 경계 포함) -> 못 읽음 -> 짝 없음 · PR 번호를 모르면 2시간 뒤 못 읽음", () => {
+  assert.equal(MERGE_NOTICE_GRACE_MS, 2 * 60 * 60 * 1000);
+  const at = (over) =>
+    judgeMergePair({
+      paired: false,
+      unread: false,
+      pullNumber: 7,
+      ageMs: MERGE_NOTICE_GRACE_MS + 1,
+      ...over,
+    });
+  assert.equal(at({}), "unpaired");
+  assert.equal(at({ ageMs: MERGE_NOTICE_GRACE_MS }), "waiting");
+  assert.equal(at({ ageMs: 0, unread: true }), "waiting");
+  assert.equal(at({ unread: true }), "unreadable");
+  assert.equal(at({ paired: true, unread: true }), "paired");
+  assert.equal(at({ paired: true, ageMs: 0 }), "paired");
+  assert.equal(at({ pullNumber: null }), "unreadable");
+  assert.equal(at({ pullNumber: undefined, ageMs: 0 }), "waiting");
 });

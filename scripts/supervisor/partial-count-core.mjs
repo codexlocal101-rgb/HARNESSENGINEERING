@@ -540,6 +540,17 @@ function renderGate4MergeAccountLines(gate4) {
     `  · 병합한 계정(명단에 위임 칸 있음 · 한용 승인 수와 별개): 한용 ${counts.approver} · 책임자 ${counts.delegate}` +
       ` · 모르는 계정 ${counts.unknown} · 못 읽음 ${counts.unreadable} · 옛 캐시라 모름 ${counts.oldCache}` +
       ` · 미조회 ${counts.unchecked} · 조회 실패 ${counts.lookupFailed}${bothNote}`,
+    ...renderMergeNoticeLines(gate4.mergeAccounts.notices),
+  ];
+}
+
+// HYK-521 -- 통지 짝 수. 통지 폴더 인자가 없는 실행(notices 없음) = 줄 0개.
+function renderMergeNoticeLines(notices) {
+  if (!notices) return [];
+  const c = notices.counts;
+  return [
+    `  · 책임자 병합의 통지 짝: 대상 ${c.target} · 짝 있음 ${c.paired} · 기다림 ${c.waiting} · 짝 없음 ${c.unpaired}` +
+      ` · 못 읽음 ${c.unreadable} · 통지 폴더는 좌석도 쓸 수 있다 — 독립 증거가 아니다`,
   ];
 }
 
@@ -1515,15 +1526,52 @@ function nextMidGapsColumn({ base, gap, nowMs }) {
   return midGaps.length > DAILY_MID_GAPS_CAP ? {} : { midGaps };
 }
 
-// HYK-521 -- 모르는 계정 병합 진단 행 이름(끊김 사유 · selfcheck 가 같은 글자를 읽는다). 이 이름만은 그날 앞 회차에 있었으면
+// HYK-521 -- 병합 진단 행 이름 둘(끊김 사유 · selfcheck 가 같은 글자를 읽는다). 이 두 이름만은 그날 앞 회차에 있었으면
 // 마지막 회차까지 남긴다(다른 이름은 마지막 회차 값 그대로 · 한 번도 없던 날은 옛 줄과 같다).
 export const UNKNOWN_MERGE_ACCOUNT_ROW = "모르는계정병합";
+export const UNPAIRED_DELEGATE_ROW = "짝없는책임자병합";
+const DAY_STICKY_ROWS = [UNKNOWN_MERGE_ACCOUNT_ROW, UNPAIRED_DELEGATE_ROW];
 
 const keepMergeAccountFail = (before, now) =>
-  before?.includes(UNKNOWN_MERGE_ACCOUNT_ROW) &&
-  !now.includes(UNKNOWN_MERGE_ACCOUNT_ROW)
-    ? [...now, UNKNOWN_MERGE_ACCOUNT_ROW]
-    : now;
+  DAY_STICKY_ROWS.reduce(
+    (names, row) =>
+      before?.includes(row) && !names.includes(row) ? [...names, row] : names,
+    now,
+  );
+
+// HYK-521 -- 위임 계정 병합의 짝(병합 통지 파일). 여기는 순수 판정만 -- 폴더 · 파일 읽기는 wire(partial-count-report.mjs) 몫.
+export const MERGE_NOTICE_GRACE_MS = 2 * 60 * 60 * 1000;
+export const MERGE_PAIR = Object.freeze({
+  PAIRED: "paired",
+  WAITING: "waiting",
+  UNPAIRED: "unpaired",
+  UNREADABLE: "unreadable",
+});
+
+export function isMergeNoticeName(name, pullNumber) {
+  return (
+    name.endsWith(".md") &&
+    [...name.matchAll(/(?<![A-Za-z])PR #?(\d+) 병합/g)].some(
+      (m) => m[1] === String(pullNumber),
+    )
+  );
+}
+
+export function isMergeNoticeText(text, sha) {
+  const body = String(text).replace(/^\uFEFF/, "");
+  const tokens =
+    body.match(/(?<![0-9A-Za-z])[0-9a-f]{7,40}(?![0-9A-Za-z])/g) ?? [];
+  return body.startsWith("[책임자") && tokens.some((t) => sha.startsWith(t));
+}
+
+// 정하는 순서 = 짝 있음 → 기다림(경계 포함) → 못 읽음 → 짝 없음. PR 번호를 모르면 짝을 찾을 수 없어 «못 읽음» 이다.
+export function judgeMergePair({ paired, unread, pullNumber, ageMs }) {
+  if (paired) return MERGE_PAIR.PAIRED;
+  if (ageMs <= MERGE_NOTICE_GRACE_MS) return MERGE_PAIR.WAITING;
+  return unread || !Number.isInteger(pullNumber)
+    ? MERGE_PAIR.UNREADABLE
+    : MERGE_PAIR.UNPAIRED;
+}
 
 // 이 회차를 오늘 상태에 적는다 -- 값은 덮어쓰고(마지막 회차 값) 동시 배달은 최대, 공백은 누적.
 // 확인 사건 식별자는 «덮어쓰지 않고 합집합»(마감 때 확인 값을 만든다).

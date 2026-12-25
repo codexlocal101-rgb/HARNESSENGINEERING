@@ -11,6 +11,7 @@ import { runSmokeSuite } from "./selfcheck-smoke.mjs";
 import { buildReport, writeReport } from "./selfcheck-report.mjs";
 import {
   UNKNOWN_MERGE_ACCOUNT_ROW,
+  UNPAIRED_DELEGATE_ROW,
   isValidDailyState,
   kstDayOf,
   parseDailyLines,
@@ -113,22 +114,30 @@ export function buildReceipts({
   return receipts;
 }
 
-// HYK-521 -- «모르는 계정 병합» 행. 관제실 watch 파일 셋을 «읽기만» 한다(보고서의 진단 행 · 최근 7일 일별 줄 · 오늘 상태).
+// HYK-521 -- 병합 행 둘(«모르는 계정 병합» · «짝 없는 책임자 병합»). 관제실 watch 파일 셋을 «읽기만» 한다(보고서의 진단 행 ·
+// 최근 7일 일별 줄 · 오늘 상태). 읽는 규칙은 하나이고 진단 행 이름만 다르다.
 const UNKNOWN_MERGE_CHECK = {
   id: "unknown-merge-account",
   substrate: "controlroom-watch",
   owner: "ORCH",
   expected_good:
     "모르는 계정 병합 0 · 최근 7일 일별 줄과 오늘 상태에 끊김 이름 0",
+  rowName: UNKNOWN_MERGE_ACCOUNT_ROW,
+};
+const UNPAIRED_DELEGATE_CHECK = {
+  id: "unpaired-delegate-merge",
+  substrate: "controlroom-watch",
+  owner: "ORCH",
+  expected_good:
+    "통지 짝 없는 책임자 병합 0 · 최근 7일 일별 줄과 오늘 상태에 끊김 이름 0",
+  rowName: UNPAIRED_DELEGATE_ROW,
 };
 const MERGE_REPORT_MAX_AGE_MS = 2 * 60 * 60 * 1000;
 const MERGE_REPORT_MAX_AHEAD_MS = 5 * 60 * 1000;
 const MERGE_DAILY_LOOKBACK_MS = 7 * 24 * 60 * 60 * 1000;
 const MERGE_DAY_RE = /^\d{4}-\d{2}-\d{2}$/;
-const MERGE_ROW_RE = new RegExp(
-  `(?:: | · )${UNKNOWN_MERGE_ACCOUNT_ROW} (OK|FAIL)(?=\\(| · |$)`,
-  "g",
-);
+const mergeRowRe = (rowName) =>
+  new RegExp(`(?:: | · )${rowName} (OK|FAIL)(?=\\(| · |$)`, "g");
 
 function readOrNull(readFn, path) {
   try {
@@ -139,12 +148,12 @@ function readOrNull(readFn, path) {
 }
 
 // 보고서 -> {red: 빨강 까닭, unknown: 판정 못 하는 까닭}.
-function judgeMergeReport(text, now) {
+function judgeMergeReport(text, now, rowName) {
   if (text === null) return { red: [], unknown: ["보고서를 못 읽음"] };
   const generated = /^생성 시각: (.+ KST)\r?$/m.exec(text)?.[1];
   const line =
     text.split(/\r?\n/).find((l) => l.startsWith("- 수집 성공/실패:")) ?? "";
-  const rows = [...line.matchAll(MERGE_ROW_RE)];
+  const rows = [...line.matchAll(mergeRowRe(rowName))];
   const red = rows
     .filter((m) => m[1] === "FAIL")
     .map(
@@ -152,8 +161,7 @@ function judgeMergeReport(text, now) {
         `보고서(생성 ${generated ?? "시각 미상"}) ${/^[^)]*\)?/.exec(line.slice(m.index).replace(/^(?:: | · )/, ""))[0]}`,
     );
   const unknown = [];
-  if (rows.length === 0)
-    unknown.push(`보고서에 «${UNKNOWN_MERGE_ACCOUNT_ROW}» 행이 없음`);
+  if (rows.length === 0) unknown.push(`보고서에 «${rowName}» 행이 없음`);
   const generatedMs = parseKstTimestampMs(generated);
   if (!Number.isFinite(generatedMs)) unknown.push("보고서 생성 시각을 못 읽음");
   else if (now - generatedMs > MERGE_REPORT_MAX_AGE_MS)
@@ -173,7 +181,7 @@ function failListFlaw(list) {
     : "끊김 사유 칸에 글자가 아닌 값이 있음";
 }
 
-function judgeMergeDaily(text, now) {
+function judgeMergeDaily(text, now, rowName) {
   if (text === null)
     return { red: [], unknown: ["일별 파일을 못 읽음"], read: 0 };
   const { lines, malformed } = parseDailyLines(text);
@@ -193,9 +201,9 @@ function judgeMergeDaily(text, now) {
       (l) =>
         String(l.day) >= fromDay &&
         Array.isArray(l.collectorFails) &&
-        l.collectorFails.includes(UNKNOWN_MERGE_ACCOUNT_ROW),
+        l.collectorFails.includes(rowName),
     )
-    .map((l) => `일별 ${l.day} 끊김 사유에 «${UNKNOWN_MERGE_ACCOUNT_ROW}»`);
+    .map((l) => `일별 ${l.day} 끊김 사유에 «${rowName}»`);
   return { red, unknown, read: recent.length };
 }
 
@@ -208,7 +216,7 @@ function parseJsonOrNull(text) {
 }
 
 // 오늘 상태 -- 일별 줄로 마감되기 «전» 의 끊김은 여기에만 있다.
-function judgeMergeState(text, now) {
+function judgeMergeState(text, now, rowName) {
   const fail = (why) => ({ red: [], unknown: [why], day: null });
   if (text === null) return fail("오늘 상태 파일을 못 읽음");
   const state = parseJsonOrNull(text);
@@ -218,28 +226,35 @@ function judgeMergeState(text, now) {
   if (!Array.isArray(state.collectorFails)) return fail(unknown[0]);
   const red =
     state.day >= kstDayOf(now - MERGE_DAILY_LOOKBACK_MS) &&
-    state.collectorFails.includes(UNKNOWN_MERGE_ACCOUNT_ROW)
-      ? [`오늘 상태 ${state.day} 끊김 사유에 «${UNKNOWN_MERGE_ACCOUNT_ROW}»`]
+    state.collectorFails.includes(rowName)
+      ? [`오늘 상태 ${state.day} 끊김 사유에 «${rowName}»`]
       : [];
   return { red, unknown, day: state.day };
 }
 
-export function judgeUnknownMergeAccount({
-  controlRoomPath,
-  now,
-  readFn = readFileSync,
-}) {
+function judgeMergeRow(
+  { id, rowName },
+  { controlRoomPath, now, readFn = readFileSync },
+) {
   const readWatch = (name) =>
     readOrNull(readFn, join(controlRoomPath, "watch", name));
-  const report = judgeMergeReport(readWatch("partial-count-report.md"), now);
-  const daily = judgeMergeDaily(readWatch("partial-count-daily.jsonl"), now);
+  const report = judgeMergeReport(
+    readWatch("partial-count-report.md"),
+    now,
+    rowName,
+  );
+  const daily = judgeMergeDaily(
+    readWatch("partial-count-daily.jsonl"),
+    now,
+    rowName,
+  );
   const state = judgeMergeState(
     readWatch("partial-count-daily-state.json"),
     now,
+    rowName,
   );
   const red = [...report.red, ...daily.red, ...state.red];
   const unknown = [...report.unknown, ...daily.unknown, ...state.unknown];
-  const { id } = UNKNOWN_MERGE_CHECK;
   if (red.length > 0) return { id, status: "DRIFT", evidence: red };
   if (unknown.length > 0)
     return { id, status: "UNJUDGABLE", evidence: unknown };
@@ -251,6 +266,11 @@ export function judgeUnknownMergeAccount({
     ],
   };
 }
+
+export const judgeUnknownMergeAccount = (input) =>
+  judgeMergeRow(UNKNOWN_MERGE_CHECK, input);
+export const judgeUnpairedDelegateMerge = (input) =>
+  judgeMergeRow(UNPAIRED_DELEGATE_CHECK, input);
 
 export function runSelfcheck({
   repoRoot: root,
@@ -284,10 +304,12 @@ export function runSelfcheck({
     testFiles,
   });
 
-  const mergeRow = judgeUnknownMergeAccount({ controlRoomPath, now });
-  inventoryResults.push(mergeRow);
-  summary[mergeRow.status] += 1;
-  manifestById[mergeRow.id] = UNKNOWN_MERGE_CHECK;
+  for (const check of [UNKNOWN_MERGE_CHECK, UNPAIRED_DELEGATE_CHECK]) {
+    const row = judgeMergeRow(check, { controlRoomPath, now });
+    inventoryResults.push(row);
+    summary[row.status] += 1;
+    manifestById[row.id] = check;
+  }
 
   const { cases: smokeCases, zeroDiff: smokeZeroDiff } = runSmokeSuite({
     repoRoot: root,
