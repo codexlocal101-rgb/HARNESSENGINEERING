@@ -424,7 +424,7 @@ handshake. The external anchor moves the authority off the agent's machine:
   on so even repo admins go through it. Direct pushes to `master` are rejected
   (`GH006 ... Changes must be made through a pull request`).
 - **Identity separation (B1):** the acting agent operates as a **Write-only**
-  bot collaborator, so it cannot disable branch protection; the independent
+  bot collaborator (since 2026-12-25 the bot has no write access here and opens pull requests from its own fork), so it cannot disable branch protection; the independent
   approval comes from the repo owner (a human, outside the agent) (since 2026-12-24 see the delegated-merge note below). This closes
   the "agent holds an admin token and could just turn the protection off" gap.
 
@@ -433,13 +433,15 @@ PR → enforce CI green → human approval → merge` (since 2026-12-24 see the 
 feedback, but authority now lives server-side.
 
 Residual: fully removing the human from the loop would need a separate
-automated reviewer identity the acting agent does not control — deferred.
+automated reviewer identity the acting agent does not control — deferred (since 2026-12-24 see the delegated-merge note below).
 
+Delegated-merge note (2026-12-24):
 병합은 책임자(사람이 위임한 감독 세션)가 검사 통과를 확인하고 실행한다. 사람에게는 작업 개시와 병합 때 보고한다. 2026-12-24 한용 확정.
 작업자 좌석과 ORCH 에는 병합 자격을 주지 않는다. 병합하는 책임자 세션도 AI 이므로 이 단계는 사람의 독립 승인이 아니라 위임된 검토다.
 사람에게 남는 것은 개시 보고와 병합 보고를 보고 멈추거나 되돌리라고 말할 권한이다.
 예외: 동시 실행 상한의 상한(`override_ceiling` 3)과 만료 상한(`override_max_hours` 12)을 바꾸는 PR 은 한용의 «예» 를 따로 받는다. 이 예외는 규약이고 기계가 막지 않는다.
 병합에 쓰는 GitHub 계정: 책임자 전용 계정 `1ttrara`. 승인 리뷰 요건은 2026-12-24 한용이 껐다. 관문은 CI 와 독립 검토와 책임자 확인이다.
+봇 계정은 2026-12-25 부터 이 저장소에 쓰기 권한이 없고 자기 포크에서 PR 을 연다.
 검사(CI 초록 · 독립 검토 · 같은 판본)는 그대로다.
 근거: HYK-521 · 통역 B-27.
 
