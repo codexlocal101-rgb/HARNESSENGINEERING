@@ -313,9 +313,16 @@ function hookEnv(role, extra = {}) {
 // no retry decision looks at them (the milliseconds least of all -- they are
 // printed, never compared).
 const DIAG_STDERR_HEAD = 400;
-// A value of an env var whose NAME looks like a credential / endpoint (or any
-// ORCA_* one) is replaced by its name before the stderr head is cut, so a child
-// that echoes its environment cannot carry such a value into a message.
+// What a hook child printed reaches a failure message only through its note: the
+// head of the LAST run's stderr (DIAG_STDERR_HEAD characters, the rest is only
+// counted). Its raw stderr / stdout are not put next to the note, and a check
+// that it printed nothing compares a boolean. Masked in that head: a value of 4
+// or more characters of an env var handed to the child whose NAME matches the
+// pattern below (any case), replaced by <NAME> before the cut. NOT masked: a
+// value under any other name or not from that env, a shorter value, a value the
+// child rewrote (escaped, cut, re-cased), what is left of a longer value when a
+// shorter masked value inside it is replaced first, and the command string some
+// messages quote. Assertions on the generator CLI still print its raw output.
 const DIAG_SECRET_ENV_NAME =
   /TOKEN|SECRET|PASSW|CRED|KEY|AUTH|ENDPOINT|^ORCA_/i;
 
@@ -795,7 +802,10 @@ function assertV0V1Table(results) {
       `${row.id} (${row.src}) V1 exit; ${res.note}`,
     );
     assert.equal(res.shadowExit, 0, `${row.id} shadow exit; ${res.note}`);
-    assert.equal(res.shadowStdout, "", `${row.id} shadow stdout; ${res.note}`);
+    assert.ok(
+      res.shadowStdout === "",
+      `${row.id} shadow stdout (length ${res.shadowStdout?.length}); ${res.note}`,
+    );
     assert.equal(
       res.linesAdded,
       1,
@@ -2038,17 +2048,17 @@ test("synthetic PM seat (pm-write-guard on): the hook commands taken from the ge
         assert.equal(
           pm.status,
           expectExit,
-          `${where}: pm-guard exit; ${pm.stderr}; ${pmNote}`,
+          `${where}: pm-guard exit; ${pmNote}`,
         );
         if (expectExit === 2) {
           const lines = pm.stderr.trim().split("\n");
           assert.equal(lines.length, 1, `${where}: one stderr line; ${pmNote}`);
           assert.ok(
             lines[0].startsWith("pm-guard: PM may not write '"),
-            `${where}: ${lines[0]}; ${pmNote}`,
+            `${where}: ${pmNote}`,
           );
         } else {
-          assert.equal(pm.stderr, "", `${where}: allowed -> silent; ${pmNote}`);
+          assert.ok(pm.stderr === "", `${where}: allowed -> silent; ${pmNote}`);
         }
         assertWholeSeatOf(cmds, run, expectExit, pmAddsNothing, where);
       }
@@ -2152,15 +2162,15 @@ test("a slow location reading (the first pm-guard run of a row is over its 200 m
   assert.equal(
     isLocationTimeoutRefusal(raw),
     true,
-    `${raw.status} ${raw.stderr}; raw run: ${rawNote}`,
+    `${raw.status}; raw run: ${rawNote}`,
   );
   const rawCounted = runs();
   assert.equal(rawCounted, 1, `marker runs after the raw run; ${rawNote}`);
   fresh();
   const again = runPmHook(CMD_PM_GUARD, rowFor(tempFile), 0);
   const againNote = describeRuns(again.hookRuns);
-  assert.equal(again.status, 0, `${again.stderr}; allowed row: ${againNote}`);
-  assert.equal(again.stderr, "", `allowed row stderr; ${againNote}`);
+  assert.equal(again.status, 0, `allowed row: ${againNote}`);
+  assert.ok(again.stderr === "", `allowed row stderr; ${againNote}`);
   const againCounted = runs();
   assert.equal(
     againCounted,
@@ -2177,8 +2187,8 @@ test("a slow location reading (the first pm-guard run of a row is over its 200 m
     fresh();
     const r = runPmHook(CMD_PM_GUARD, rowFor(spelled), 0);
     const rNote = describeRuns(r.hookRuns);
-    assert.equal(r.status, 0, `${spelled}: ${r.stderr}; ${rNote}`);
-    assert.equal(r.stderr, "", `${spelled}; ${rNote}`);
+    assert.equal(r.status, 0, `${spelled}: ${rNote}`);
+    assert.ok(r.stderr === "", `${spelled}; ${rNote}`);
     assert.ok(
       runs() === 1 || runs() === 2,
       `${spelled}: runs ${runs()}; ${rNote}`,
@@ -2202,10 +2212,7 @@ test("a slow location reading: a row expected to be refused still ends refused a
     false,
     `refused row is not a time-out; ${refusedNote}`,
   );
-  assert.ok(
-    refused.stderr.startsWith(PM_REFUSAL_PREFIX),
-    `${refused.stderr}; ${refusedNote}`,
-  );
+  assert.ok(refused.stderr.startsWith(PM_REFUSAL_PREFIX), refusedNote);
   const refusedCounted = runs();
   assert.equal(
     refusedCounted,
@@ -2305,11 +2312,7 @@ test("the allowed-row retry runs again only the one-line pm-guard refusal that n
     };
     const r = runPmHook(cmd, { role: "PM", payload, extraEnv }, expectExit);
     const note = describeRuns(r.hookRuns);
-    assert.equal(
-      r.status,
-      finalExit,
-      `${label}: final exit; ${r.stderr}; ${note}`,
-    );
+    assert.equal(r.status, finalExit, `${label}: final exit; ${note}`);
     assert.equal(
       Number(readFileSync(count, "utf8")),
       runsIn,
