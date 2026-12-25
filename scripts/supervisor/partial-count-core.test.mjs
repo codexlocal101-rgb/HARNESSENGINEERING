@@ -952,6 +952,25 @@ test("HYK-521 진단 줄은 한 줄: 실패 상세의 줄바꿈(CR · LF · 둘�
   assert.equal(text.includes("\r"), false);
 });
 
+test("HYK-521 진단 줄: 실패 상세가 글자가 아닌 값(Error · 숫자 · 객체)이어도 던지지 않고 한 줄에 남는다", () => {
+  const fail = (name, detail) => ({ name, ok: false, detail });
+  const text = buildPartialCountReport(
+    baseInput({
+      collectors: [
+        fail("가", new Error("boom\nnext")),
+        fail("나", 7),
+        fail("다", { code: 1 }),
+        { name: "라", ok: true },
+      ],
+    }),
+  );
+  const line = text.split("\n").find((l) => l.startsWith("- 수집 성공/실패:"));
+  assert.equal(
+    line,
+    "- 수집 성공/실패: 가 FAIL(Error: boom next) · 나 FAIL(7) · 다 FAIL([object Object]) · 라 OK",
+  );
+});
+
 test("HYK-521 하루 안 유지: «모르는계정병합» 만 마지막 회차까지 남고 · 다른 이름은 마지막 회차 값 · 이 이름이 없던 날은 회차 값 그대로", () => {
   const ROW = "모르는계정병합";
   const run = (perTickFails) => {

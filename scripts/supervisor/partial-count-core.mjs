@@ -2455,7 +2455,7 @@ function renderRestSegment(scope) {
       : "";
   return (
     ` · 잔 날 ${scope.sleptDays}일(하루 통째로 잔 날 · GitHub 창 구멍 0 일 때만 · 연속을 더하지도 끊지도 않음)` +
-    ` · 밤 정리 뒤 쉼 규칙 켜짐(${scope.rest.fromDay}부터 · 받는함 표지 ∧ 전원 기록 절전 ∧ 깨어 있던 토막마다 ≤ ${scope.rest.maxAwakeMinutes}분 · 표지 뒤부터 마지막 절전 시작까지의 배달이나, 첫 절전 전의 ${DAILY_COVERAGE_GAP_MS / 60000}분 넘는 절전이 있으면 그 표지는 다 씀 · 정리 뒤 사람 손 · 수집 실패는 그대로 셈)${unreadable}`
+    ` · 밤 정리 뒤 쉼 규칙 켜짐(${scope.rest.fromDay}부터 · 받는함 표지 ∧ 전원 기록 절전 ∧ 깨어 있던 토막마다 ≤ ${scope.rest.maxAwakeMinutes}분 · 표지 뒤부터 마지막 절전 시작까지의 배달이나, 표지 뒤부터 첫 절전 시작까지 끝난 ${DAILY_COVERAGE_GAP_MS / 60000}분 넘는 절전이 있으면 그 표지는 다 씀 · 정리 뒤 사람 손 · 수집 실패는 그대로 셈)${unreadable}`
   );
 }
 
