@@ -512,7 +512,10 @@ test("HYK-521 D14: runSelfcheck 가 그 행을 인벤토리 · 요약 · 보고 
     });
     assert.deepEqual(
       result.inventoryResults.map((r) => [r.id, r.status]),
-      [[MERGE_ROW_ID, "DRIFT"]],
+      [
+        [MERGE_ROW_ID, "DRIFT"],
+        ["unpaired-delegate-merge", "UNJUDGABLE"],
+      ],
     );
     assert.equal(result.summary.DRIFT, 1);
     assert.match(result.text, /DRIFT 1/);
