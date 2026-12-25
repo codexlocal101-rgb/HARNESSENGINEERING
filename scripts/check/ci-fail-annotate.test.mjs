@@ -1310,6 +1310,164 @@ test("메시지 ⑽ `::` · % 는 비밀 이름이 없는 줄에서 지금처럼
 });
 
 // ---------------------------------------------------------------------------
+// HYK-459-ci-fail-msg-4: what may sit between the name and `:` / `=`, and
+// characters a terminal does not show
+// ---------------------------------------------------------------------------
+const ESC = "\u001b";
+const ZWSP = "\u200b";
+// half of the name, so a zero-width character can sit inside it
+const HALF_A = "pass";
+const HALF_B = "wo" + "rd";
+
+test("메시지 ⑾ 낀 글자 ⑴ 공백 뒤 따옴표 · ⑵ 따옴표 둘: 이름부터 줄 끝까지 가려진다", () => {
+  const cases = [
+    [`"${KW_pass} ": "${FAKE}"`, '"[filtered]'],
+    [`${KW_token} " : ${FAKE}`, "[filtered]"],
+    [`'"${KW_token}"' : ${FAKE}`, `'"[filtered]`],
+    [`{\\"${KW_token} \\" : \\"${FAKE}\\"}`, '{\\"[filtered]'],
+  ];
+  for (const [input, want] of cases) assertMasked("⑾ 1-2", input, want, [FAKE]);
+});
+
+test("메시지 ⑾ 낀 글자 ⑶ 문자 집합 전환 ESC: `ESC ( B` 가 이름 뒤 · 이름 가운데 · 쌍점 앞에 와도 가려진다", () => {
+  const cases = [
+    [`${KW_token}${ESC}(B: ${FAKE}`, "[filtered]"],
+    [`${KW_token}${ESC}(B${ESC}[m : ${FAKE}`, "[filtered]"],
+    [`${KW_token}${ESC})0 : ${FAKE}`, "[filtered]"],
+    [`${HALF_A}${ESC}(B${HALF_B}: ${FAKE}`, "[filtered]"],
+  ];
+  for (const [input, want] of cases) assertMasked("⑾ 3", input, want, [FAKE]);
+});
+
+test("메시지 ⑾ 낀 글자 ⑷ 글자로 찍힌 색(역슬래시 + x1B / u001b · 대소문자 둘 다): 이름 뒤에 와도 가려진다", () => {
+  const cases = [];
+  for (const code of ["x1B", "x1b", "u001b", "u001B", "X1B", "U001B"]) {
+    cases.push([`${KW_token}\\${code}[39m: ${FAKE}`, "[filtered]"]);
+  }
+  cases.push(
+    [`${KW_token}\\x1B[39m\\u001b[0m " : ${FAKE}`, "[filtered]"],
+    [`${KW_token}\\\\u001b[38;5;196m: ${FAKE}`, "[filtered]"],
+    // what `tput sgr0` prints, spelled out
+    [`${KW_token}\\x1B(B\\x1B[m: ${FAKE}`, "[filtered]"],
+    // the code in front of the name is part of the same word
+    [`'\\x1B[31m${KW_token}\\x1B[39m: ${FAKE}'`, "'\\x1B[[filtered]"],
+  );
+  for (const [input, want] of cases) assertMasked("⑾ 4", input, want, [FAKE]);
+});
+
+test("메시지 ⑾ 낀 글자 ⑸ 너비 0 글자가 이름 가운데 · ⑹ 이름과 쌍점 사이: 가려진다", () => {
+  const zeroWidth = [ZWSP, "\u200c", "\u200d", "\u2060", "\ufeff", "\u00ad"];
+  for (const z of zeroWidth) {
+    const code = z.codePointAt(0).toString(16);
+    assertMasked(
+      `⑾ 5 U+${code}`,
+      `${HALF_A}${z}${HALF_B}: ${FAKE}`,
+      "[filtered]",
+      [FAKE],
+    );
+    assertMasked(`⑾ 6 U+${code}`, `${KW_pass}${z}: ${FAKE}`, "[filtered]", [
+      FAKE,
+    ]);
+    assertMasked(
+      `⑾ 6 U+${code} with spaces`,
+      `${KW_token} ${z}${z} " : ${FAKE}`,
+      "[filtered]",
+      [FAKE],
+    );
+  }
+});
+
+test("메시지 ⑾ 낀 글자 ⑺ 등호판: 위 꼴의 `=` 도 가려진다", () => {
+  const cases = [
+    [`"${KW_pass} "= "${FAKE}"`, '"[filtered]'],
+    [`${KW_token} " = ${FAKE}`, "[filtered]"],
+    [`'"${KW_token}"' = ${FAKE}`, `'"[filtered]`],
+    [`${KW_token}${ESC}(B=${FAKE}`, "[filtered]"],
+    [`${KW_token}\\x1B[39m=${FAKE}`, "[filtered]"],
+    [`${KW_token}\\u001b[39m = ${FAKE}`, "[filtered]"],
+    [`${HALF_A}${ZWSP}${HALF_B}=${FAKE}`, "[filtered]"],
+    [`${KW_pass}${ZWSP}=${FAKE}`, "[filtered]"],
+  ];
+  for (const [input, want] of cases) assertMasked("⑾ 7", input, want, [FAKE]);
+});
+
+test("메시지 ⑾ 낀 글자 ⑻ 이름이 줄 가운데: 앞글은 그대로 — 앞글에 너비 0 글자나 문자 집합 전환이 있어도 자리가 어긋나지 않는다", () => {
+  const cases = [
+    [`exit=1 cause ${KW_pass} ": ${FAKE} runs=2`, "exit=1 cause [filtered]"],
+    [`a${ZWSP}b ${HALF_A}${ZWSP}${HALF_B}: ${FAKE}`, `a${ZWSP}b [filtered]`],
+    [
+      `${ZWSP}${ZWSP}one ${ZWSP} two ${KW_token}${ZWSP}: ${FAKE}`,
+      `${ZWSP}${ZWSP}one ${ZWSP} two [filtered]`,
+    ],
+    // the ESC byte itself is dropped from the printed line, as before
+    [
+      `${ESC}(Bexit=1${ZWSP} ${HALF_A}${ZWSP}${HALF_B}: ${FAKE}`,
+      `(Bexit=1${ZWSP} [filtered]`,
+    ],
+    // the earlier of the two places wins
+    [`${HALF_A}${ZWSP}${HALF_B}: ${FAKE} ${KW_token}: x`, "[filtered]"],
+    [`${KW_token}: x ${HALF_A}${ZWSP}${HALF_B}: ${FAKE}`, "[filtered]"],
+    // here the charset switch takes the name's first letter: the line as it
+    // is still finds it
+    [`${ESC}(Access_${"key"}: ${FAKE}`, "([filtered]"],
+    // ... and stays the cut when the other look only finds a later name
+    [`${ESC}(Access_${"key"}: ${FAKE} ${KW_token}: x`, "([filtered]"],
+  ];
+  for (const [input, want] of cases) assertMasked("⑾ 8", input, want, [FAKE]);
+});
+
+test("메시지 ⑾ 시험 빈칸: 역따옴표 열쇠 · 두 번 나오는 env 값 · 색 글자가 이름 가운데", () => {
+  assertMasked("backtick key", `\`${KW_token}\`: ${FAKE}`, "`[filtered]", [
+    FAKE,
+  ]);
+  // the value shows twice; the second one runs across the name
+  assertMasked(
+    "env value twice",
+    `front.part.${HALF_A} zz front.part.${KW_pass}: ${FAKE}`,
+    "[filtered] zz [filtered]",
+    ["front", FAKE],
+    { HYK459_MSG_SECRET: "front.part." + HALF_A },
+  );
+  // direct call: the log reader strips color codes on its own
+  const got = annotateNs.scrubMessage(
+    `to${ESC}[31m${"ken"}${ESC}[39m: ${FAKE}`,
+  );
+  assert.equal(got, "[filtered]");
+});
+
+test("메시지 ⑾ 지나치지 않음: 이름 뒤에 쌍점이나 등호가 없는 보통 글은 글자 그대로", () => {
+  const plain = [
+    `read${"Token"} is not a function`,
+    `${KW_token}-check.mjs:41:7`,
+    `the ${KW_token} is missing: retry`,
+    `expected '${KW_token}' to equal`,
+    `the ${KW_token}\\x1B[39m is missing: retry`,
+    `the ${HALF_A}${ZWSP}${HALF_B} is missing: retry`,
+    `${ESC}(B${KW_token} "and" then: retry`,
+  ];
+  for (const input of plain) {
+    const want = input.replace(ESC, "");
+    assert.equal(annotateNs.scrubMessage(input), want);
+  }
+  for (const input of plain.slice(0, 6)) {
+    assertMasked("⑾ keep", input, input, []);
+  }
+});
+
+test("이름 가림 무변(msg-4 꼴): 사이에 낀 꼴 · 너비 0 글자 — scrubName 은 옛 판과 같은 출력", () => {
+  const unchanged = [
+    `"${KW_pass} ": "${FAKE}"`,
+    `${KW_token}\\x1B[39m: ${FAKE}`,
+    `${HALF_A}${ZWSP}${HALF_B}: ${FAKE}`,
+  ];
+  for (const input of unchanged) assert.equal(scrubName(input), input);
+  assert.equal(
+    scrubName(`${KW_token}${ESC}(B: ${FAKE}`),
+    `${KW_token}(B: ${FAKE}`,
+  );
+});
+
+// ---------------------------------------------------------------------------
 // CLI always exits 0
 // ---------------------------------------------------------------------------
 test("CLI 는 어떤 입력에서도 종료 코드 0: 인자 없음(.harness 기본값) · 없는 디렉터리 · 로그 없는 디렉터리 · 파일을 디렉터리 자리에 · 쓰레기 바이트 · 빈 로그 — 그리고 매번 주석 1건 이상(조용한 0건 없음)", () => {
