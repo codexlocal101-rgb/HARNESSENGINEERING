@@ -813,7 +813,9 @@ function buildHealthSection({ collectors, lastAliveMs, coverageGaps }) {
   const parts = (collectors ?? []).map((c) => {
     // 성공이라도 부분 실패(파싱 스킵 등) detail은 삼키지 않고 병기한다.
     if (c.ok) return c.detail ? `${c.name} OK(${c.detail})` : `${c.name} OK`;
-    return `${c.name} FAIL(${c.detail ?? "사유 미상"})`;
+    // git 오류 글은 줄바꿈으로 끝난다 -- 접지 않으면 뒤 수집기 행이 «- 수집 성공/실패:» 줄 밖으로 밀린다.
+    const detail = String(c.detail ?? "사유 미상");
+    return `${c.name} FAIL(${detail.replace(/\s*[\r\n]\s*/g, " ")})`;
   });
   lines.push(
     `- 수집 성공/실패: ${parts.length > 0 ? parts.join(" · ") : "UNKNOWN(수집기 목록 없음)"}`,
@@ -2453,7 +2455,7 @@ function renderRestSegment(scope) {
       : "";
   return (
     ` · 잔 날 ${scope.sleptDays}일(하루 통째로 잔 날 · GitHub 창 구멍 0 일 때만 · 연속을 더하지도 끊지도 않음)` +
-    ` · 밤 정리 뒤 쉼 규칙 켜짐(${scope.rest.fromDay}부터 · 받는함 표지 ∧ 전원 기록 절전 ∧ 깨어 있던 토막마다 ≤ ${scope.rest.maxAwakeMinutes}분 · 표지 뒤 배달이나 ${DAILY_COVERAGE_GAP_MS / 60000}분 넘는 절전이 있으면 그 표지는 다 씀 · 정리 뒤 사람 손 · 수집 실패는 그대로 셈)${unreadable}`
+    ` · 밤 정리 뒤 쉼 규칙 켜짐(${scope.rest.fromDay}부터 · 받는함 표지 ∧ 전원 기록 절전 ∧ 깨어 있던 토막마다 ≤ ${scope.rest.maxAwakeMinutes}분 · 표지 뒤부터 마지막 절전 시작까지의 배달이나, 표지 뒤부터 첫 절전 시작까지 끝난 ${DAILY_COVERAGE_GAP_MS / 60000}분 넘는 절전이 있으면 그 표지는 다 씀 · 정리 뒤 사람 손 · 수집 실패는 그대로 셈)${unreadable}`
   );
 }
 

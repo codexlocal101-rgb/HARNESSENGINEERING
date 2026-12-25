@@ -4359,7 +4359,7 @@ function buildMergeAccountCollectorEntry(gate4) {
     return {
       name: MERGE_READ_ROW,
       ok: false,
-      detail: `못 읽었다(본 것 없음) · ${m.readFails.join(", ")}`,
+      detail: `못 읽었다(이번 회차에 본 것 없음) · ${m.readFails.join(", ")}`,
     };
   }
   return {

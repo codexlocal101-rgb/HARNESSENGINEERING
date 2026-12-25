@@ -428,7 +428,7 @@ test("HYK-521 S7: 보고서에 «병합기록읽기 FAIL» 만 있으면 판정 
   assertUnjudgable(
     {
       report: reportText({
-        row: "병합기록읽기 FAIL(못 읽었다(본 것 없음) · master 첫 줄기 읽기 실패: boom)",
+        row: "병합기록읽기 FAIL(못 읽었다(이번 회차에 본 것 없음) · master 첫 줄기 읽기 실패: boom)",
       }),
     },
     /행이 없음/,
@@ -451,6 +451,50 @@ test("HYK-521 S8: ALIVE 증거 줄에 읽은 최근 7일 줄 수와 오늘 상�
     /최근 7일 일별 줄 2개.*오늘 상태 2026-12-24/,
   );
   assert.match(evidenceOf([]), /최근 7일 일별 줄 0개/);
+});
+
+test("HYK-521 S9: 실패 목록 안에 글자가 아닌 값 -> 판정 못 함(일별 · 상태 각각) · 같은 목록에 이름이 글자로 있으면 빨강 · 정상 글자 목록은 ALIVE", () => {
+  const NAME = "모르는계정병합";
+  const sources = [
+    [
+      "일별",
+      (list) => ({ daily: [dayLine("2026-12-23", list)] }),
+      /일별 2026-12-23 끊김 사유 칸에 글자가 아닌 값/,
+    ],
+    [
+      "상태",
+      (list) => ({ state: stateText({ collectorFails: list }) }),
+      /오늘 상태의 끊김 사유 칸에 글자가 아닌 값/,
+    ],
+  ];
+  for (const [where, spec, evidence] of sources) {
+    for (const list of [[null], [7], [{}], [[NAME]], ["watch.log", null]]) {
+      const label = `${where} ${JSON.stringify(list)}`;
+      assertUnjudgable(spec(list), evidence, label);
+    }
+    assert.equal(judgeRow(spec([NAME, null])).status, "DRIFT", where);
+    assert.equal(judgeRow(spec([null, NAME])).status, "DRIFT", where);
+    assert.equal(judgeRow(spec(["watch.log", "x"])).status, "ALIVE", where);
+    assert.equal(judgeRow(spec([])).status, "ALIVE", where);
+  }
+  // 일별은 지금의 배열 검사와 같은 범위 -- 최근 7일 줄만 본다.
+  assert.equal(
+    judgeRow({ daily: [dayLine("2026-12-16", [null])] }).status,
+    "ALIVE",
+  );
+  assertUnjudgable(
+    { daily: [dayLine("2026-12-17", [null])] },
+    /2026-12-17/,
+    "7일 경계",
+  );
+});
+
+test("HYK-521 S10: day 모양이 틀린 줄이어도 끊김 사유에 이름이 있으면 DRIFT(모양 검사가 빨강을 줄이지 않는다)", () => {
+  for (const day of [20261223, "2026-12-23T09:00"]) {
+    const row = judgeRow({ daily: [dayLine(day, ["모르는계정병합"])] });
+    assert.equal(row.status, "DRIFT", String(day));
+    assert.match(row.evidence.join(" "), /모르는계정병합/, String(day));
+  }
 });
 
 test("HYK-521 D14: runSelfcheck 가 그 행을 인벤토리 · 요약 · 보고 본문에 싣는다(합성 저장소 · 합성 관제실)", () => {
