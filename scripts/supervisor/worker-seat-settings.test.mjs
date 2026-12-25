@@ -33,6 +33,10 @@ import {
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+// Static on purpose: during a top-level await between test() calls, node:test
+// can run the root after() (sandbox removal) before the later tests, and the
+// ones that spawn inside the sandbox then fail together with ENOENT.
+import { CONTROL_ROOM_ROOT } from "../check/pm-guard.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = path.resolve(HERE, "..", "..");
@@ -1634,8 +1638,6 @@ test("patch doc: header table states the launcher's measured line endings, secti
 //    written), so they are the same strings on Windows and on Linux;
 //  - no clock, no `.harness`, no real checkout state is read.
 // =============================================================================
-
-const { CONTROL_ROOM_ROOT } = await import("../check/pm-guard.mjs");
 
 const CMD_RECORDER = `node "${JUDGE}/scripts/check/worker-hook-shadow.mjs"`;
 const CMD_ROLE_GUARD = `node "${JUDGE}/scripts/check/role-guard.mjs" || exit 2`;
