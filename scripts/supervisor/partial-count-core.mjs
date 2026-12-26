@@ -1526,11 +1526,16 @@ function nextMidGapsColumn({ base, gap, nowMs }) {
   return midGaps.length > DAILY_MID_GAPS_CAP ? {} : { midGaps };
 }
 
-// HYK-521 -- 병합 진단 행 이름 둘(끊김 사유 · selfcheck 가 같은 글자를 읽는다). 이 두 이름만은 그날 앞 회차에 있었으면
-// 마지막 회차까지 남긴다(다른 이름은 마지막 회차 값 그대로 · 한 번도 없던 날은 옛 줄과 같다).
+// HYK-521 -- 병합 진단 행 이름 셋(끊김 사유 · selfcheck 는 앞의 둘만 같은 글자로 읽는다). 이 세 이름만은 그날 앞 회차에
+// 있었으면 마지막 회차까지 남긴다(다른 이름은 마지막 회차 값 그대로 · 한 번도 없던 날은 옛 줄과 같다).
 export const UNKNOWN_MERGE_ACCOUNT_ROW = "모르는계정병합";
 export const UNPAIRED_DELEGATE_ROW = "짝없는책임자병합";
-const DAY_STICKY_ROWS = [UNKNOWN_MERGE_ACCOUNT_ROW, UNPAIRED_DELEGATE_ROW];
+export const UNREAD_DELEGATE_ROW = "병합통지끝내못읽음";
+const DAY_STICKY_ROWS = [
+  UNKNOWN_MERGE_ACCOUNT_ROW,
+  UNPAIRED_DELEGATE_ROW,
+  UNREAD_DELEGATE_ROW,
+];
 
 const keepMergeAccountFail = (before, now) =>
   DAY_STICKY_ROWS.reduce(
@@ -1541,6 +1546,8 @@ const keepMergeAccountFail = (before, now) =>
 
 // HYK-521 -- 위임 계정 병합의 짝(병합 통지 파일). 여기는 순수 판정만 -- 폴더 · 파일 읽기는 wire(partial-count-report.mjs) 몫.
 export const MERGE_NOTICE_GRACE_MS = 2 * 60 * 60 * 1000;
+// HYK-526 -- 병합 시각이 창 시작에서 이 안(경계 포함)인데도 통지를 못 읽으면 «끝내 못 읽음» 이다(기다림 두 시간과 뜻이 다르다).
+export const MERGE_NOTICE_LAST_STRETCH_MS = 2 * 60 * 60 * 1000;
 export const MERGE_PAIR = Object.freeze({
   PAIRED: "paired",
   WAITING: "waiting",

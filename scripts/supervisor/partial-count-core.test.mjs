@@ -1022,6 +1022,32 @@ test("HYK-521 통지 짝 하루 안 유지: «짝없는책임자병합» 도 마
   assert.deepEqual(run([["병합통지읽기"], []]), []);
 });
 
+test("HYK-526 하루 안 유지: «병합통지끝내못읽음» 도 마지막 회차까지 남고 · 세 이름은 서로를 지우거나 만들지 않는다 · 창 끝 두 시간 상수", () => {
+  const LAST = "병합통지끝내못읽음";
+  const PAIR = "짝없는책임자병합";
+  const ACCOUNT = "모르는계정병합";
+  const run = (perTickFails) =>
+    perTickFails.reduce(
+      (state, collectorFails, i) =>
+        core.recordDailyTick({
+          state,
+          nowMs: Date.parse(`2026-11-13T12:${10 + i}:00+09:00`),
+          tick: { collectorFails },
+        }),
+      null,
+    ).collectorFails;
+  assert.equal(core.UNREAD_DELEGATE_ROW, LAST);
+  assert.equal(core.MERGE_NOTICE_LAST_STRETCH_MS, 2 * 60 * 60 * 1000);
+  assert.deepEqual(run([[LAST], []]), [LAST]);
+  assert.deepEqual(run([[LAST], ["watch.log"]]), ["watch.log", LAST]);
+  assert.deepEqual(run([[LAST], [PAIR]]), [PAIR, LAST]);
+  assert.deepEqual(run([[PAIR], [LAST]]), [LAST, PAIR]);
+  assert.deepEqual(run([[ACCOUNT], [LAST]]), [LAST, ACCOUNT]);
+  assert.deepEqual(run([[LAST], [ACCOUNT], [PAIR]]), [PAIR, ACCOUNT, LAST]);
+  assert.deepEqual(run([[ACCOUNT, PAIR, LAST], []]), [ACCOUNT, PAIR, LAST]);
+  assert.deepEqual(run([[PAIR], []]), [PAIR]);
+});
+
 test("HYK-521 통지 짝 ㄱ: 파일 이름 -- «PR N 병합» · «PR #N 병합» · N 앞뒤 숫자 · PR 앞 영문자 · 두 PR 묶음 · .md 아님", () => {
   const hit = [
     "PR 46 병합.md",

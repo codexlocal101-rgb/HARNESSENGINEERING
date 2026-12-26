@@ -607,6 +607,42 @@ test("HYK-521 통지 짝 S3: runSelfcheck 가 두 행을 모두 인벤토리 · 
   });
 });
 
+const inventoryLine = (text, id) =>
+  text.split("\n").find((l) => l.startsWith(`| ${id} |`)) ?? "";
+
+test("HYK-526 통지 짝 S4: 보고 본문의 `unpaired-delegate-merge` 행 설명은 앞 행 것이 아니라 제 것이다", () => {
+  withFixtureDir((dir) => {
+    mkdirSync(join(dir, "scripts", "check"), { recursive: true });
+    const manifestPath = join(dir, "manifest.json");
+    writeFileSync(manifestPath, JSON.stringify({ checks: [] }), "utf8");
+    writeControlRoom(dir, pairReport(`${okRow} · ${PAIR_NAME} OK`));
+    const { text } = runSelfcheck({
+      repoRoot: dir,
+      manifestPath,
+      controlRoomPath: dir,
+      userHome: dir,
+      now: MERGE_NOW,
+    });
+    const line = inventoryLine(text, "unpaired-delegate-merge");
+    assert.match(line, /\| 통지 짝 없는 책임자 병합 0 · /);
+    assert.doesNotMatch(line, /모르는 계정 병합 0/);
+    assert.match(inventoryLine(text, MERGE_ROW_ID), /\| 모르는 계정 병합 0 · /);
+  });
+});
+
+test("HYK-526 통지 짝 S5: 새 행은 «병합통지끝내못읽음» 을 읽지 않는다 -- 그 회차 보고서로는 판정 못 함 · 뒤 회차 OK 면 그날 상태에 이름이 있어도 ALIVE", () => {
+  const LAST_NAME = "병합통지끝내못읽음";
+  const red = judgePair(pairReport(`${LAST_NAME} FAIL(PR#1 01234567)`));
+  assert.equal(red.status, "UNJUDGABLE");
+  assert.match(red.evidence.join(" "), /«짝없는책임자병합» 행이 없음/);
+  const after = judgePair({
+    ...pairReport(`${PAIR_NAME} OK`),
+    daily: [dayLine("2026-12-23", [LAST_NAME])],
+    state: stateText({ collectorFails: [LAST_NAME] }),
+  });
+  assert.equal(after.status, "ALIVE");
+});
+
 test("(7) runSelfcheck: every manifest entry (including the ones with known-at-authoring-time drift) resolves to one of the 5 fixed statuses with non-empty evidence -- never asserts which one, since live repo state can legitimately change", () => {
   const manifestPath = join(
     REPO_ROOT,

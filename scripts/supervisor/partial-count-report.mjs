@@ -131,6 +131,9 @@ import {
   QUALIFICATION_DIAG_PREFIX,
   UNKNOWN_MERGE_ACCOUNT_ROW,
   UNPAIRED_DELEGATE_ROW,
+  UNREAD_DELEGATE_ROW,
+  MERGE_NOTICE_LAST_STRETCH_MS,
+  MERGE_PAIR,
   isMergeNoticeName,
   isMergeNoticeText,
   judgeMergePair,
@@ -838,6 +841,7 @@ function findMergeNotice({ noticeDir, names, sha, pullNumber, readFn }) {
 function collectMergeNotices({
   noticeDir,
   delegateMerges,
+  windowStartMs,
   nowMs,
   readdirFn,
   readFn,
@@ -852,6 +856,7 @@ function collectMergeNotices({
     unreadable: 0,
   };
   const pieces = { unpaired: [], unreadable: [] };
+  const unreadAtEnd = []; // 못 읽음 가운데 창을 벗어나기 직전인 것
   for (const { sha, tsMs, pullNumber } of delegateMerges) {
     const found = findMergeNotice({
       noticeDir,
@@ -866,9 +871,16 @@ function collectMergeNotices({
       ageMs: nowMs - tsMs,
     });
     counts[status] += 1;
-    pieces[status]?.push(`PR#${pullNumber ?? "?"} ${sha.slice(0, 8)}`);
+    const piece = `PR#${pullNumber ?? "?"} ${sha.slice(0, 8)}`;
+    pieces[status]?.push(piece);
+    if (
+      status === MERGE_PAIR.UNREADABLE &&
+      tsMs - windowStartMs <= MERGE_NOTICE_LAST_STRETCH_MS
+    ) {
+      unreadAtEnd.push(piece);
+    }
   }
-  return { counts, ...pieces };
+  return { counts, ...pieces, unreadAtEnd };
 }
 
 // 통지 폴더 인자(--outbox-dir)가 없거나 위임 칸 확인 · 후보 목록이 없는 회차는 받은 값 그대로(행 0개 · 줄 0개).
@@ -879,6 +891,7 @@ function withMergeNotices(inputs, ports) {
   const notices = collectMergeNotices({
     noticeDir: outboxDir,
     delegateMerges: mergeAccounts.delegateMerges,
+    windowStartMs: mergeAccounts.windowStartMs,
     nowMs: windowEndMs,
     readdirFn,
     readFn,
@@ -1362,7 +1375,9 @@ export async function collectGate4Independent(args) {
           ...nonMergeReadFails(nonMerge),
         ],
       };
-  return { ...gate4, mergeAccounts };
+  // HYK-526 -- 창 시작은 통지 짝이 «창을 벗어나기 직전» 을 가리는 데 쓴다.
+  const { windowStartMs } = args;
+  return { ...gate4, mergeAccounts: { ...mergeAccounts, windowStartMs } };
 }
 
 async function collectGate4Approvals({
@@ -4426,6 +4441,7 @@ function buildCollectors({
 }
 
 // HYK-521 -- 통지 짝 진단 행. 짝 없음 = «짝없는책임자병합»(그날 끝까지 남는다) · 못 읽음만 = «병합통지읽기»(마지막 회차 값만).
+// HYK-526 -- 못 읽음 가운데 창의 마지막 두 시간에 든 병합이 있으면 «병합통지끝내못읽음»(그날 끝까지 남는다).
 const MERGE_NOTICE_READ_ROW = "병합통지읽기";
 
 function buildMergeNoticeCollectorEntry(gate4) {
@@ -4436,6 +4452,13 @@ function buildMergeNoticeCollectorEntry(gate4) {
       name: UNPAIRED_DELEGATE_ROW,
       ok: false,
       detail: n.unpaired.join(", "),
+    };
+  }
+  if (n.unreadAtEnd.length > 0) {
+    return {
+      name: UNREAD_DELEGATE_ROW,
+      ok: false,
+      detail: n.unreadAtEnd.join(", "),
     };
   }
   if (n.unreadable.length > 0) {

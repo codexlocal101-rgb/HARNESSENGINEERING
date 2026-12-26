@@ -2700,3 +2700,198 @@ test("HYK-521 통지 짝 P11: 보고서 만들기 -> 합성 관제실 -> selfche
     assert.match(unwired.evidence.join(" "), /«짝없는책임자병합» 행이 없음/);
   });
 });
+
+// ---- HYK-526 창을 벗어나기 직전에도 못 읽는 통지 ----------------------------
+const LAST_ROW = "병합통지끝내못읽음";
+const NOTICE_NAMES = [PAIR_ROW, NOTICE_READ_ROW, LAST_ROW];
+const namesIn = (line) =>
+  NOTICE_NAMES.filter((n) => line.collectorFails.includes(n));
+// 병합 i(0 부터)의 시각 · delegateRig 저장소의 값.
+const mergedAt = (i) => NOW - (60 - i * 10) * MIN;
+const kst = (text) => Date.parse(`2026-11-${text}:00+09:00`);
+const lastFail = (rig, i) =>
+  `${LAST_ROW} FAIL(PR#${i + 1} ${rig.repo.mergeShas[i].slice(0, 8)})`;
+const readFail = (rig, i) =>
+  `${NOTICE_READ_ROW} FAIL(PR#${i + 1} ${rig.repo.mergeShas[i].slice(0, 8)})`;
+// 통지 폴더 아래에서 이름이 끝이 맞는 파일만 읽기가 실패한다.
+const denyRead =
+  (rig, tail) =>
+  (path, ...rest) => {
+    const p = String(path);
+    if (p.startsWith(noticeDirOf(rig)) && p.endsWith(tail)) {
+      throw Object.assign(new Error("denied"), { code: "EACCES" });
+    }
+    return fs.readFileSync(path, ...rest);
+  };
+
+// 감시 회차를 이어 돌린다 -- 날 넘김 · 오늘 상태 적기는 P10 과 같은 두 함수.
+function dayRun(rig) {
+  let state = null;
+  const closed = [];
+  const step = async (now, extra) => {
+    const r = await pairCycle(rig, now, extra);
+    const rolled = core.rolloverDailyState({
+      state,
+      nowMs: now,
+      closedDays: new Set(),
+    });
+    if (rolled.closedLine) closed.push(rolled.closedLine);
+    state = core.recordDailyTick({
+      state: rolled.state,
+      nowMs: now,
+      tick: r.dailyTick,
+    });
+    return r;
+  };
+  return { step, closed, today: () => state };
+}
+
+test("HYK-526 ㄱ: 밤 23:10 · 22:05 병합 · 통지를 내내 못 읽음 -> 그날 줄에는 이름 0 · 다음 날 줄에 «병합통지끝내못읽음» 이 남는다", async () => {
+  for (const hhmm of ["23:10", "22:05"]) {
+    const rig = lateNightRig(kst(`13T${hhmm}`));
+    try {
+      rig.fetch.mergedBy[1] = DELEGATE;
+      const run = dayRun(rig);
+      await run.step(kst("13T23:15"));
+      await run.step(kst("13T23:50"));
+      await run.step(kst("14T00:05"));
+      const early = await run.step(kst("14T01:30"));
+      assert.equal(
+        collectorRow(early.reportText, NOTICE_READ_ROW),
+        readFail(rig, 0),
+        hhmm,
+      );
+      const late = await run.step(kst("14T21:30"));
+      assert.equal(
+        collectorRow(late.reportText, LAST_ROW),
+        lastFail(rig, 0),
+        hhmm,
+      );
+      assert.equal(collectorRow(late.reportText, NOTICE_READ_ROW), "", hhmm);
+      assert.equal(collectorRow(late.reportText, PAIR_ROW), "", hhmm);
+      const empty = await run.step(kst("14T23:50"));
+      assert.equal(empty.reportText.includes(pairLine([0, 0, 0, 0, 0])), true);
+      await run.step(kst("15T00:05"));
+      assert.deepEqual(
+        run.closed.map((l) => [l.day, namesIn(l)]),
+        [
+          ["2026-11-13", []],
+          ["2026-11-14", [LAST_ROW]],
+        ],
+        hhmm,
+      );
+      assert.deepEqual(namesIn(run.today()), [], hhmm);
+    } finally {
+      cleanup(rig);
+    }
+  }
+});
+
+test("HYK-526 ㄴ: 경계 -- 병합 시각 - 창 시작이 정확히 2시간 = 새 행 · 1ms 더 크면 «병합통지읽기» · 새 행 상세는 그 조건의 병합만", async () => {
+  await delegateRig(2, async (rig) => {
+    fs.rmSync(noticeDirOf(rig), { recursive: true, force: true });
+    const both = { maxMergeChecks: 2 };
+    const edge = mergedAt(0) + 22 * HOUR; // 창 시작 = 병합 0 의 시각 - 2시간
+    const over = await pairCycle(rig, edge - 1, both);
+    assert.equal(collectorRow(over.reportText, LAST_ROW), "");
+    assert.equal(
+      collectorRow(over.reportText, NOTICE_READ_ROW),
+      `${NOTICE_READ_ROW} FAIL(PR#2 ${rig.repo.mergeShas[1].slice(0, 8)}, PR#1 ${rig.repo.mergeShas[0].slice(0, 8)})`,
+    );
+    const at = await pairCycle(rig, edge, both);
+    assert.equal(at.reportText.includes(pairLine([2, 0, 0, 0, 2])), true);
+    assert.equal(collectorRow(at.reportText, LAST_ROW), lastFail(rig, 0));
+    assert.equal(collectorRow(at.reportText, NOTICE_READ_ROW), "");
+    assert.equal(collectorRow(at.reportText, PAIR_ROW), "");
+    assert.deepEqual(namesIn(at.dailyTick), [LAST_ROW]);
+  });
+});
+
+test("HYK-526 ㄷ: 통지가 멀쩡하고 병합 뒤 5시간과 15시간에 한 회차씩만 못 읽음 -> 마감 줄에 세 이름 0", async () => {
+  await delegateRig(1, async (rig) => {
+    writeNotice(rig, "PR 1 병합.md", goodNotice(rig, 0));
+    const run = dayRun(rig);
+    const deny = { readFn: denyRead(rig, "PR 1 병합.md") };
+    for (const hours of [5, 15]) {
+      const at = mergedAt(0) + hours * HOUR;
+      const bad = await run.step(at, deny);
+      assert.equal(
+        collectorRow(bad.reportText, NOTICE_READ_ROW),
+        readFail(rig, 0),
+      );
+      const good = await run.step(at + STEP);
+      assert.equal(collectorRow(good.reportText, PAIR_ROW), `${PAIR_ROW} OK`);
+    }
+    await run.step(kst("15T00:05"));
+    assert.deepEqual(
+      run.closed.map((l) => [l.day, namesIn(l)]),
+      [
+        ["2026-11-13", []],
+        ["2026-11-14", []],
+      ],
+    );
+  });
+});
+
+test("HYK-526 ㄹ: 통지가 멀쩡해도 병합 뒤 22.5시간의 한 회차만 못 읽으면 그날에 새 이름이 남는다(닫히는 쪽 한계)", async () => {
+  await delegateRig(1, async (rig) => {
+    writeNotice(rig, "PR 1 병합.md", goodNotice(rig, 0));
+    const run = dayRun(rig);
+    const at = mergedAt(0) + 22.5 * HOUR;
+    await run.step(at, { readFn: denyRead(rig, "PR 1 병합.md") });
+    const good = await run.step(at + STEP);
+    assert.equal(collectorRow(good.reportText, PAIR_ROW), `${PAIR_ROW} OK`);
+    await run.step(kst("15T00:05"));
+    assert.deepEqual(namesIn(run.closed[0]), [LAST_ROW]);
+  });
+});
+
+test("HYK-526 ㅁ: 못 읽다가 22.6시간에 읽히고 통지가 없음 -> 그날에 새 이름과 «짝없는책임자병합» 둘 다", async () => {
+  await delegateRig(1, async (rig) => {
+    fs.rmSync(noticeDirOf(rig), { recursive: true, force: true });
+    const run = dayRun(rig);
+    await run.step(mergedAt(0) + 22.2 * HOUR);
+    resetNotices(rig);
+    const read = await run.step(mergedAt(0) + 22.6 * HOUR);
+    assert.equal(read.reportText.includes(pairLine([1, 0, 0, 1, 0])), true);
+    assert.deepEqual(namesIn(read.dailyTick), [PAIR_ROW]);
+    await run.step(kst("15T00:05"));
+    assert.deepEqual(namesIn(run.closed[0]), [PAIR_ROW, LAST_ROW]);
+  });
+});
+
+test("HYK-526 빈칸 ㄱ: 승인 리뷰가 0 인 위임 병합도 대상이다 -- 통지 없으면 2시간 뒤 빨강 · 있으면 OK", async () => {
+  await delegateRig(1, async (rig) => {
+    rig.fetch.behavior[rig.repo.mergeShas[0]] = "notapproved";
+    const bare = await pairCycle(rig, LATE);
+    assert.equal(bare.gate4.approved, 0);
+    assert.equal(bare.gate4.notApproved, 1);
+    assert.equal(
+      collectorRow(bare.reportText, PAIR_ROW),
+      `${PAIR_ROW} FAIL(PR#1 ${rig.repo.mergeShas[0].slice(0, 8)})`,
+    );
+    writeNotice(rig, "PR 1 병합.md", goodNotice(rig, 0));
+    const paired = await pairCycle(rig, LATE);
+    assert.equal(paired.reportText.includes(pairLine([1, 1, 0, 0, 0])), true);
+    assert.equal(collectorRow(paired.reportText, PAIR_ROW), `${PAIR_ROW} OK`);
+  });
+});
+
+test("HYK-526 빈칸 ㄴ: 짝 없음과 못 읽음이 한 회차에 함께 -> «짝없는책임자병합» FAIL · 상세는 짝 없는 PR 만 · 못 읽음 쪽이 끝내 못 읽음이어도 같다", async () => {
+  await delegateRig(2, async (rig) => {
+    writeNotice(rig, "PR 1 병합.md", goodNotice(rig, 0));
+    const extra = {
+      maxMergeChecks: 2,
+      readFn: denyRead(rig, "PR 1 병합.md"),
+    };
+    const unpaired = `${PAIR_ROW} FAIL(PR#2 ${rig.repo.mergeShas[1].slice(0, 8)})`;
+    for (const now of [LATE, mergedAt(0) + 22 * HOUR]) {
+      const r = await pairCycle(rig, now, extra);
+      assert.equal(r.reportText.includes(pairLine([2, 0, 0, 1, 1])), true);
+      assert.equal(collectorRow(r.reportText, PAIR_ROW), unpaired);
+      assert.equal(collectorRow(r.reportText, NOTICE_READ_ROW), "");
+      assert.equal(collectorRow(r.reportText, LAST_ROW), "");
+      assert.deepEqual(namesIn(r.dailyTick), [PAIR_ROW]);
+    }
+  });
+});
