@@ -25,6 +25,8 @@ import {
   statSync,
   existsSync,
   rmSync,
+  cpSync,
+  symlinkSync,
 } from "node:fs";
 import { createHash } from "node:crypto";
 import { join, dirname, delimiter, relative } from "node:path";
@@ -32,7 +34,10 @@ import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { spawnSync } from "node:child_process";
 import * as hs from "./relay-handshake.mjs";
-import { isolatedChildEnv } from "./admission-ledger-env-isolation.mjs";
+import {
+  isolatedChildEnv,
+  isolatedChildEnvWithLedger,
+} from "./admission-ledger-env-isolation.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const HANDSHAKE_SRC = join(HERE, "relay-handshake.mjs");
@@ -1315,4 +1320,470 @@ test("(ⓒ A-4 명시 경로 + 표지 꺼짐 = 미결선 소비와 같다) 신�
 test("(기본값) 이 저장소는 표지 파일을 만들지 않는다 -- 합성 폴더 밖 어디에도 receipt-auth-enforce.json 이 새로 생기지 않았다(시험 작업 폴더 검사)", () => {
   assert.equal(existsSync(join(HERE, FLAG_NAME)), false);
   assert.equal(existsSync(join(HERE, "..", "relay", FLAG_NAME)), false);
+});
+
+// ======================================================================================
+// HYK-528 «진위 차단 입구 관문» -- 관제실 자리의 표지가 켜져 있는데 이번 소비에 진위 차단이
+// 안 걸려 있으면, 어느 입구로 와도 거부한다. 관제실 자리는 전부 합성 폴더다.
+// ======================================================================================
+const ROOT_ENV = "RECEIPT_AUTH_ENFORCE_ROOT_DIR";
+const ENTRY_CODE = "RECEIPT_AUTH_ENTRY_NOT_ENFORCED";
+const WATCH_PATH = join(HERE, "..", "relay", "watch-result.mjs");
+const RETRY_COMMAND =
+  "node scripts/relay/relay-consume.mjs <역할> <harnessDir> --trusted-dispatch-ledger <절대경로>";
+
+function gateEnv(roomDir, base = envWithoutOrcaUtc()) {
+  const env = { ...base };
+  delete env[ROOT_ENV];
+  if (roomDir !== undefined) env[ROOT_ENV] = roomDir;
+  return env;
+}
+function withRootEnv(roomDir, fn) {
+  const previous = process.env[ROOT_ENV];
+  process.env[ROOT_ENV] = roomDir;
+  try {
+    return fn();
+  } finally {
+    if (previous === undefined) delete process.env[ROOT_ENV];
+    else process.env[ROOT_ENV] = previous;
+  }
+}
+function makeRoom(w, flag) {
+  const room = join(w.root, "room");
+  mkdirSync(room, { recursive: true });
+  if (flag === "폴더") mkdirSync(join(room, FLAG_NAME));
+  else if (flag !== undefined)
+    writeFileSync(join(room, FLAG_NAME), flag, "utf8");
+  return room;
+}
+const ENTRIES = [
+  {
+    name: "옛 입구",
+    args: (w, role) => [OLD_CLI_PATH, role, w.harnessDir],
+    refusedExit: 1,
+    stderrHead: `${ENTRY_CODE} (HYK-528): `,
+  },
+  {
+    name: "인자 뺀 relay-consume",
+    args: (w, role) => [ENTRY_PATH, role, w.harnessDir],
+    refusedExit: 1,
+    stderrHead: `${ENTRY_CODE} (HYK-528): `,
+  },
+  {
+    name: "watch-result",
+    args: (w, role) => [
+      WATCH_PATH,
+      "--role",
+      role,
+      "--harness-dir",
+      w.harnessDir,
+      "--interval-s",
+      "1",
+      "--max-wait-s",
+      "1",
+    ],
+    refusedExit: 5,
+    stderrHead: `WATCH_UNJUDGABLE: ${ENTRY_CODE} (HYK-528): `,
+  },
+];
+function runNode(args, env, extra = {}) {
+  const r = spawnSync(process.execPath, args, {
+    encoding: "utf8",
+    env,
+    timeout: 60_000, // 끝없이 도는 입구는 여기서 실패한다.
+    ...extra,
+  });
+  assert.equal(r.error, undefined, `spawn failed: ${r.error?.message}`);
+  assert.notEqual(r.status, null, `signal ${r.signal}`);
+  return { exit: r.status, stdout: r.stdout, stderr: r.stderr };
+}
+const shadowCount = (w) =>
+  readShadow(w.ledgerPath + SHADOW_SUFFIX).length +
+  readShadow(join(w.harnessDir, SHADOW_FALLBACK_NAME)).length;
+// 자리 반납 관측: 자식에게 «없는» 입장 원장을 준다 -- 반납을 시도하면 실패해 옛 입구가 종료 3.
+const admissionEnv = (w, room) =>
+  gateEnv(
+    room,
+    isolatedChildEnvWithLedger(
+      {
+        admissionLedgerPath: join(w.root, "admission.json"),
+        admissionLockPath: join(w.root, "admission-ledger.lock"),
+      },
+      {},
+      envWithoutOrcaUtc(),
+    ),
+  );
+
+for (const entry of ENTRIES) {
+  test(`(528 ㄱ ${entry.name}) 관제실 자리 표지 켜짐 -> 거부 · 완료 부작용 0(영수증 · 보관 · 자리 반납 · 그림자 줄)`, () => {
+    // 대조군: 같은 모양 · 표지 없음 -> 통과하고 부작용이 있다(관측 장치가 헛것이 아님).
+    const open = normalWorld("528-a-open-");
+    const openRun = runNode(
+      entry.args(open, "coder"),
+      admissionEnv(open, makeRoom(open)),
+    );
+    assert.equal(
+      openRun.exit,
+      entry.name === "watch-result" ? 0 : 3,
+      openRun.stderr,
+    );
+    assert.equal(existsSync(join(open.harnessDir, "rounds")), true);
+    assert.ok(shadowCount(open) > 0, "대조군은 그림자 줄을 남긴다");
+
+    const w = normalWorld("528-a-");
+    const room = makeRoom(w, FLAG_ON);
+    const before = {
+      h: snapshot(w.harnessDir),
+      c: snapshot(w.ctrl),
+      r: snapshot(room),
+    };
+    const r = runNode(entry.args(w, "coder"), admissionEnv(w, room));
+    assert.equal(r.exit, entry.refusedExit, `${r.stdout}${r.stderr}`);
+    assert.ok(r.stderr.startsWith(entry.stderrHead), r.stderr);
+    assert.ok(r.stderr.includes(RETRY_COMMAND), r.stderr);
+    assert.ok(r.stderr.includes("부작용 0"), r.stderr);
+    assert.equal(r.stderr.includes("reservation release"), false, r.stderr);
+    assertNoCompletionSideEffects(w);
+    assert.equal(shadowCount(w), 0, "그림자 줄 0");
+    assert.equal(existsSync(join(w.root, "admission.json")), false);
+    assert.deepEqual(
+      Object.keys(snapshot(w.harnessDir)).filter((k) => !(k in before.h)),
+      ["coder-done-first-observation.jsonl"],
+    );
+    assert.deepEqual(snapshot(w.ctrl), before.c);
+    assert.deepEqual(snapshot(room), before.r);
+  });
+}
+
+test("(528 ㄴ) 옛 입구에서 거부된 라운드를 결과 그대로 신뢰 원장 인자를 준 소비로 다시 부르면 통과한다(주입 조회)", () => {
+  const w = normalWorld("528-b-", { flag: FLAG_ON });
+  const resultPath = join(w.harnessDir, "coder.md");
+  const resultBefore = readFileSync(resultPath);
+  const refused = runNode(ENTRIES[0].args(w, "coder"), gateEnv(w.ctrl));
+  assert.equal(refused.exit, 1, refused.stderr);
+  assert.ok(refused.stderr.startsWith(`${ENTRY_CODE} `), refused.stderr);
+  const { result } = withRootEnv(w.ctrl, () =>
+    consume(w, { orcaDispatchLookup: recordingStub(found()) }),
+  );
+  assert.equal(result.ok, true, result.reason);
+  assert.equal(result.reason, OK_REASON);
+  assert.ok(readFileSync(resultPath).equals(resultBefore));
+});
+
+test("(528 ㄷ) 신뢰 원장 인자가 표지 없는 다른 폴더를 가리키면 거부한다(관제실 자리 표지 켜짐)", () => {
+  const w = normalWorld("528-c-", { flag: FLAG_ON });
+  const elsewhere = join(w.root, "elsewhere");
+  mkdirSync(elsewhere);
+  const other = join(elsewhere, "receipts.jsonl");
+  writeLedger(other, [receipt()]);
+  writePointer(w, other);
+  const r = runNode(
+    [ENTRY_PATH, ...opArgs(w, "coder", other)],
+    gateEnv(w.ctrl),
+  );
+  assert.equal(r.exit, 1, `${r.stdout}${r.stderr}`);
+  assert.ok(r.stderr.startsWith(`${ENTRY_CODE} `), r.stderr);
+  assert.deepEqual(enforceOnly(r.stdout), [
+    offLine("RECEIPT_AUTH_ENFORCE_ABSENT"),
+  ]);
+  assertNoCompletionSideEffects(w);
+  assert.equal(existsSync(other + SHADOW_SUFFIX), false);
+});
+
+test("(528 ㄹ) 신뢰 원장 인자 + 그 폴더 표지 켜짐이면 관문은 끼어들지 않는다 -- 통과와 기존 거부 코드 넷이 그대로", () => {
+  const run = (name, arrange, response) => {
+    const w = normalWorld(name, { flag: FLAG_ON });
+    const opts = arrange(w) ?? {};
+    return withRootEnv(w.ctrl, () =>
+      consume(w, {
+        orcaDispatchLookup: recordingStub(response ?? found()),
+        ...opts,
+      }),
+    ).result;
+  };
+  const passed = run("528-d-ok-", () => {});
+  assert.equal(passed.ok, true, passed.reason);
+  assert.equal(
+    run("528-d-forged-", () => {}, { ok: true, found: false }).state,
+    CODE.UNAUTHENTIC,
+  );
+  assert.equal(
+    run("528-d-lookup-", () => {}, { ok: false, reason: "x" }).state,
+    CODE.LOOKUP_FAILED,
+  );
+  assert.equal(
+    run("528-d-mismatch-", (w) => {
+      writePointer(w, join(w.wt, "my-own-ledger.jsonl"));
+    }).state,
+    CODE.POINTER_MISMATCH,
+  );
+  assert.equal(
+    run("528-d-absent-", (w) => {
+      rmSync(join(w.harnessDir, "dispatch-receipt-path.txt"));
+      return { explicitLedger: undefined };
+    }).state,
+    CODE.POINTER_ABSENT,
+  );
+});
+
+for (const [name, flag] of [
+  ["표지 없음", undefined],
+  ["enabled:false", '{"enabled": false}'],
+  ["깨진 JSON", "{"],
+  ["BOM 붙은 JSON", `\uFEFF${FLAG_ON}`],
+  ["폴더", "폴더"],
+]) {
+  test(`(528 ㅁ ${name}) 관제실 자리 표지가 켜짐이 아니면 세 입구의 종료 코드 · 출력 · 남는 파일 이름이 관문 없는 소비와 같다`, () => {
+    for (const entry of ENTRIES) {
+      const observe = (roomFlag, useRoom) => {
+        const w = normalWorld("528-e-");
+        const room = useRoom ? makeRoom(w, roomFlag) : undefined;
+        const r = runNode(entry.args(w, "coder"), gateEnv(room));
+        const mask = (s) => s.split(w.root).join("<root>");
+        return {
+          exit: r.exit,
+          stdout: mask(r.stdout),
+          stderr: mask(r.stderr),
+          files: Object.keys(snapshot(w.harnessDir))
+            .map((k) => k.replace(/\d{8}T?\d{6,}/g, "<t>"))
+            .sort(),
+        };
+      };
+      // 기준 = 환경 값 없음(임시 폴더 라운드라 관문을 건너뛴다).
+      const base = observe(undefined, false);
+      assert.equal(base.exit, 0, `${entry.name}: ${base.stderr}`);
+      assert.deepEqual(observe(flag, true), base, entry.name);
+    }
+  });
+}
+
+for (const [prefix, roleName] of [
+  ["pm", "PM"],
+  ["verify", "VERIFY"],
+]) {
+  test(`(528 ㅂ ${roleName}) 옛 입구의 ${roleName} 소비도 거부한다`, () => {
+    const w = makeWorld("528-f-");
+    writeRound(w, { prefix, roleName });
+    writeLedger(w.ledgerPath, [receipt({ role: prefix })]);
+    writePointer(w, w.ledgerPath);
+    setFlag(w, FLAG_ON);
+    const r = runNode(ENTRIES[0].args(w, prefix), gateEnv(w.ctrl));
+    assert.equal(r.exit, 1, `${r.stdout}${r.stderr}`);
+    assert.ok(r.stderr.startsWith(`${ENTRY_CODE} `), r.stderr);
+    assertNoCompletionSideEffects(w);
+  });
+}
+
+for (const [name, resultText] of [
+  ["결과 파일 없음", null],
+  ["DONE 없음", `task_id: ${LABEL}\n작업 중\n`],
+  ["BLOCKED", `task_id: ${LABEL}\n>>> BLOCKED: 막힘\n`],
+]) {
+  test(`(528 ㅈ ${name}) 아직 안 끝난 · 멈춘 라운드의 답은 표지가 켜져도 지금과 같다`, () => {
+    for (const entry of [ENTRIES[0], ENTRIES[2]]) {
+      const observe = (flag) => {
+        const w = normalWorld("528-i-");
+        const resultPath = join(w.harnessDir, "coder.md");
+        if (resultText === null) rmSync(resultPath);
+        else writeFileSync(resultPath, resultText, "utf8");
+        const r = runNode(entry.args(w, "coder"), gateEnv(makeRoom(w, flag)));
+        const mask = (s) => s.split(w.root).join("<root>");
+        return {
+          exit: r.exit,
+          stdout: mask(r.stdout),
+          stderr: mask(r.stderr),
+        };
+      };
+      const off = observe(undefined);
+      assert.notEqual(off.exit, 0);
+      assert.equal(off.stderr.includes(ENTRY_CODE), false);
+      assert.deepEqual(observe(FLAG_ON), off, entry.name);
+    }
+  });
+}
+
+// ---- 임시 폴더 예외: 환경 값 없이 · 관제실 상수를 켜진 합성 폴더로 바꾼 복제본 -----------
+// 자식의 TEMP · TMP · TMPDIR 를 합성 폴더의 하위로 바꾸므로 «임시 폴더 밖» 라운드도 진짜
+// 임시 폴더 안에만 쓴다. 시계는 구동 스크립트의 `now` 로 주입한다.
+function makeClone({ withPmGuard = true } = {}) {
+  const base = mkdtempSync(join(SCRATCH_ROOT, "528-clone-"));
+  for (const dir of ["check", "relay"]) {
+    cpSync(join(HERE, "..", dir), join(base, "scripts", dir), {
+      recursive: true,
+      filter: (src) => !src.endsWith(".test.mjs"),
+    });
+  }
+  const room = join(base, "room");
+  mkdirSync(room);
+  writeFileSync(join(room, FLAG_NAME), FLAG_ON, "utf8");
+  const guard = join(base, "scripts", "check", "pm-guard.mjs");
+  if (withPmGuard) {
+    const line = /^export const CONTROL_ROOM_ROOT = "[^"]*";$/gm;
+    const src = readFileSync(guard, "utf8");
+    assert.equal(src.match(line)?.length, 1, "상수 줄 정확히 1개");
+    writeFileSync(
+      guard,
+      src.replace(
+        line,
+        () => `export const CONTROL_ROOM_ROOT = ${JSON.stringify(room)};`,
+      ),
+      "utf8",
+    );
+  } else {
+    rmSync(guard);
+  }
+  writeFileSync(
+    join(base, "scripts", "check", "drive-gate.mjs"),
+    [
+      'import { checkRelayHandshake } from "./relay-handshake.mjs";',
+      "const [harnessDir, now] = process.argv.slice(2);",
+      'const r = checkRelayHandshake({ role: "coder", harnessDir, now: Number(now) });',
+      "process.stdout.write(`\\n${JSON.stringify({ ok: r.ok, state: r.state ?? null })}\\n`);",
+      "",
+    ].join("\n"),
+    "utf8",
+  );
+  const temp = join(base, "temporary-folder-long-name");
+  mkdirSync(temp);
+  return { base, room, temp };
+}
+function roundAt(wt) {
+  const harnessDir = join(wt, ".harness");
+  mkdirSync(harnessDir, { recursive: true });
+  const w = { harnessDir };
+  writeRound(w);
+  return harnessDir;
+}
+const cloneEnv = (temp) => ({
+  ...gateEnv(undefined),
+  TEMP: temp,
+  TMP: temp,
+  TMPDIR: temp,
+});
+function drive(clone, harnessDir, temp = clone.temp) {
+  const r = runNode(
+    [
+      join(clone.base, "scripts", "check", "drive-gate.mjs"),
+      harnessDir,
+      String(NOW_MS),
+    ],
+    cloneEnv(temp),
+  );
+  assert.equal(r.exit, 0, r.stderr);
+  return JSON.parse(r.stdout.trim().split("\n").at(-1));
+}
+const PASSED = { ok: true, state: null };
+const REFUSED = { ok: false, state: ENTRY_CODE };
+// 8.3 짧은 이름(Windows · 볼륨에서 켜져 있을 때만 다르다). 아니면 받은 값 그대로.
+function shortSpelling(path) {
+  if (process.platform !== "win32") return path;
+  const r = spawnSync(
+    "cmd.exe",
+    ["/d", "/c", `for %I in ("${path}") do @echo %~sI`],
+    { encoding: "utf8", windowsVerbatimArguments: true },
+  );
+  assert.equal(r.status, 0, r.stderr);
+  return r.stdout.trim() || path;
+}
+
+test("(528 ㅅ 위치) 임시 폴더 안 = 통과 · 밖 = 거부 · 이름 앞부분만 같은 형제 = 거부 · 임시 폴더를 못 풀면 거부", () => {
+  const clone = makeClone();
+  assert.deepEqual(
+    drive(clone, roundAt(join(clone.temp, "inside"))),
+    PASSED,
+    "안",
+  );
+  assert.deepEqual(
+    drive(clone, roundAt(join(clone.base, "outside"))),
+    REFUSED,
+    "밖",
+  );
+  assert.deepEqual(
+    drive(clone, roundAt(`${clone.temp}-sibling`)),
+    REFUSED,
+    "형제",
+  );
+  assert.deepEqual(
+    drive(
+      clone,
+      roundAt(join(clone.temp, "unresolvable")),
+      join(clone.base, "no-such-temp"),
+    ),
+    REFUSED,
+    "못 풂",
+  );
+  const cli = runNode(
+    [
+      join(clone.base, "scripts", "check", "relay-handshake.mjs"),
+      "coder",
+      roundAt(join(clone.base, "outside-cli")),
+    ],
+    cloneEnv(clone.temp),
+  );
+  assert.equal(cli.exit, 1, cli.stderr);
+  assert.ok(cli.stderr.startsWith(`${ENTRY_CODE} `), cli.stderr);
+});
+
+test("(528 ㅅ 실제 경로) 링크는 실제 위치로 판정한다 · 짧은 이름과 긴 이름이 섞여도 같은 답", (t) => {
+  const clone = makeClone();
+  const link = (target, path) =>
+    symlinkSync(
+      target,
+      path,
+      process.platform === "win32" ? "junction" : "dir",
+    );
+  const inner = join(clone.temp, "linked-inner");
+  roundAt(inner);
+  link(inner, join(clone.base, "link-into-temp"));
+  assert.deepEqual(
+    drive(clone, join(clone.base, "link-into-temp", ".harness")),
+    PASSED,
+    "밖의 링크 -> 안",
+  );
+  const outer = join(clone.base, "linked-outer");
+  roundAt(outer);
+  link(outer, join(clone.temp, "link-out-of-temp"));
+  assert.deepEqual(
+    drive(clone, join(clone.temp, "link-out-of-temp", ".harness")),
+    REFUSED,
+    "안의 링크 -> 밖",
+  );
+  const shortTemp = shortSpelling(clone.temp);
+  t.diagnostic(`짧은 이름이 긴 이름과 다름: ${shortTemp !== clone.temp}`);
+  const longRound = roundAt(join(clone.temp, "spelled-long-name"));
+  assert.deepEqual(drive(clone, longRound, shortTemp), PASSED, "TEMP 만 짧음");
+  const second = roundAt(join(clone.temp, "spelled-long-name-2"));
+  assert.deepEqual(
+    drive(clone, shortSpelling(second)),
+    PASSED,
+    "라운드만 짧음",
+  );
+});
+
+test("(528 ㅇ) pm-guard 가 없는 복제본 = 관문 없음(로드가 깨지지 않는다) -- 옛 입구 · watch-result", () => {
+  const clone = makeClone({ withPmGuard: false });
+  const old = runNode(
+    [
+      join(clone.base, "scripts", "check", "relay-handshake.mjs"),
+      "coder",
+      roundAt(join(clone.base, "outside-old")),
+    ],
+    cloneEnv(clone.temp),
+  );
+  assert.equal(old.exit, 0, old.stderr);
+  const watch = runNode(
+    [
+      join(clone.base, "scripts", "relay", "watch-result.mjs"),
+      "--role",
+      "coder",
+      "--harness-dir",
+      roundAt(join(clone.base, "outside-watch")),
+      "--interval-s",
+      "1",
+      "--max-wait-s",
+      "1",
+    ],
+    cloneEnv(clone.temp),
+  );
+  assert.equal(watch.exit, 0, watch.stderr);
 });

@@ -9,8 +9,10 @@ import {
   openSync,
   readSync,
   closeSync,
+  realpathSync,
 } from "node:fs";
-import { join, dirname, resolve } from "node:path";
+import { join, dirname, resolve, relative, isAbsolute, sep } from "node:path";
+import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
 import { execSync, execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -59,6 +61,16 @@ try {
   });
 } catch {
   callerShadowDeps = null;
+}
+
+// HYK-528: «진위 차단 입구 관문» 이 쓰는 관제실 자리 상수. 위와 같은 까닭으로 선택적
+// 동적 import 다 -- 못 찾으면 null = 관문 없음(로드를 깨지 않는다).
+let controlRoomRootForAuthGate = null;
+try {
+  controlRoomRootForAuthGate = (await import("./pm-guard.mjs"))
+    .CONTROL_ROOM_ROOT;
+} catch {
+  controlRoomRootForAuthGate = null;
 }
 
 export { TIME_AUTHORITY_STATE, MAX_FUTURE_SKEW_MS };
@@ -3408,7 +3420,9 @@ function resolveG1PaneMatchVerdict({
 // scripts/relay/adapters/orca-adapter.mjs 의 createDispatchAuthLookup 이고,
 // 그 결선(configureAuthShadowDefaults 호출)은 relay 쪽 소비 입구
 // scripts/relay/relay-consume.mjs 가 한다(HYK-390-auth-shadow-2). 옛 CLI(이
-// 파일을 직접 실행)는 결선하지 않으므로 늘 lookup_not_wired 로 남는다.
+// 파일을 직접 실행)는 결선하지 않으므로 그림자 줄을 남길 때는 lookup_not_wired 다.
+// 관제실 자리의 진위 차단 표지가 켜져 있으면 임시 폴더 밖 라운드의 옛 CLI DONE 소비는
+// 그림자 앞에서 거부돼 줄이 없다(아래 «진위 차단 입구 관문» · HYK-528).
 //
 // 판정 값(새 사유 코드 3개 = «기록에만», 어떤 소비 사유에도 쓰지 않는다):
 //   AUTHENTIC · DISPATCH_RECORD_UNAUTHENTIC · DISPATCH_AUTH_LOOKUP_FAILED ·
@@ -3604,8 +3618,10 @@ export function judgeReceiptAuthEnforceFlag({
 
 // relay 쪽 소비 입구가 표지 판정 함수(`judgeFlag(trustedLedgerPath) -> {on, reason}`)와
 // «신뢰 원장 경로»(`trustedLedgerPath` · 호출자가 명시 인자로 넘긴 값 하나)를 한 번 결선하는
-// 자리. 기본 = 빈 객체(미결선 = 꺼짐 · 소비 출력에 «켜짐/꺼짐» 줄도 없다 -- 옛 CLI 직접
-// 실행은 병합 전과 바이트 동일). 그림자 결선(configureAuthShadowDefaults)과 독립이다.
+// 자리. 기본 = 빈 객체(미결선 = 꺼짐 · 소비 출력에 «켜짐/꺼짐» 줄도 없다). 옛 CLI 직접
+// 실행은 관제실 자리의 표지가 켜짐이 아니면 병합 전과 바이트 동일하고, 켜짐이면 임시 폴더
+// 밖 라운드의 DONE 소비를 «진위 차단 입구 관문» 이 거부한다(HYK-528). 그림자 결선
+// (configureAuthShadowDefaults)과 독립이다.
 // 결선됐는데 `trustedLedgerPath` 가 없으면(호출자가 인자를 안 넘김) 꺼짐 + NO_TRUSTED_PATH.
 let receiptAuthEnforceDefaults = Object.freeze({});
 export function configureReceiptAuthEnforceDefaults(next = {}) {
@@ -3676,6 +3692,56 @@ function judgeReceiptAuthEnforcement({ enforce, shadowResult }) {
   };
 }
 // ---- 「진위 차단」 END --------------------------------------------------------
+
+// ---- HYK-528 «진위 차단 입구 관문» ------------------------------------------
+// 진위 차단은 relay-consume 이 신뢰 원장 인자를 받아 결선해야 걸린다. 결선하지 않는
+// 입구(옛 CLI · watch-result · 프로세스 안 호출)와 인자를 뺀 relay-consume 은 표지를 켜도
+// 통과했다. 그래서 모든 입구가 지나는 한 자리에서 «관제실 자리의 표지가 켜짐 ∧ 이번
+// 소비에 진위 차단이 안 걸림» 인 DONE 판정을 거부한다. 켜짐 조건은 judgeReceiptAuthEnforceFlag 의 답
+// 그대로다. 표지가 켜짐이 아니면 아무것도 바꾸지 않는다.
+const RECEIPT_AUTH_ENTRY_NOT_ENFORCED = "RECEIPT_AUTH_ENTRY_NOT_ENFORCED";
+// 관제실 자리의 시험 주입 전용 값(런처 · CI · 설치 틀 결선 0).
+const RECEIPT_AUTH_ENFORCE_ROOT_ENV = "RECEIPT_AUTH_ENFORCE_ROOT_DIR";
+
+// 시험 · 셀프체크는 옛 입구를 임시 폴더 라운드로 부른다. 8.3 짧은 이름과 링크를 푼 실제
+// 경로로 비교한다(`.native` 만 짧은 이름을 편다). 풀다 던지면 예외가 아니다(닫히는 쪽).
+function isRoundUnderOsTempDir(harnessDir) {
+  try {
+    const rel = relative(
+      realpathSync.native(tmpdir()),
+      realpathSync.native(harnessDir),
+    );
+    return (
+      rel !== "" &&
+      rel !== ".." &&
+      !rel.startsWith(`..${sep}`) &&
+      !isAbsolute(rel)
+    );
+  } catch {
+    return false;
+  }
+}
+
+function judgeReceiptAuthEntryGate({ authEnforce, harnessDir }) {
+  if (authEnforce?.on === true) return null;
+  const injected = process.env[RECEIPT_AUTH_ENFORCE_ROOT_ENV];
+  const root = injected || controlRoomRootForAuthGate;
+  if (!root) return null;
+  if (!injected && isRoundUnderOsTempDir(harnessDir)) return null;
+  // 판정 함수는 «원장 경로의 폴더» 에서 표지를 읽는다 -- 폴더만 쓰이므로 이름은 무엇이든 같다.
+  const flag = judgeReceiptAuthEnforceFlag({
+    trustedLedgerPath: join(root, RECEIPT_AUTH_ENFORCE_FLAG_FILENAME),
+    existsFn: existsSync,
+    readFn: readFileSync,
+  });
+  if (flag.on !== true) return null;
+  return {
+    ok: false,
+    state: RECEIPT_AUTH_ENTRY_NOT_ENFORCED,
+    reason: `${RECEIPT_AUTH_ENTRY_NOT_ENFORCED} (HYK-528): 관제실 자리의 진위 차단 표지 ${RECEIPT_AUTH_ENFORCE_FLAG_FILENAME} 가 켜져 있는데 이번 소비에는 진위 차단이 걸려 있지 않다 -- 이렇게 소비하라: node scripts/relay/relay-consume.mjs <역할> <harnessDir> --trusted-dispatch-ledger <절대경로> -- 소비 거부(부작용 0: 원장 반납 · 소비 영수증 · 봉투 보관 없음)`,
+  };
+}
+// ---- 「진위 차단 입구 관문」 END ---------------------------------------------
 
 function normalizeAuthShadowPath(p) {
   return resolve(String(p))
@@ -4254,13 +4320,16 @@ function resolveDispatchAndG1Verdict({
     harnessDir,
   });
   if (!dispatchRecordVerdict.ok) return dispatchRecordVerdict;
+  // HYK-528: 진위 차단이 안 걸린 입구는 그림자 판정 «앞» 에서 끝낸다(표지 켜짐일 때만).
+  const entryRefusal = judgeReceiptAuthEntryGate({ authEnforce, harnessDir });
+  if (entryRefusal) return entryRefusal;
   // HYK-268-caller-shadow-2: 호출자 기록이 «배정 기록»(소비가 방금 읽은 줄)을 다시 읽지
   // 않게 넘겨 둔다 -- 기록 전용(반환값 · 사유 · 흐름 무변).
   callerSink.matchRecords = dispatchRecordVerdict.matchRecords ?? [];
 
   // HYK-390/HYK-392 그림자 판정: 387 존재 축 «뒤», G1 대조 «앞». 기록한다.
-  // 표지(receipt-auth-enforce.json)가 «꺼짐»이면(기본) 반환값 · 사유 · 흐름을 바꾸지
-  // 않는다(차단 0, 위 구역 헤더 참조). 표지가 «켜짐»일 때만 아래 한 갈래가 거부한다
+  // 이번 소비에 결선된 표지가 «꺼짐»이면(기본) 여기서는 반환값 · 사유 · 흐름을 바꾸지
+  // 않는다(차단 0, 위 구역 헤더 참조). «켜짐»일 때만 아래 한 갈래가 거부한다
   // -- 완료 부작용(runCompletionSideEffects) «앞»이라 거부 때 부작용이 0 이다.
   const shadowResult = runAuthShadowSafely({
     role,
@@ -5343,7 +5412,7 @@ function appendBlockedRejectStreakFailureLine({
 // HYK-515 (책임자 판정 2026-12-20 1422 7-1 · «표지 뒤 기본 꺼짐»): 관제실 표지
 // `reject-streak-stopped-key.flag` 가 «있을 때만» 정지 종결 반려가 결과 파일 지문
 // (sha256)을 원장 항목에 남기고, 같은 for: 로 본문이 다른 둘째 정지 반려를 +1 로 센다.
-// 표지 읽기는 이 파일에서 하지 않는다 -- 새 import(pm-guard 의 CONTROL_ROOM_ROOT)가
+// 표지 읽기는 이 파일에서 하지 않는다 -- 새 정적 import(pm-guard 의 CONTROL_ROOM_ROOT)가
 // 4파일 고정 목록을 늘리게 되므로, relay 쪽 소비 입구(scripts/relay/relay-consume.mjs)가
 // 표지를 읽어 이 결선 자리에 불리언 하나만 내려보낸다(receiptAuthEnforceDefaults 선례).
 // 기본 = 빈 객체(미결선 = 꺼짐 · 옛 CLI 직접 실행은 옛 판과 바이트 동일).
