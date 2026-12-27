@@ -660,18 +660,18 @@ function consumeThroughEntry(w) {
     [
       `import { checkRelayHandshake } from ${JSON.stringify(pathToFileURL(HANDSHAKE).href)};`,
       `import * as entry from ${JSON.stringify(pathToFileURL(CONSUME_ENTRY).href)};`,
-      "const [harnessDir, ledger] = process.argv.slice(2);",
+      "const [harnessDir, ledger, now] = process.argv.slice(2);",
       'const argv = ["node", "relay-consume", "REVIEW", harnessDir, entry.TRUSTED_LEDGER_FLAG, ledger];',
       "const parsed = entry.parseRelayConsumeArgs(argv);",
       `entry.wireAuthShadowLookup({ spawnSyncFn: () => ({ status: 0, signal: null, stdout: ${JSON.stringify(answer)}, stderr: "" }) });`,
       "entry.wireReceiptAuthEnforce({ trustedLedgerPath: parsed.trustedLedgerPath });",
-      'const r = checkRelayHandshake({ role: "REVIEW", harnessDir });',
+      'const r = checkRelayHandshake({ role: "REVIEW", harnessDir, now: Number(now) });',
       "process.stdout.write(`\\n${JSON.stringify(r)}\\n`);",
       "",
     ].join("\n"),
     "utf8",
   );
-  const r = runNode([driver, w.harnessDir, w.ledger], {
+  const r = runNode([driver, w.harnessDir, w.ledger, String(Date.now())], {
     RECEIPT_AUTH_ENFORCE_ROOT_DIR: w.room,
   });
   assert.equal(r.exit, 0, r.stderr);
