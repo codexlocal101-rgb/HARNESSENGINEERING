@@ -1724,6 +1724,33 @@ test("(528 ㅅ 위치) 임시 폴더 안 = 통과 · 밖 = 거부 · 이름 앞�
   assert.ok(cli.stderr.startsWith(`${ENTRY_CODE} `), cli.stderr);
 });
 
+test("(528 ㅅ 다른 드라이브) 임시 폴더와 드라이브가 다른 라운드는 거부한다", () => {
+  const clone = makeClone();
+  assert.deepEqual(
+    drive(clone, roundAt(join(clone.temp, "before"))),
+    PASSED,
+    "바꾸기 전 = 임시 폴더 안",
+  );
+  const core = join(clone.base, "scripts", "check", "relay-handshake.mjs");
+  const source = readFileSync(core, "utf8");
+  const readsTemp = "realpathSync.native(tmpdir())";
+  assert.equal(source.split(readsTemp).length, 2, "임시 폴더를 읽는 식 1개");
+  // 윈도우의 `relative` 는 드라이브가 다르면 `..` 가 아니라 절대 경로를 낸다. 글자 경로라
+  // 그 드라이브가 없어도 된다(리눅스에서는 상대 경로로 풀려 `..` 비교에서 거부된다).
+  const letter = /^q:/i.test(clone.base) ? "R" : "Q";
+  const elsewhere = JSON.stringify(`${letter}:\\hyk528-other-drive`);
+  writeFileSync(
+    core,
+    source.replace(readsTemp, () => elsewhere),
+    "utf8",
+  );
+  assert.deepEqual(
+    drive(clone, roundAt(join(clone.temp, "after"))),
+    REFUSED,
+    "다른 드라이브",
+  );
+});
+
 test("(528 ㅅ 실제 경로) 링크는 실제 위치로 판정한다 · 짧은 이름과 긴 이름이 섞여도 같은 답", (t) => {
   const clone = makeClone();
   const link = (target, path) =>

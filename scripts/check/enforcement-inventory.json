@@ -959,6 +959,21 @@
       "invocation_note": "Run by hand (ORCH or a human) against a saved `check --peek --json` copy; not hook-installed, not called by the watch cycle, the consumer or the dispatcher."
     },
     {
+      "id": "consume-shadow-view",
+      "substrate": "manual",
+      "script": "scripts/relay/consume-shadow-view.mjs",
+      "test": "scripts/relay/consume-shadow-view.test.mjs",
+      "install_targets": [],
+      "expected_bad": "n/a -- this is an OBSERVER, not a gate and not an anchor. It never blocks a consumption, commit, PR or merge, never writes a file, never calls Orca (no child process, no network) and reads no environment value of its own. For ONE review label it reads the two shadow files next to a dispatch ledger (`<ledger>.caller-shadow.jsonl`, `<ledger>.auth-shadow.jsonl`; never the ledger itself) and answers with one line and an exit code. Non-zero means the two values are not both right: 1 = a wrong value (not a REVIEW line, ledger_source not trusted, verdict neither AUTHENTIC nor a lookup failure, last verdict not AUTHENTIC, or a caller line without an AUTHENTIC verdict of the same ts) · 2 = the label has no line in one or both files · 3 = a file or a line of this label cannot be read · 4 = wrong command.",
+      "expected_good": "n/a -- `node scripts/relay/consume-shadow-view.mjs <review label> [--ledger <absolute path>]` prints exactly one stdout line starting with `consume-shadow-view: 맞음` and exits 0 only when every line of the label is REVIEW, every caller line is `ledger_source` trusted with an AUTHENTIC verdict line of the same ts, and the last verdict line is AUTHENTIC. The test drives the real consumption code with an injected lookup: a round consumed through the trusted-ledger entry answers 0, the same shape consumed through the old CLI answers 1.",
+      "failure_exit": 1,
+      "uncertain_exit": 3,
+      "owner": "ORCH",
+      "claude_only": false,
+      "self_registration_note": "HYK-528-shadow-view-1 self-registration (OBSERVER convention, same as rejected-report-scan). Makes the two values the owner reads before a merge (`ledger_source` trusted and verdict AUTHENTIC) one command. Honesty: it is wired to NOTHING (no production module imports it, so calling it before a merge is a promise of the person and the seat); both shadow files are writable by the same account; a rejected review that ended with DONE and was consumed genuinely answers 0; it does not look at the verdict or the commit (read those from the consumption receipt); a line broken so badly that even the label text is gone is only counted as an unrelated broken line; a review consumed with a lower-case role answers 1. Linux CI not run. See docs/enforcement-known-gaps.md gap#108.",
+      "invocation_note": "Run by hand (ORCH or a human) with the review label before a merge; not hook-installed, not called by the watch cycle, the consumer or the dispatcher."
+    },
+    {
       "id": "seat-proof-fingerprint-succession",
       "substrate": "manual",
       "script": "scripts/check/control-room-patch-canonical-sync.mjs",
