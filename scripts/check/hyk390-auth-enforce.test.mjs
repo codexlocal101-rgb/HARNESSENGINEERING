@@ -1733,8 +1733,13 @@ test("(528 ㅅ 다른 드라이브) 임시 폴더와 드라이브가 다른 라�
   );
   const core = join(clone.base, "scripts", "check", "relay-handshake.mjs");
   const source = readFileSync(core, "utf8");
+  // 이 칸은 코어가 임시 폴더를 읽는 식의 «글자» 를 바꿔 끼워 잰다.
   const readsTemp = "realpathSync.native(tmpdir())";
-  assert.equal(source.split(readsTemp).length, 2, "임시 폴더를 읽는 식 1개");
+  assert.equal(
+    source.split(readsTemp).length,
+    2,
+    `이 칸은 relay-handshake.mjs 의 글자 \`${readsTemp}\` 1곳을 바꿔 끼워 잰다. 그 식을 뜻이 같게 고쳤으면 이 칸의 readsTemp 글자도 같이 고쳐라`,
+  );
   // 윈도우의 `relative` 는 드라이브가 다르면 `..` 가 아니라 절대 경로를 낸다. 글자 경로라
   // 그 드라이브가 없어도 된다(리눅스에서는 상대 경로로 풀려 `..` 비교에서 거부된다).
   const letter = /^q:/i.test(clone.base) ? "R" : "Q";

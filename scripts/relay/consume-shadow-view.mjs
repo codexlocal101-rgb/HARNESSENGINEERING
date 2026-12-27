@@ -10,6 +10,8 @@
 //
 // 한계: 두 파일은 같은 계정이 손으로 쓸 수 있다 · 검토의 verdict 와 커밋은 보지 않는다 ·
 // 라벨 글자까지 깨진 줄은 «무관한 깨진 줄» 로 센다.
+// 종료 0 은 «맞음» 한 줄과 함께 볼 때만 맞음이다(모듈로 들이거나 `node --check` 로 부르면
+// 아무 말 없이 0 이다). 호출자 줄이 없는 AUTHENTIC 줄이 뒤에 있어도 0 이다.
 
 import { readFileSync, realpathSync } from "node:fs";
 import { isAbsolute } from "node:path";
@@ -164,12 +166,13 @@ function findUnprovenRow(callerRows, authRows) {
     : null;
 }
 
-// 어긋난 줄이 있으면 그 줄, 없으면 마지막 호출자 줄과 그 짝.
+// 어긋난 줄이 있으면 그 줄, 없으면 마지막 호출자 줄과 그 짝(같은 시각이면 AUTHENTIC 먼저).
 function shownRows(callerRows, authRows, wrong) {
   const caller = callerRows.includes(wrong) ? wrong : callerRows.at(-1);
+  const sameTime = authRows.filter((row) => row.ts === caller?.ts);
   const auth = authRows.includes(wrong)
     ? wrong
-    : (authRows.find((row) => row.ts === caller?.ts) ?? authRows.at(-1));
+    : (sameTime.find(isAuthentic) ?? sameTime[0] ?? authRows.at(-1));
   return { caller, auth, focus: wrong ?? caller ?? auth };
 }
 

@@ -12,6 +12,8 @@ import {
   existsSync,
   statSync,
   rmSync,
+  symlinkSync,
+  unlinkSync,
 } from "node:fs";
 import { join, dirname, delimiter, relative } from "node:path";
 import { tmpdir } from "node:os";
@@ -490,6 +492,111 @@ test("(값 안의 줄바꿈 · 제어 글자 · 구분점) 출력은 한 줄이�
   assert.ok(out.line.includes('caller.entry="a b\\r\\n"'), out.line);
   assert.ok(out.line.includes('dispatch_id="c\\u001b[2J"'), out.line);
   assert.equal(/[\p{Cc}]/u.test(out.line), false);
+});
+
+// ---- 보이는 줄 · trusted 검사 · 다른 꼴의 경로 ---------------------------------------
+test("(보이는 진위 줄) 같은 시각에 조회 실패가 섞여도 «맞음» 줄은 AUTHENTIC 을 보인다", () => {
+  const rows = [
+    failed({ dispatch_id: "ctx_failed" }),
+    authRow({ dispatch_id: "ctx_real" }),
+  ];
+  const failedFirst = judge([callerRow()], rows);
+  assert.equal(failedFirst.answer, "맞음");
+  assert.ok(
+    failedFirst.line.includes(
+      "진위=AUTHENTIC · 역할=REVIEW · dispatch_id=ctx_real · ",
+    ),
+    failedFirst.line,
+  );
+  const failedLast = judge([callerRow()], [...rows].reverse());
+  assert.equal(failedLast.answer, "어긋남");
+  assert.ok(
+    failedLast.line.includes(
+      "진위=DISPATCH_AUTH_LOOKUP_FAILED · 역할=REVIEW · dispatch_id=ctx_failed · ",
+    ),
+    failedLast.line,
+  );
+});
+
+test("(보이는 진위 줄) 짝이 없으면 같은 시각의 줄 · 그것도 없으면 마지막 진위 줄", () => {
+  const sameTime = judge(
+    [callerRow()],
+    [failed(), authRow({ ts: T2, dispatch_id: "ctx_2" })],
+  );
+  assert.equal(sameTime.answer, "어긋남");
+  assert.ok(
+    sameTime.line.includes(
+      "진위=DISPATCH_AUTH_LOOKUP_FAILED · 역할=REVIEW · dispatch_id=ctx_1 · ",
+    ),
+    sameTime.line,
+  );
+  const noneSameTime = judge(
+    [callerRow({ ts: "2026-12-27T04:00:00.000Z" })],
+    [authRow(), authRow({ ts: T2, dispatch_id: "ctx_2" })],
+  );
+  assert.equal(noneSameTime.answer, "어긋남");
+  assert.ok(
+    noneSameTime.line.includes("dispatch_id=ctx_2 · "),
+    noneSameTime.line,
+  );
+});
+
+test("(한계) 호출자 줄이 없는 AUTHENTIC 줄이 뒤에 있어도 맞음이고 짝이 있는 줄을 보인다", () => {
+  const out = judge(
+    [callerRow()],
+    [authRow(), authRow({ ts: T2, dispatch_id: "ctx_2" })],
+  );
+  assert.equal(out.answer, "맞음");
+  assert.ok(out.line.includes("dispatch_id=ctx_1 · "), out.line);
+});
+
+test("(trusted 검사) 모두 AUTHENTIC 이고 시각 짝이 맞아도 pointer 줄이 하나 있으면 어긋남", () => {
+  for (const callers of [
+    [callerRow(), oldCaller({ ts: T2 })],
+    [oldCaller(), callerRow({ ts: T2 })],
+  ]) {
+    const out = judge(callers, [authRow(), authRow({ ts: T2 })]);
+    assert.equal(out.answer, "어긋남");
+    assert.ok(out.line.includes("ledger_source=pointer"), out.line);
+    assert.ok(
+      out.line.includes(
+        "까닭=ledger_source 가 trusted 가 아닌 호출자 줄이 있다",
+      ),
+      out.line,
+    );
+  }
+});
+
+// 링크나 대소문자가 다른 길로 불러도 직접 실행을 알아봐야 한다(못 알아보면 말없이 0).
+test("(다른 꼴의 경로) 링크 · 대소문자가 다른 길로 불러도 한 줄과 종료 값이 같다", () => {
+  const ledger = ledgerWith(jsonl([callerRow()]), jsonl([authRow()]));
+  const link = join(mkdtempSync(join(SCRATCH, "link-")), "relay");
+  const filesBefore = readdirSync(HERE).length;
+  symlinkSync(HERE, link, process.platform === "win32" ? "junction" : "dir");
+  try {
+    const paths = [join(link, "consume-shadow-view.mjs")];
+    // 대소문자를 가리는 파일 시스템에는 그런 파일이 없으므로 윈도우에서만 넣는다.
+    if (process.platform === "win32") {
+      paths.push(`${TOOL.slice(0, -".mjs".length).toUpperCase()}.mjs`);
+    }
+    for (const path of paths) {
+      assert.notEqual(path, TOOL);
+      for (const [label, exit, first] of [
+        [LABEL, 0, "맞음"],
+        ["HYK-9-review-2", 2, "값 없음"],
+      ]) {
+        const out = runNode([path, label, "--ledger", ledger]);
+        assert.equal(out.exit, exit, `${path}: ${out.stderr}`);
+        assert.ok(
+          out.stdout.startsWith(`consume-shadow-view: ${first} · `),
+          `${path}: ${out.stdout}`,
+        );
+      }
+    }
+  } finally {
+    unlinkSync(link);
+  }
+  assert.equal(readdirSync(HERE).length, filesBefore);
 });
 
 // ---- 기본 원장 경로 · 예상 못 한 예외 ------------------------------------------------
