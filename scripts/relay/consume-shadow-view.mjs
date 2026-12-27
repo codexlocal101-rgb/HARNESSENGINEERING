@@ -166,13 +166,17 @@ function findUnprovenRow(callerRows, authRows) {
     : null;
 }
 
-// 어긋난 줄이 있으면 그 줄, 없으면 마지막 호출자 줄과 그 짝(같은 시각이면 AUTHENTIC 먼저).
+// 어긋난 줄이 있으면 그 줄, 없으면 마지막 호출자 줄과 그 짝. 진위 줄에 어긋난 것이 하나도
+// 없을 때만 같은 시각의 AUTHENTIC 을 앞세운다(나쁜 진위 값을 가리지 않는다).
 function shownRows(callerRows, authRows, wrong) {
   const caller = callerRows.includes(wrong) ? wrong : callerRows.at(-1);
   const sameTime = authRows.filter((row) => row.ts === caller?.ts);
+  const good = findWrongRow([], authRows)
+    ? undefined
+    : sameTime.find(isAuthentic);
   const auth = authRows.includes(wrong)
     ? wrong
-    : (sameTime.find(isAuthentic) ?? sameTime[0] ?? authRows.at(-1));
+    : (good ?? sameTime[0] ?? authRows.at(-1));
   return { caller, auth, focus: wrong ?? caller ?? auth };
 }
 

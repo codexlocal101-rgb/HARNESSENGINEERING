@@ -541,6 +541,20 @@ test("(보이는 진위 줄) 짝이 없으면 같은 시각의 줄 · 그것도 
   );
 });
 
+test("(보이는 진위 줄) 호출자 줄이 어긋난 때 같은 시각의 나쁜 진위 값을 AUTHENTIC 이 가리지 않는다", () => {
+  for (const bad of [forged(), authRow({ role: "CODER" })]) {
+    const out = judge(
+      [oldCaller()],
+      [
+        { ...bad, dispatch_id: "ctx_bad" },
+        authRow({ dispatch_id: "ctx_real" }),
+      ],
+    );
+    assert.equal(out.answer, "어긋남");
+    assert.ok(out.line.includes("dispatch_id=ctx_bad · "), out.line);
+  }
+});
+
 test("(한계) 호출자 줄이 없는 AUTHENTIC 줄이 뒤에 있어도 맞음이고 짝이 있는 줄을 보인다", () => {
   const out = judge(
     [callerRow()],
