@@ -4201,9 +4201,11 @@ export function buildDispatchShowPreambleCommand(taskId) {
 // 경로가 «주입 함수»로 받는 Orca 조회의 실 구현. `dispatch-show --task
 // <runtime_task_id> --preamble --json` 을 부르는 읽기 전용 조회다(`orca` 실행은
 // 이 파일의 createOrcaExecFn 한 곳뿐 -- G9). 조회는 한 번 또는 두 번이다: 그 답이
-// 객체이고 `ok` 가 true 가 아니며 `error.code` 가 `invalid_argument`(인자를 모름)나
-// `runtime_error`(없는 task 를 `--preamble` 로 물음)일 때만 `--preamble` 없는 옛
-// 명령으로 한 번 더 묻고 그 답으로 판정한다(그때 `taskFirstWord` 는 싣지 않는다).
+// 객체이고 `ok` 가 true 가 아니며 `error.code` 가 `invalid_argument`(인자를 모름) ·
+// `runtime_error`(이름 붙지 않은 모든 거절 -- 없는 task 를 `--preamble` 로 묻는 것도
+// 여기에 든다) · `no_active_sender_terminal`(`--preamble` 이면 먼저 찾는 «부르는 쪽
+// 창» 을 못 찾음 · 코드를 읽은 값)일 때만 `--preamble` 없는 옛 명령으로 한 번 더
+// 묻고 그 답으로 판정한다(그때 `taskFirstWord` 는 싣지 않는다).
 // 던짐(시한 포함) · JSON 아님 · 다른 코드는 다시 부르지 않는다. 반환은 코어가 읽는 좁은 모양:
 //   {ok:true, found:false}                       Orca 에 그 dispatch 가 없다
 //   {ok:true, found:true, dispatch:{id,task_id,assignee_pane_key,status},
@@ -4235,7 +4237,9 @@ export function createDispatchAuthLookup({
   const refusedByLiveOrca = (response) =>
     isPlainObject(response) &&
     response.ok !== true &&
-    ["invalid_argument", "runtime_error"].includes(response.error?.code);
+    ["invalid_argument", "runtime_error", "no_active_sender_terminal"].includes(
+      response.error?.code,
+    );
   const askOrca = (runtimeTaskId) => {
     const first = exec(buildDispatchShowPreambleCommand(runtimeTaskId));
     return refusedByLiveOrca(first)

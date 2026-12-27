@@ -3459,8 +3459,9 @@ export const AUTH_SHADOW_FALLBACK_FILENAME =
   "dispatch-receipt-auth-shadow.jsonl";
 // 조회 대기 상한 = 값 «하나»(판정 2026-11-17 21:04 ③(바)). 소비가 조회 요청에
 // 싣는 timeoutMs 도, relay 쪽 입구(relay-consume.mjs)가 실 조회의 spawn 시한에
-// 거는 값도 이 상수다(어댑터의 별도 기본값을 쓰지 않는다). 소비 1건이 조회에
-// 동기로 최대 이만큼 기다린다(못 잰 것: 실제 소비 1건의 평균 대기).
+// 거는 값도 이 상수다(어댑터의 별도 기본값을 쓰지 않는다). 판정의 시한은 이 값
+// 그대로이고, 조회가 두 번이 되는 때의 동기 대기 자체는 이보다 길 수 있다(spawn
+// 마다 시한이 따로 걸린다 · 못 잰 것: 실제 소비 1건의 평균 대기).
 export const AUTH_SHADOW_DEFAULT_TIMEOUT_MS = 10_000;
 const AUTH_SHADOW_ROLES = Object.freeze(["CODER", "REVIEW"]);
 

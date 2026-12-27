@@ -320,7 +320,7 @@ test("어댑터 조회를 소비 그림자에 결선: 위조 줄 = UNAUTHENTIC �
   );
 });
 
-// HYK-528 2R: 살아 있는 Orca 가 거절한 두 코드에만 `--preamble` 없이 한 번 더 묻는다.
+// HYK-528 2R · 3R: 살아 있는 Orca 가 거절한 세 코드에만 `--preamble` 없이 한 번 더 묻는다.
 // 가짜 Orca 는 받은 인자에 따라 2026-12-28 에 잰 답 모양으로 답한다.
 const ASK_ID = "task_aaaaaaaaaaaa";
 const WITH_BODY = [
@@ -371,6 +371,31 @@ test("(HYK-528 2R) 없는 task: --preamble 은 runtime_error · 옛 명령의 nu
   const { out, calls } = askTwice(TASK_NOT_FOUND, showResponse(null));
   assert.deepEqual(calls, [WITH_BODY, PLAIN]);
   assert.deepEqual(out, { ok: true, found: false });
+});
+
+// 셋째 코드의 답은 일으켜 보지 못했다 -- 설치된 명령줄의 «코드를 읽은 모양»(로컬 오류 봉투).
+const NO_SENDER_TERMINAL = {
+  id: "local",
+  ...refusal(
+    "no_active_sender_terminal",
+    "Could not determine the sender terminal for this orchestration command.",
+  ),
+  _meta: { runtimeId: null },
+};
+
+test("(HYK-528 3R) 부르는 쪽 창을 못 찾는 Orca: 옛 명령으로 한 번 더 묻고 found:true · 첫 낱말 칸 없음", () => {
+  const { out, calls } = askTwice(NO_SENDER_TERMINAL, showResponse(DISPATCH));
+  assert.deepEqual(calls, [WITH_BODY, PLAIN]);
+  assert.deepEqual(out, BASE_OUT);
+});
+
+test("(HYK-528 3R) runtime_error 가 «없는 배달» 이 아닌 까닭이어도 인자 없는 답을 따른다: found:true · 첫 낱말 칸 없음", () => {
+  const { out, calls } = askTwice(
+    refusal("runtime_error", "synthetic unnamed failure"),
+    showResponse(DISPATCH),
+  );
+  assert.deepEqual(calls, [WITH_BODY, PLAIN]);
+  assert.deepEqual(out, BASE_OUT);
 });
 
 test("(HYK-528 2R) 실 execFn: 종료 1 + JSON 거절도 코드를 읽어 다시 묻는다", () => {

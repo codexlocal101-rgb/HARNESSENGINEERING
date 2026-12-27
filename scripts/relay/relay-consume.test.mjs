@@ -857,6 +857,40 @@ for (const marker of [true, false]) {
   });
 }
 
+// `no_active_sender_terminal` 답은 일으켜 보지 못했다 -- 설치된 명령줄의 «코드를 읽은 모양».
+for (const code of ["runtime_error", "no_active_sender_terminal"]) {
+  test(`(HYK-528 3R 입구) ${code} + 배달 있음 · 표지 켜짐 = 통과 · AUTHENTIC · unreadable`, async () => {
+    const { calls, result, row } = await consumeAgainst(
+      "third-pass-",
+      true,
+      refusedWith(code),
+      showOk(),
+    );
+    assert.equal(result.ok, true, result.reason);
+    assert.deepEqual(calls, ["with-body", "plain"]);
+    assert.equal(row.verdict, "AUTHENTIC");
+    assert.deepEqual(row.mismatch_keys, []);
+    assert.deepEqual(row.evidence, { label_check: "unreadable" });
+  });
+}
+
+test("(HYK-528 3R 입구) runtime_error + 배달은 있는데 pane 이 다름 · 표지 켜짐 = UNAUTHENTIC · assignee_pane_key", async () => {
+  const { calls, result, row } = await consumeAgainst(
+    "third-pane-",
+    true,
+    refusedWith("runtime_error"),
+    showOk({
+      assignee_pane_key:
+        "99999999-9999-9999-9999-999999999999:88888888-8888-8888-8888-888888888888",
+    }),
+  );
+  assert.deepEqual(calls, ["with-body", "plain"]);
+  assert.equal(result.ok, false);
+  assert.equal(result.state, "DISPATCH_RECORD_UNAUTHENTIC");
+  assert.equal(row.verdict, "DISPATCH_RECORD_UNAUTHENTIC");
+  assert.deepEqual(row.mismatch_keys, ["assignee_pane_key"]);
+});
+
 test("(HYK-528 2R 입구) 죽은 Orca · 표지 켜짐 = LOOKUP_FAILED · 조회 1번 · 거부 글에 label_check 없음", async () => {
   const { calls, result, row } = await consumeAgainst(
     "dead-orca-",
