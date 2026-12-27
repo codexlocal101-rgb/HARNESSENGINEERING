@@ -3437,7 +3437,15 @@ function resolveG1PaneMatchVerdict({
 // 옆의 새 이름(`<원장>.auth-shadow.jsonl`)이고, 원장 경로가 없을 때(=포인터
 // 부재)만 harnessDir 안 고정 이름으로 떨어진다. 관제실 절대 경로 · watch
 // 폴더 리터럴 0. 칸 = 시각 · 역할 · 라벨 · 판정 · 불일치 키 이름 · 식별자
-// (dispatch_id · runtime_task_id) · 근거. task 본문 · pane key 값은 쓰지 않는다.
+// (dispatch_id · runtime_task_id) · 근거. task 본문(첫 낱말 포함) · pane key 값은 쓰지 않는다.
+// HYK-528: 근거의 `label_check` = 본문 첫 낱말과 이 라운드 라벨의 대조 값(판정 값을 바꾸지
+// 않는다). UNAVAILABLE 은 옛 줄의 값이고 새 기록은 앞 셋만 쓴다.
+export const AUTH_SHADOW_LABEL_CHECK = Object.freeze({
+  SAME: "same",
+  DIFFERENT: "different",
+  UNREADABLE: "unreadable",
+  UNAVAILABLE: "unavailable",
+});
 export const AUTH_SHADOW_VERDICT = Object.freeze({
   AUTHENTIC: "AUTHENTIC",
   UNAUTHENTIC: "DISPATCH_RECORD_UNAUTHENTIC",
@@ -3531,8 +3539,13 @@ export const RECEIPT_AUTH_ENFORCE_REFUSAL_CODE = Object.freeze({
   LOOKUP_FAILED: "DISPATCH_AUTH_LOOKUP_FAILED",
   POINTER_MISMATCH: "DISPATCH_LEDGER_POINTER_MISMATCH",
   POINTER_ABSENT: "DISPATCH_LEDGER_POINTER_ABSENT",
+  TASK_LABEL_MISMATCH: "DISPATCH_TASK_LABEL_MISMATCH",
 });
-// AUTHENTIC · HAND_CORRECTION_EXISTING(고정 두 줄) · 역할 밖(PM 등)은 이 표에 없다 = 켜져도 통과.
+// HYK-528 «본문 라벨 차단» = 따로 된 설정 파일(기본 없음 = 꺼짐). 자리 · 켜짐 조건 · 판정
+// 코드는 위 표지와 같고 파일 이름만 다르다. 진위 차단 표지가 켜져 있을 때만 읽는다.
+export const RECEIPT_LABEL_ENFORCE_FLAG_FILENAME = "receipt-label-enforce.json";
+// AUTHENTIC · HAND_CORRECTION_EXISTING(고정 두 줄) · 역할 밖(PM 등)은 이 표에 없다 = 켜져도 통과
+// (AUTHENTIC 만은 위 «본문 라벨 차단» 도 켜져 있고 본문 라벨이 다르면 거부).
 const RECEIPT_AUTH_ENFORCE_REFUSAL_BY_VERDICT = new Map([
   [
     AUTH_SHADOW_VERDICT.UNAUTHENTIC,
@@ -3585,10 +3598,12 @@ function classifyReceiptAuthEnforceFlagValue(parsed) {
 
 // 표지 판정 -> {on, reason}. 던지지 않는다. 표지 자리 = 호출자가 명시로 넘긴 «신뢰 원장
 // 경로» 의 폴더 «만»(대체 폴더 · 포인터 폴더로 정하는 코드 경로 0 -- 신뢰 경로가 없으면 꺼짐).
+// `flagFilename` 은 HYK-528 본문 라벨 설정이 같은 판정을 다시 쓰는 자리다.
 export function judgeReceiptAuthEnforceFlag({
   trustedLedgerPath,
   existsFn,
   readFn,
+  flagFilename = RECEIPT_AUTH_ENFORCE_FLAG_FILENAME,
 }) {
   const R = RECEIPT_AUTH_ENFORCE_REASON;
   try {
@@ -3598,7 +3613,7 @@ export function judgeReceiptAuthEnforceFlag({
     if (typeof existsFn !== "function" || typeof readFn !== "function")
       return { on: false, reason: R.READ_FAILED };
     const read = readReceiptAuthEnforceFlagRaw({
-      flagPath: join(flagDir, RECEIPT_AUTH_ENFORCE_FLAG_FILENAME),
+      flagPath: join(flagDir, flagFilename),
       existsFn,
       readFn,
     });
@@ -3623,6 +3638,7 @@ export function judgeReceiptAuthEnforceFlag({
 // 밖 라운드의 DONE 소비를 «진위 차단 입구 관문» 이 거부한다(HYK-528). 그림자 결선
 // (configureAuthShadowDefaults)과 독립이다.
 // 결선됐는데 `trustedLedgerPath` 가 없으면(호출자가 인자를 안 넘김) 꺼짐 + NO_TRUSTED_PATH.
+// HYK-528: 입구는 `judgeLabelFlag`(본문 라벨 설정 판정 · 같은 모양)도 결선한다. 안 하면 꺼짐.
 let receiptAuthEnforceDefaults = Object.freeze({});
 export function configureReceiptAuthEnforceDefaults(next = {}) {
   const previous = receiptAuthEnforceDefaults;
@@ -3669,7 +3685,25 @@ function resolveAuthEnforce() {
     on,
     reason,
     trustedLedgerPath: on ? trustedLedgerPath : undefined,
+    labelOn: on && resolveLabelEnforce(trustedLedgerPath),
   };
+}
+
+// HYK-528 본문 라벨 설정. 켜짐일 때만 한 줄을 낸다(꺼짐 · 판정 실패 = 출력 0 · 병합 전과 같음).
+function resolveLabelEnforce(trustedLedgerPath) {
+  const { judgeLabelFlag } = receiptAuthEnforceDefaults;
+  if (typeof judgeLabelFlag !== "function") return false;
+  let decision;
+  try {
+    decision = judgeLabelFlag(trustedLedgerPath);
+  } catch {
+    return false;
+  }
+  if (decision?.on !== true) return false;
+  console.log(
+    `receipt-label-enforce: 본문 라벨 차단 켜짐(${decision.reason}) -- 설정 ${RECEIPT_LABEL_ENFORCE_FLAG_FILENAME}(HYK-528)`,
+  );
+  return true;
 }
 
 // 표지가 켜졌을 때만: 그림자 판정이 거부 표에 있으면 `ok:false` + 사유 코드. 아니면
@@ -3682,13 +3716,38 @@ function judgeReceiptAuthEnforcement({ enforce, shadowResult }) {
   const code = threw
     ? RECEIPT_AUTH_ENFORCE_REFUSAL_CODE.LOOKUP_FAILED
     : RECEIPT_AUTH_ENFORCE_REFUSAL_BY_VERDICT.get(shadowResult?.verdict);
-  if (code === undefined) return null;
+  if (code === undefined)
+    return judgeReceiptLabelEnforcement({ enforce, shadowResult });
   const keys = shadowResult?.mismatchKeys ?? [];
-  const evidence = JSON.stringify(shadowResult?.evidence ?? {});
+  const evidence = authRefusalEvidence(enforce, shadowResult);
   return {
     ok: false,
     state: code,
     reason: `${code} (HYK-390/HYK-392 진위 차단 켜짐 ${enforce.reason}): 영수증 진위 판정 ${threw ? "불능(그림자 판정이 예외 -- «모른다»)" : shadowResult.verdict} · 불일치 키 [${keys.join(",")}] · 근거 ${evidence} -- 소비 거부(부작용 0: 원장 반납 · 소비 영수증 · 봉투 보관 없음)`,
+  };
+}
+// HYK-528: 본문 라벨 설정이 꺼져 있으면 위 거부 글은 병합 전과 글자까지 같게 둔다
+// (`label_check` 는 늘 "unavailable" 로 적혔다). 기록 줄에는 실제 값이 남는다.
+function authRefusalEvidence(enforce, shadowResult) {
+  const evidence = shadowResult?.evidence ?? {};
+  const keepOldText = enforce.labelOn !== true && "label_check" in evidence;
+  return JSON.stringify(
+    keepOldText
+      ? { ...evidence, label_check: AUTH_SHADOW_LABEL_CHECK.UNAVAILABLE }
+      : evidence,
+  );
+}
+
+// HYK-528: 진위 거부가 없을 때만 온다(진위 거부가 먼저). «못 읽음» 은 거부하지 않는다.
+function judgeReceiptLabelEnforcement({ enforce, shadowResult }) {
+  if (enforce.labelOn !== true) return null;
+  const check = shadowResult?.evidence?.label_check;
+  if (check !== AUTH_SHADOW_LABEL_CHECK.DIFFERENT) return null;
+  const code = RECEIPT_AUTH_ENFORCE_REFUSAL_CODE.TASK_LABEL_MISMATCH;
+  return {
+    ok: false,
+    state: code,
+    reason: `${code} (HYK-528 본문 라벨 차단 켜짐): Orca 에 적힌 task 본문의 첫 낱말이 이 라운드의 라벨과 다르다 -- 소비 거부(부작용 0: 원장 반납 · 소비 영수증 · 봉투 보관 없음)`,
   };
 }
 // ---- 「진위 차단」 END --------------------------------------------------------
@@ -3843,8 +3902,8 @@ function invokeAuthShadowLookup({ lookup, request, timeoutMs, nowMsFn }) {
 }
 
 // Orca 가 답한 dispatch 와 원장 줄을 키별로 맞춰 «어긋난 키 이름»만 모은다.
-// task 본문(taskText) · 좌석 worktree 는 조회가 실어 줄 때만 대조한다 -- 안
-// 실려 오면 «못 쟀다»를 근거 칸에 남기고 AUTHENTIC 으로 접는다.
+// 본문 첫 낱말(taskFirstWord)은 대조 값을 근거 칸에 적기만 한다(키 · 판정 무변). 좌석
+// worktree 는 조회가 실어 줄 때만 대조한다.
 function compareAuthShadowDispatch({ response, record, label, harnessDir }) {
   if (response.found === false) {
     return { keys: ["dispatch_id"], evidence: { dispatch: "not_found" } };
@@ -3870,15 +3929,18 @@ function compareAuthShadowDispatch({ response, record, label, harnessDir }) {
   return { keys: [...keys, ...optional.keys], evidence: optional.evidence };
 }
 
-// 조회가 «실어 줄 때만» 대조하는 두 칸(task 본문의 라벨 · 좌석 worktree).
+function judgeAuthShadowLabel(firstWord, label) {
+  const C = AUTH_SHADOW_LABEL_CHECK;
+  if (!isAuthShadowNonEmptyString(firstWord)) return C.UNREADABLE;
+  return firstWord === label ? C.SAME : C.DIFFERENT;
+}
+
+// 본문 라벨 대조 값(기록만)과, 조회가 «실어 줄 때만» 대조하는 좌석 worktree.
 function compareAuthShadowOptionalFields({ response, label, harnessDir }) {
   const keys = [];
-  const evidence = { label_check: "unavailable" };
-  if (typeof response.taskText === "string") {
-    const matched = response.taskText.includes(label);
-    evidence.label_check = matched ? "matched" : "mismatch";
-    if (!matched) keys.push("harness_task_label");
-  }
+  const evidence = {
+    label_check: judgeAuthShadowLabel(response.taskFirstWord, label),
+  };
   if (isAuthShadowNonEmptyString(response.worktreePath)) {
     const same =
       normalizeAuthShadowPath(response.worktreePath) ===

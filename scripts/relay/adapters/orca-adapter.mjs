@@ -4185,16 +4185,32 @@ export function createOrcaExecFn({ spawnSyncFn = spawnSync, timeoutMs } = {}) {
   };
 }
 
+// HYK-528: 진위 조회만 쓰는 명령 -- `--preamble` 을 붙이면 답에 배달 본문이 함께 온다.
+export function buildDispatchShowPreambleCommand(taskId) {
+  return [
+    "orchestration",
+    "dispatch-show",
+    "--task",
+    taskId,
+    "--preamble",
+    "--json",
+  ];
+}
+
 // HYK-390 + HYK-392 (영수증 진위 그림자 판정): relay-handshake.mjs 의 소비
 // 경로가 «주입 함수»로 받는 Orca 조회의 실 구현. `dispatch-show --task
-// <runtime_task_id> --json` 1회만 부르는 읽기 전용 조회다(`orca` 실행은 이
-// 파일의 createOrcaExecFn 한 곳뿐 -- G9). 반환은 코어가 읽는 좁은 모양:
+// <runtime_task_id> --preamble --json` 1회만 부르는 읽기 전용 조회다(`orca` 실행은
+// 이 파일의 createOrcaExecFn 한 곳뿐 -- G9). 반환은 코어가 읽는 좁은 모양:
 //   {ok:true, found:false}                       Orca 에 그 dispatch 가 없다
-//   {ok:true, found:true, dispatch:{id,task_id,assignee_pane_key,status}}
+//   {ok:true, found:true, dispatch:{id,task_id,assignee_pane_key,status},
+//    taskFirstWord?}
 //   {ok:false, timedOut?:true, reason}           모른다(런타임 부재 · 시한 ·
 //                                                파싱 실패) -- «가짜»가 아니다
-// ⚠️정직 한계: dispatch-show 는 task 본문(라벨)도 좌석 worktree 도 주지 않아
-// 여기서는 `taskText`/`worktreePath` 를 싣지 않는다 -- 코어가 «못 쟀다»로 남긴다.
+// HYK-528: `taskFirstWord` = 답의 `preamble` 에서 `=== TASK ===` 만 있는 줄이 정확히
+// 하나일 때 그 뒤 첫 낱말(끝의 쌍점 하나를 뗀 값 · 200자 이하). 그 밖에는 칸을
+// 싣지 않는다(= 모른다). 첫 낱말 말고 본문 글 · preamble 은 반환값 · 사유에 싣지 않는다.
+// ⚠️정직 한계: dispatch-show 는 좌석 worktree 를 주지 않아 `worktreePath` 는 싣지
+// 않는다.
 export const DISPATCH_AUTH_LOOKUP_TIMEOUT_MS = 10_000;
 export function createDispatchAuthLookup({
   execFn,
@@ -4202,6 +4218,15 @@ export function createDispatchAuthLookup({
 } = {}) {
   const exec =
     typeof execFn === "function" ? execFn : createOrcaExecFn({ timeoutMs });
+  const taskFirstWordField = (preamble) => {
+    if (typeof preamble !== "string") return {};
+    const lines = preamble.split(/\r?\n/);
+    const marker = lines.indexOf("=== TASK ===");
+    if (marker < 0 || lines.lastIndexOf("=== TASK ===") !== marker) return {};
+    const rest = lines.slice(marker + 1).join("\n");
+    const word = (rest.match(/\S+/)?.[0] ?? "").replace(/:$/, "");
+    return word.length > 0 && word.length <= 200 ? { taskFirstWord: word } : {};
+  };
   return function lookupDispatchForAuth({ runtimeTaskId } = {}) {
     if (!isNonEmptyString(runtimeTaskId)) {
       return {
@@ -4211,7 +4236,7 @@ export function createDispatchAuthLookup({
     }
     let response;
     try {
-      response = exec(buildDispatchShowCommand(runtimeTaskId));
+      response = exec(buildDispatchShowPreambleCommand(runtimeTaskId));
     } catch (err) {
       return {
         ok: false,
@@ -4242,6 +4267,7 @@ export function createDispatchAuthLookup({
         assignee_pane_key: dispatch.assignee_pane_key,
         status: dispatch.status,
       },
+      ...taskFirstWordField(response.result.preamble),
     };
   };
 }

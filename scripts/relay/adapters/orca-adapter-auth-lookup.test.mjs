@@ -45,7 +45,14 @@ test("조회는 dispatch-show --task <id> --json 한 번만 부른다(읽기 전
   });
   const out = lookup({ runtimeTaskId: "task_aaaaaaaaaaaa" });
   assert.deepEqual(calls, [
-    ["orchestration", "dispatch-show", "--task", "task_aaaaaaaaaaaa", "--json"],
+    [
+      "orchestration",
+      "dispatch-show",
+      "--task",
+      "task_aaaaaaaaaaaa",
+      "--preamble",
+      "--json",
+    ],
   ]);
   assert.equal(out.ok, true);
   assert.equal(out.found, true);
@@ -140,6 +147,83 @@ test("createOrcaExecFn: 시한을 주면 spawnSync 시한 옵션이 실리고 ET
   assert.equal(DISPATCH_AUTH_LOOKUP_TIMEOUT_MS, 10_000);
 });
 
+// HYK-528: 답의 `preamble` 에서 «첫 낱말 하나» 만 `taskFirstWord` 로 싣는다.
+const BASE_OUT = {
+  ok: true,
+  found: true,
+  dispatch: {
+    id: "ctx_1",
+    task_id: "task_aaaaaaaaaaaa",
+    assignee_pane_key: "p1:p2",
+    status: "dispatched",
+  },
+};
+const lookupWithPreamble = (preamble) =>
+  createDispatchAuthLookup({
+    execFn: () => ({ ok: true, result: { dispatch: DISPATCH, preamble } }),
+  })({ runtimeTaskId: "task_aaaaaaaaaaaa" });
+const taskText = (body) => `머리말\n\n=== TASK ===\n${body}`;
+const LONG = "a".repeat(200);
+
+for (const [name, preamble, word] of [
+  ["라벨 뒤 쌍점", taskText("HYK-1-a: harness CODER"), "HYK-1-a"],
+  ["쌍점 없음", taskText("HYK-1-a harness"), "HYK-1-a"],
+  ["쌍점 둘이면 하나만 뗀다", taskText("HYK-1-a:: x"), "HYK-1-a:"],
+  ["앞의 빈 줄과 공백", taskText("\n\n  HYK-1-a: x"), "HYK-1-a"],
+  ["CRLF", taskText("HYK-1-a: x").replaceAll("\n", "\r\n"), "HYK-1-a"],
+  ["200자", taskText(`${LONG} x`), LONG],
+  ["200자 + 쌍점", taskText(`${LONG}: x`), LONG],
+]) {
+  test(`(HYK-528 첫 낱말-${name}) taskFirstWord 를 싣는다`, () => {
+    assert.deepEqual(lookupWithPreamble(preamble), {
+      ...BASE_OUT,
+      taskFirstWord: word,
+    });
+  });
+}
+
+for (const [name, preamble] of [
+  ["preamble 없음", undefined],
+  ["preamble 이 null", null],
+  ["글자 아님(숫자)", 5],
+  ["글자 아님(배열)", ["=== TASK ===", "HYK-1-a"]],
+  ["표지 줄 0", "go HYK-1-a"],
+  ["표지 줄 둘", taskText("HYK-1-a: x\n=== TASK ===\nHYK-1-b")],
+  ["표지가 줄의 일부뿐", "x === TASK === HYK-1-a"],
+  ["낱말 없음", taskText("  \n \n")],
+  ["쌍점뿐", taskText(": HYK-1-a")],
+  ["201자", taskText(`${LONG}a`)],
+]) {
+  test(`(HYK-528 첫 낱말-${name}) 칸을 싣지 않는다(= 모른다)`, () => {
+    assert.deepEqual(lookupWithPreamble(preamble), BASE_OUT);
+  });
+}
+
+test("(HYK-528 토큰 고정) 반환값에도 사유 글에도 본문 · preamble · dcap_ 토큰이 실리지 않는다", () => {
+  const secret = "dcap_SYNTHETIC_token_0123456789";
+  const preamble = `run with --dispatch-capability ${secret}\n=== TASK ===\nHYK-1-a: SECRET-BODY ${secret}`;
+  const leaked = (out) =>
+    /dcap_|SECRET-BODY|=== TASK ===|dispatch-capability/.test(
+      JSON.stringify(out),
+    );
+  const ok = lookupWithPreamble(preamble);
+  assert.equal(ok.taskFirstWord, "HYK-1-a");
+  assert.equal(leaked(ok), false);
+  // 답이 깨진 꼴(JSON 아님): 실 execFn 의 파싱 오류 글은 답 토막을 담지만 조회는 버린다.
+  const broken = createDispatchAuthLookup({
+    execFn: createOrcaExecFn({
+      spawnSyncFn: () => ({ status: 0, stdout: `${secret} SECRET-BODY {` }),
+    }),
+  })({ runtimeTaskId: "task_x" });
+  assert.equal(broken.ok, false);
+  assert.equal(leaked(broken), false);
+  const notOk = createDispatchAuthLookup({
+    execFn: () => ({ ok: false, result: { preamble } }),
+  })({ runtimeTaskId: "task_x" });
+  assert.equal(notOk.ok, false);
+  assert.equal(leaked(notOk), false);
+});
+
 // 합성 라운드 + 위조 영수증 1줄(Orca 에 없는 dispatch)을 mkdtemp 아래에 만든다.
 function makeForgedWorld() {
   const root = mkdtempSync(join(SCRATCH, "e2e-"));
@@ -217,7 +301,14 @@ test("어댑터 조회를 소비 그림자에 결선: 위조 줄 = UNAUTHENTIC �
     configureAuthShadowDefaults(prev);
   }
   assert.deepEqual(execCalls, [
-    ["orchestration", "dispatch-show", "--task", "task_forged00000", "--json"],
+    [
+      "orchestration",
+      "dispatch-show",
+      "--task",
+      "task_forged00000",
+      "--preamble",
+      "--json",
+    ],
   ]);
   const rows = readFileSync(`${ledgerPath}.auth-shadow.jsonl`, "utf8")
     .trim()

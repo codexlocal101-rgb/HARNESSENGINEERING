@@ -7,6 +7,9 @@
 // 종료 값: 0 맞음 · 1 어긋남 · 2 값 없음 · 3 못 읽음 · 4 사용법.
 // 0 = 이 라벨의 줄이 모두 REVIEW · 호출자 줄이 모두 trusted 이고 같은 시각의 AUTHENTIC 진위
 // 줄이 있고 · 마지막 진위 줄이 AUTHENTIC · 다른 진위 판정은 조회 실패뿐.
+// 본문 라벨(`label_check`): different 가 한 줄이라도 있으면 1. 위에서 0 이 될 때만 더 본다 --
+// AUTHENTIC 줄에 그 값이 없거나 모르는 값이면 3 · 마지막 AUTHENTIC 줄이 unreadable 이면 3.
+// unavailable(옛 줄)은 그대로 0.
 //
 // 한계: 두 파일은 같은 계정이 손으로 쓸 수 있다 · 검토의 verdict 와 커밋은 보지 않는다 ·
 // 라벨 글자까지 깨진 줄은 «무관한 깨진 줄» 로 센다.
@@ -17,6 +20,7 @@ import { readFileSync, realpathSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
+  AUTH_SHADOW_LABEL_CHECK,
   AUTH_SHADOW_LEDGER_SUFFIX,
   AUTH_SHADOW_VERDICT,
   CALLER_SHADOW_LEDGER_SUFFIX,
@@ -120,6 +124,15 @@ function parseShadowText(text, label) {
 const isAuthentic = (row) => row.verdict === AUTH_SHADOW_VERDICT.AUTHENTIC;
 const isLookupFailed = (row) =>
   row.verdict === AUTH_SHADOW_VERDICT.LOOKUP_FAILED;
+const labelCheckOf = (row) => row.evidence?.label_check;
+
+// `본문 라벨=` 칸의 글자. 값이 없거나 모르는 값이면 `-`.
+const LABEL_CHECK_TEXT = new Map([
+  [AUTH_SHADOW_LABEL_CHECK.SAME, "같음"],
+  [AUTH_SHADOW_LABEL_CHECK.DIFFERENT, "다름"],
+  [AUTH_SHADOW_LABEL_CHECK.UNREADABLE, "못 읽음"],
+  [AUTH_SHADOW_LABEL_CHECK.UNAVAILABLE, "안 잼(옛 줄)"],
+]);
 
 // 있는 줄의 값이 틀렸는가(줄 수와 무관).
 function findWrongRow(callerRows, authRows) {
@@ -138,6 +151,11 @@ function findWrongRow(callerRows, authRows) {
       authRows,
       (row) => !isAuthentic(row) && !isLookupFailed(row),
       "AUTHENTIC 도 조회 실패도 아닌 진위 줄이 있다",
+    ],
+    [
+      authRows,
+      (row) => labelCheckOf(row) === AUTH_SHADOW_LABEL_CHECK.DIFFERENT,
+      "본문 라벨이 다른 진위 줄이 있다",
     ],
   ];
   for (const [rows, isWrong, reason] of checks) {
@@ -166,17 +184,33 @@ function findUnprovenRow(callerRows, authRows) {
     : null;
 }
 
-// 어긋난 줄이 있으면 그 줄, 없으면 마지막 호출자 줄과 그 짝. 진위 줄에 어긋난 것이 하나도
-// 없을 때만 같은 시각의 AUTHENTIC 을 앞세운다(나쁜 진위 값을 가리지 않는다).
+// 어긋남이 없는 두 파일에서 마지막으로: 본문 라벨 값을 AUTHENTIC 줄에서 읽을 수 있는가.
+function findUnreadLabelRow(authRows) {
+  const authentic = authRows.filter(isAuthentic);
+  const odd = authentic.find((row) => !LABEL_CHECK_TEXT.has(labelCheckOf(row)));
+  if (odd) {
+    return {
+      row: odd,
+      reason: "본문 라벨 값이 없거나 모르는 값인 AUTHENTIC 줄이 있다",
+    };
+  }
+  const last = authentic.at(-1);
+  return labelCheckOf(last) === AUTH_SHADOW_LABEL_CHECK.UNREADABLE
+    ? { row: last, reason: "본문 라벨을 못 읽었다" }
+    : null;
+}
+
+// 어긋난 줄이 있으면 그 줄, 없으면 마지막 호출자 줄과 그 짝. 나쁜 진위 줄이 있으면 같은
+// 시각의 AUTHENTIC 보다 그 줄을 보인다(나쁜 진위 값을 가리지 않는다).
 function shownRows(callerRows, authRows, wrong) {
   const caller = callerRows.includes(wrong) ? wrong : callerRows.at(-1);
   const sameTime = authRows.filter((row) => row.ts === caller?.ts);
-  const good = findWrongRow([], authRows)
-    ? undefined
-    : sameTime.find(isAuthentic);
   const auth = authRows.includes(wrong)
     ? wrong
-    : (good ?? sameTime[0] ?? authRows.at(-1));
+    : (findWrongRow([], authRows)?.row ??
+      sameTime.find(isAuthentic) ??
+      sameTime[0] ??
+      authRows.at(-1));
   return { caller, auth, focus: wrong ?? caller ?? auth };
 }
 
@@ -190,6 +224,7 @@ function shownValues(callerRows, authRows, wrong) {
     dispatchId: auth?.dispatch_id,
     entry: caller?.caller?.entry,
     ts: focus?.ts,
+    labelCheck: LABEL_CHECK_TEXT.get(auth?.evidence?.label_check),
   };
 }
 
@@ -215,6 +250,8 @@ function judgeRows(label, callerRows, authRows, counts) {
   }
   const unproven = findUnprovenRow(callerRows, authRows);
   if (unproven) return answer(ANSWER.MISMATCH, unproven.reason, unproven.row);
+  const unread = findUnreadLabelRow(authRows);
+  if (unread) return answer(ANSWER.UNREADABLE, unread.reason, unread.row);
   return answer(ANSWER.OK);
 }
 
@@ -280,6 +317,7 @@ export function formatViewLine({ answer, label, reason, counts, shown }) {
     `진위 줄=${showValue(lines.authLines)}`,
     `앞선 조회 실패=${showValue(lines.priorLookupFailures)}`,
     `무관한 깨진 줄=${showValue(lines.brokenOther)}`,
+    `본문 라벨=${values.labelCheck ?? "-"}`,
     answer === ANSWER.OK
       ? "approved 여부와 커밋은 영수증에서 따로 본다"
       : `까닭=${reason}`,

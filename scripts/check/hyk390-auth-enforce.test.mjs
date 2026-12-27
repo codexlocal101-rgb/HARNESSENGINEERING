@@ -612,14 +612,19 @@ for (const [name, dispatchOver, key] of [
   });
 }
 
-test("(ⓓ 켜짐-재생 T4) 진짜 id 인데 Orca 가 실어 준 task 본문에 이 라벨이 없다 -> ok:false · UNAUTHENTIC · harness_task_label", () => {
+test("(ⓓ 켜짐-재생 T4) 진짜 id 인데 본문 첫 낱말이 다른 라벨 -> 진위 차단만 켜서는 ok:true · AUTHENTIC · label_check different 로 기록", () => {
   const w = normalWorld("on-t4-", { flag: FLAG_ON });
   const out = consume(w, {
     orcaDispatchLookup: recordingStub(
-      found({ top: { taskText: "task_id: HYK-OTHER-1\n" } }),
+      found({ top: { taskFirstWord: "HYK-OTHER-1" } }),
     ),
   });
-  assertRefused(out, CODE.UNAUTHENTIC, { keyIncludes: "harness_task_label" });
+  assert.equal(out.result.ok, true, out.result.reason);
+  assert.equal(out.result.reason, OK_REASON);
+  assert.deepEqual(enforceLines(out.lines), [ON_LINE]);
+  const row = readShadow(w.ledgerPath + SHADOW_SUFFIX)[0];
+  assert.equal(row.verdict, "AUTHENTIC");
+  assert.equal(row.evidence.label_check, "different");
 });
 
 for (const [name, stub] of [
