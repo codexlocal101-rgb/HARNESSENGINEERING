@@ -1009,6 +1009,79 @@ test("(HYK-528 진짜 입구 · 설정 켜짐) 끌어온 줄은 DISPATCH_TASK_LA
   assert.ok(out.line.includes("본문 라벨=같음 · "), out.line);
 });
 
+// HYK-528 2R: 실 Orca 는 없는 task 를 `--preamble` 로 물으면 runtime_error 로, 인자 없이
+// 물으면 dispatch null 로 답한다. 그 모양을 진짜 입구 자식에 그대로 준다.
+function runEntryAgainstUnknownDispatch(w) {
+  const preload = join(w.root, "fake-orca-unknown.mjs");
+  const withBody = JSON.stringify({
+    ok: false,
+    error: { code: "runtime_error", message: "Task not found" },
+  });
+  const plain = JSON.stringify({ ok: true, result: { dispatch: null } });
+  writeFileSync(
+    preload,
+    [
+      'import childProcess from "node:child_process";',
+      'import { syncBuiltinESMExports } from "node:module";',
+      "const real = childProcess.spawnSync;",
+      "childProcess.spawnSync = (cmd, argv, ...rest) => {",
+      '  if (cmd !== "orca") return real(cmd, argv, ...rest);',
+      '  return argv.includes("--preamble")',
+      `    ? { status: 1, signal: null, stdout: ${JSON.stringify(withBody)}, stderr: "" }`,
+      `    : { status: 0, signal: null, stdout: ${JSON.stringify(plain)}, stderr: "" };`,
+      "};",
+      "syncBuiltinESMExports();",
+      "",
+    ].join("\n"),
+    "utf8",
+  );
+  return runNode(
+    [
+      "--import",
+      pathToFileURL(preload).href,
+      CONSUME_ENTRY,
+      "REVIEW",
+      w.harnessDir,
+      "--trusted-dispatch-ledger",
+      w.ledger,
+    ],
+    {
+      RECEIPT_AUTH_ENFORCE_ROOT_DIR: w.room,
+      REJECT_STREAK_STOPPED_KEY_FLAG_PATH: join(w.room, "no-such.flag"),
+    },
+  );
+}
+
+for (const marker of [true, false]) {
+  test(`(HYK-528 2R 진짜 입구) 지어낸 줄 뒤에 진짜 줄로 다시 소비해도 도구는 1 · 표지 ${marker ? "켜짐" : "꺼짐"}`, () => {
+    const w = reviewRound();
+    if (!marker) {
+      rmSync(join(dirname(w.ledger), "receipt-auth-enforce.json"));
+    }
+    const genuine = readFileSync(w.ledger, "utf8");
+    writeFileSync(
+      w.ledger,
+      genuine.replace(DISPATCH_ID, "ctx_view_forged"),
+      "utf8",
+    );
+    const forgedRun = runEntryAgainstUnknownDispatch(w);
+    assert.equal(forgedRun.exit, marker ? 1 : 0, forgedRun.stderr);
+    if (marker) {
+      assert.match(forgedRun.stderr, /DISPATCH_RECORD_UNAUTHENTIC /);
+    }
+    writeFileSync(w.ledger, genuine, "utf8");
+    const genuineRun = runRealEntry(w, REAL_LABEL);
+    assert.equal(genuineRun.exit, 0, genuineRun.stderr);
+    const out = viewLedger(w.ledger, REAL_LABEL);
+    assert.equal(out.exit, 1, out.line);
+    assert.ok(
+      out.line.includes("진위=DISPATCH_RECORD_UNAUTHENTIC · "),
+      out.line,
+    );
+    assert.ok(out.line.includes("dispatch_id=ctx_view_forged · "), out.line);
+  });
+}
+
 test("(진짜 소비 · 옛 입구) 같은 꼴을 옛 입구로 소비하면 0 이 아니다", () => {
   const w = reviewRound();
   const consumed = runNode([HANDSHAKE, "REVIEW", w.harnessDir], {

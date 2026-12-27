@@ -4199,8 +4199,12 @@ export function buildDispatchShowPreambleCommand(taskId) {
 
 // HYK-390 + HYK-392 (영수증 진위 그림자 판정): relay-handshake.mjs 의 소비
 // 경로가 «주입 함수»로 받는 Orca 조회의 실 구현. `dispatch-show --task
-// <runtime_task_id> --preamble --json` 1회만 부르는 읽기 전용 조회다(`orca` 실행은
-// 이 파일의 createOrcaExecFn 한 곳뿐 -- G9). 반환은 코어가 읽는 좁은 모양:
+// <runtime_task_id> --preamble --json` 을 부르는 읽기 전용 조회다(`orca` 실행은
+// 이 파일의 createOrcaExecFn 한 곳뿐 -- G9). 조회는 한 번 또는 두 번이다: 그 답이
+// 객체이고 `ok` 가 true 가 아니며 `error.code` 가 `invalid_argument`(인자를 모름)나
+// `runtime_error`(없는 task 를 `--preamble` 로 물음)일 때만 `--preamble` 없는 옛
+// 명령으로 한 번 더 묻고 그 답으로 판정한다(그때 `taskFirstWord` 는 싣지 않는다).
+// 던짐(시한 포함) · JSON 아님 · 다른 코드는 다시 부르지 않는다. 반환은 코어가 읽는 좁은 모양:
 //   {ok:true, found:false}                       Orca 에 그 dispatch 가 없다
 //   {ok:true, found:true, dispatch:{id,task_id,assignee_pane_key,status},
 //    taskFirstWord?}
@@ -4208,7 +4212,8 @@ export function buildDispatchShowPreambleCommand(taskId) {
 //                                                파싱 실패) -- «가짜»가 아니다
 // HYK-528: `taskFirstWord` = 답의 `preamble` 에서 `=== TASK ===` 만 있는 줄이 정확히
 // 하나일 때 그 뒤 첫 낱말(끝의 쌍점 하나를 뗀 값 · 200자 이하). 그 밖에는 칸을
-// 싣지 않는다(= 모른다). 첫 낱말 말고 본문 글 · preamble 은 반환값 · 사유에 싣지 않는다.
+// 싣지 않는다(= 모른다). Orca 답에서 첫 낱말 말고 본문 글 · preamble · error.message 는
+// 반환값 · 사유에 옮기지 않는다(실행 함수가 «던진» 오류의 글은 사유에 그대로 실린다).
 // ⚠️정직 한계: dispatch-show 는 좌석 worktree 를 주지 않아 `worktreePath` 는 싣지
 // 않는다.
 export const DISPATCH_AUTH_LOOKUP_TIMEOUT_MS = 10_000;
@@ -4227,6 +4232,16 @@ export function createDispatchAuthLookup({
     const word = (rest.match(/\S+/)?.[0] ?? "").replace(/:$/, "");
     return word.length > 0 && word.length <= 200 ? { taskFirstWord: word } : {};
   };
+  const refusedByLiveOrca = (response) =>
+    isPlainObject(response) &&
+    response.ok !== true &&
+    ["invalid_argument", "runtime_error"].includes(response.error?.code);
+  const askOrca = (runtimeTaskId) => {
+    const first = exec(buildDispatchShowPreambleCommand(runtimeTaskId));
+    return refusedByLiveOrca(first)
+      ? { response: exec(buildDispatchShowCommand(runtimeTaskId)) }
+      : { response: first, preamble: first?.result?.preamble };
+  };
   return function lookupDispatchForAuth({ runtimeTaskId } = {}) {
     if (!isNonEmptyString(runtimeTaskId)) {
       return {
@@ -4234,9 +4249,9 @@ export function createDispatchAuthLookup({
         reason: "orca-adapter: auth lookup -- runtimeTaskId missing",
       };
     }
-    let response;
+    let answer;
     try {
-      response = exec(buildDispatchShowPreambleCommand(runtimeTaskId));
+      answer = askOrca(runtimeTaskId);
     } catch (err) {
       return {
         ok: false,
@@ -4244,6 +4259,7 @@ export function createDispatchAuthLookup({
         reason: `orca-adapter: auth lookup -- dispatch-show threw (${errText(err)})`,
       };
     }
+    const { response, preamble } = answer;
     if (!isPlainObject(response) || response.ok !== true) {
       return {
         ok: false,
@@ -4267,7 +4283,7 @@ export function createDispatchAuthLookup({
         assignee_pane_key: dispatch.assignee_pane_key,
         status: dispatch.status,
       },
-      ...taskFirstWordField(response.result.preamble),
+      ...taskFirstWordField(preamble),
     };
   };
 }

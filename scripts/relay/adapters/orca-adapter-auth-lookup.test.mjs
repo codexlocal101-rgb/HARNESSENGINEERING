@@ -319,3 +319,169 @@ test("어댑터 조회를 소비 그림자에 결선: 위조 줄 = UNAUTHENTIC �
     ["DISPATCH_RECORD_UNAUTHENTIC", "DISPATCH_AUTH_LOOKUP_FAILED"],
   );
 });
+
+// HYK-528 2R: 살아 있는 Orca 가 거절한 두 코드에만 `--preamble` 없이 한 번 더 묻는다.
+// 가짜 Orca 는 받은 인자에 따라 2026-12-28 에 잰 답 모양으로 답한다.
+const ASK_ID = "task_aaaaaaaaaaaa";
+const WITH_BODY = [
+  "orchestration",
+  "dispatch-show",
+  "--task",
+  ASK_ID,
+  "--preamble",
+  "--json",
+];
+const PLAIN = ["orchestration", "dispatch-show", "--task", ASK_ID, "--json"];
+const refusal = (code, message = "refused") => ({
+  ok: false,
+  error: { code, message },
+});
+const TASK_NOT_FOUND = refusal("runtime_error", `Task not found: ${ASK_ID}`);
+const UNKNOWN_FLAG = refusal(
+  "invalid_argument",
+  "Unknown flag --preamble for command: orchestration dispatch-show",
+);
+function askTwice(first, second) {
+  const calls = [];
+  const out = createDispatchAuthLookup({
+    execFn: (argv) => {
+      calls.push(argv);
+      const answer = argv.includes("--preamble") ? first : second;
+      return typeof answer === "function" ? answer() : answer;
+    },
+  })({ runtimeTaskId: ASK_ID });
+  return { out, calls };
+}
+const throwing =
+  (code, text = code) =>
+  () => {
+    throw Object.assign(new Error(text), { code });
+  };
+
+test("(HYK-528 2R) 인자를 모르는 Orca: 옛 명령으로 한 번 더 묻고 found:true · 둘째 답의 preamble 은 읽지 않는다", () => {
+  const { out, calls } = askTwice(UNKNOWN_FLAG, {
+    ok: true,
+    result: { dispatch: DISPATCH, preamble: taskText("HYK-1-a: x") },
+  });
+  assert.deepEqual(calls, [WITH_BODY, PLAIN]);
+  assert.deepEqual(out, BASE_OUT);
+});
+
+test("(HYK-528 2R) 없는 task: --preamble 은 runtime_error · 옛 명령의 null = found:false", () => {
+  const { out, calls } = askTwice(TASK_NOT_FOUND, showResponse(null));
+  assert.deepEqual(calls, [WITH_BODY, PLAIN]);
+  assert.deepEqual(out, { ok: true, found: false });
+});
+
+test("(HYK-528 2R) 실 execFn: 종료 1 + JSON 거절도 코드를 읽어 다시 묻는다", () => {
+  const argvs = [];
+  const out = createDispatchAuthLookup({
+    execFn: createOrcaExecFn({
+      spawnSyncFn: (cmd, argv) => {
+        argvs.push(argv);
+        const answer = argv.includes("--preamble")
+          ? TASK_NOT_FOUND
+          : showResponse(null);
+        return {
+          status: answer.ok ? 0 : 1,
+          signal: null,
+          stdout: JSON.stringify(answer),
+        };
+      },
+    }),
+  })({ runtimeTaskId: ASK_ID });
+  assert.deepEqual(argvs, [WITH_BODY, PLAIN]);
+  assert.deepEqual(out, { ok: true, found: false });
+});
+
+for (const [name, first] of [
+  ["runtime_unavailable", refusal("runtime_unavailable")],
+  ["remote_runtime_unavailable", refusal("remote_runtime_unavailable")],
+  ["runtime_timeout", refusal("runtime_timeout")],
+  ["error 없음", { ok: false }],
+  ["코드 없음", { ok: false, error: { message: "Task not found: x" } }],
+  ["코드가 숫자", refusal(5)],
+  ["코드가 배열", refusal(["runtime_error"])],
+  ["모르는 코드", refusal("some_new_code")],
+  ["대문자 코드", refusal("RUNTIME_ERROR")],
+  ["error 가 글자", { ok: false, error: "runtime_error" }],
+  ["답이 null", null],
+  ["답이 글자", "runtime_error"],
+  ["ENOENT 던짐", throwing("ENOENT")],
+  ["ETIMEDOUT 던짐", throwing("ETIMEDOUT")],
+  ["invalid_argument 라는 코드의 던짐", throwing("invalid_argument")],
+  [
+    "ok:true 인데 dispatch 없음",
+    { ok: true, result: {}, error: { code: "runtime_error" } },
+  ],
+  ["ok:true 인데 dispatch 가 글자", { ok: true, result: { dispatch: "x" } }],
+]) {
+  test(`(HYK-528 2R 한 번만-${name}) 다시 묻지 않고 ok:false`, () => {
+    const { out, calls } = askTwice(first, showResponse(DISPATCH));
+    assert.deepEqual(calls, [WITH_BODY]);
+    assert.equal(out.ok, false);
+    assert.equal(out.found, undefined);
+  });
+}
+
+test("(HYK-528 2R 한 번만-JSON 아님) 실 execFn 의 파싱 실패는 다시 묻지 않는다", () => {
+  let spawned = 0;
+  const out = createDispatchAuthLookup({
+    execFn: createOrcaExecFn({
+      spawnSyncFn: () => {
+        spawned += 1;
+        return { status: 1, signal: null, stdout: "runtime_error {" };
+      },
+    }),
+  })({ runtimeTaskId: ASK_ID });
+  assert.equal(spawned, 1);
+  assert.equal(out.ok, false);
+});
+
+for (const [name, second, timedOut] of [
+  ["또 거절(같은 코드)", TASK_NOT_FOUND, undefined],
+  ["인자 없는 것도 거절", UNKNOWN_FLAG, undefined],
+  ["죽은 Orca", refusal("runtime_unavailable"), undefined],
+  ["깨진 모양", { ok: true, result: {} }, undefined],
+  ["ENOENT 던짐", throwing("ENOENT"), undefined],
+  ["시한", throwing("ETIMEDOUT"), true],
+]) {
+  test(`(HYK-528 2R 둘째 실패-${name}) 정확히 두 번 · ok:false`, () => {
+    const { out, calls } = askTwice(UNKNOWN_FLAG, second);
+    assert.deepEqual(calls, [WITH_BODY, PLAIN]);
+    assert.equal(out.ok, false);
+    assert.equal(out.found, undefined);
+    assert.equal(out.timedOut, timedOut);
+  });
+}
+
+test("(HYK-528 2R 토큰 고정) 거절 글에 든 합성 토큰 · 본문은 반환값에 없다", () => {
+  const secret = "dcap_SYNTHETIC_refusal_token";
+  const leaking = (code) => refusal(code, `SECRET-BODY ${secret}`);
+  for (const [first, second] of [
+    [leaking("runtime_error"), showResponse(null)],
+    [leaking("runtime_error"), leaking("runtime_error")],
+    [leaking("invalid_argument"), showResponse(DISPATCH)],
+    [leaking("runtime_unavailable"), showResponse(DISPATCH)],
+  ]) {
+    const { out } = askTwice(first, second);
+    assert.equal(/dcap_|SECRET-BODY/.test(JSON.stringify(out)), false);
+  }
+});
+
+for (const [name, preamble] of [
+  ["표지가 줄의 일부이고 낱말은 다음 줄", "x === TASK === y\nHYK-1-a: z"],
+  ["표지 줄 뒤 공백", "=== TASK === \nHYK-1-a: x"],
+  ["표지 줄 앞 공백", " === TASK ===\nHYK-1-a: x"],
+]) {
+  test(`(HYK-528 첫 낱말-${name}) 칸을 싣지 않는다`, () => {
+    assert.deepEqual(lookupWithPreamble(preamble), BASE_OUT);
+  });
+}
+
+test("(HYK-528 첫 낱말-전각 쌍점) 떼지 않는다", () => {
+  assert.deepEqual(lookupWithPreamble(taskText("HYK-1-a： x")), {
+    ...BASE_OUT,
+    taskFirstWord: "HYK-1-a：",
+  });
+});

@@ -790,3 +790,85 @@ test("(HYK-528 설정 판정) 표지가 꺼져 있으면 설정 판정을 부르
     configureAuthShadowDefaults(prevShadow);
   }
 });
+
+// HYK-528 2R: 가짜 Orca 는 인자에 따라 2026-12-28 에 잰 답 모양으로 답한다.
+function orcaByArgs(withBody, plain, calls) {
+  return (cmd, argv) => {
+    calls.push(argv.includes("--preamble") ? "with-body" : "plain");
+    const answer = argv.includes("--preamble") ? withBody : plain;
+    return {
+      status: answer.ok ? 0 : 1,
+      signal: null,
+      stdout: JSON.stringify(answer),
+      stderr: "",
+    };
+  };
+}
+const refusedWith = (code) => ({ ok: false, error: { code, message: "no" } });
+const NO_SUCH_DISPATCH = { ok: true, result: { dispatch: null } };
+
+async function consumeAgainst(prefix, marker, withBody, plain) {
+  const w = makeWorld(prefix);
+  if (marker) putFlag(w, AUTH_FLAG);
+  const calls = [];
+  const out = await consumeAsOperational(w, {
+    trustedLedgerPath: w.ledgerPath,
+    spawnSyncFn: orcaByArgs(withBody, plain, calls),
+  });
+  return { w, calls, result: out.result, row: readShadow(w.ledgerPath).at(-1) };
+}
+
+test("(HYK-528 2R 입구) 인자를 모르는 Orca · 표지 켜짐 = 통과 · AUTHENTIC · unreadable", async () => {
+  const { calls, result, row } = await consumeAgainst(
+    "no-flag-",
+    true,
+    refusedWith("invalid_argument"),
+    showOk(),
+  );
+  assert.equal(result.ok, true, result.reason);
+  assert.deepEqual(calls, ["with-body", "plain"]);
+  assert.equal(row.verdict, "AUTHENTIC");
+  assert.deepEqual(row.mismatch_keys, []);
+  assert.deepEqual(row.evidence, { label_check: "unreadable" });
+});
+
+for (const marker of [true, false]) {
+  test(`(HYK-528 2R 입구) 지어낸 줄(실 답 모양) · 표지 ${marker ? "켜짐 = UNAUTHENTIC 거부" : "꺼짐 = 통과 · 같은 판정 기록"}`, async () => {
+    const { w, calls, result, row } = await consumeAgainst(
+      "forged-shape-",
+      marker,
+      refusedWith("runtime_error"),
+      NO_SUCH_DISPATCH,
+    );
+    assert.deepEqual(calls, ["with-body", "plain"]);
+    assert.equal(row.verdict, "DISPATCH_RECORD_UNAUTHENTIC");
+    assert.deepEqual(row.mismatch_keys, ["dispatch_id"]);
+    assert.deepEqual(row.evidence, { dispatch: "not_found" });
+    assert.equal(result.ok, !marker, result.reason);
+    if (!marker) return;
+    assert.equal(result.state, "DISPATCH_RECORD_UNAUTHENTIC");
+    assert.ok(
+      result.reason.includes(
+        '불일치 키 [dispatch_id] · 근거 {"dispatch":"not_found"} --',
+      ),
+      result.reason,
+    );
+    assert.equal(existsSync(join(w.harnessDir, "rounds")), false, "부작용 0");
+  });
+}
+
+test("(HYK-528 2R 입구) 죽은 Orca · 표지 켜짐 = LOOKUP_FAILED · 조회 1번 · 거부 글에 label_check 없음", async () => {
+  const { calls, result, row } = await consumeAgainst(
+    "dead-orca-",
+    true,
+    refusedWith("runtime_unavailable"),
+    showOk(),
+  );
+  assert.deepEqual(calls, ["with-body"]);
+  assert.equal(result.state, "DISPATCH_AUTH_LOOKUP_FAILED");
+  assert.ok(
+    result.reason.includes('근거 {"lookup_failure":"not_ok"} --'),
+    result.reason,
+  );
+  assert.deepEqual(row.evidence, { lookup_failure: "not_ok" });
+});
