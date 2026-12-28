@@ -1140,7 +1140,7 @@ function withRedeliveryDir(fn) {
       join(dir, "dispatch-receipt-path.txt"),
       join(dir, "dispatch-receipts.jsonl"),
     );
-    // 첫 배달(결과 파일 없음)은 읽을 수 있는 장부가 있어야 통과한다.
+    // 빈 장부를 깐다. 파일이 없어도 첫 배달은 통과한다(거부 예 = 경로 미설정·폴더·통째 깨짐).
     writeFileSync(join(dir, "dispatch-receipts.jsonl"), "");
     writeFileSync(
       join(dir, "admission-ledger.json"),
@@ -1374,7 +1374,9 @@ test("(r) HYK-435 재배달이 영수증 전에 두 번 실패 -> 사본은 두 
 });
 
 // master 895291d: 여기서 다음 배달이 «통과» 였다(둘째 각인이 거절돼 r1 의 D1 만
-// 남았다). 지시 파일을 다시 써 재배달한 것과 같은 답으로 닫힌다.
+// 남았다). 이제 거부한다(닫히는 쪽 · 푸는 길 = 새 워크트리, 또는 배달한 지시 글 그대로 둘째
+// 워커의 완료·중단 기록 소비). 지시 파일을 다시 써 영수증까지 재배달하면, 은퇴 기록 작성
+// 표지가 켜졌고 새 낙하 시각이 첫 완료 뒤일 때 다음 라벨이 통과하고 아니면 거부다.
 test("(s) HYK-435 소비가 끝난 라벨을 같은 파일로 또 배달하고 결과가 없음 -> 다음 배달 거부", () => {
   withRedeliveryDir((dir) => {
     dropTask(dir, REDELIVER_LABEL);

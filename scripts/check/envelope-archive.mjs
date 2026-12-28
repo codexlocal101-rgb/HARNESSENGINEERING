@@ -279,8 +279,9 @@ export function hasIdenticalArchivedTaskFile(args) {
   return readIdenticalArchivedTaskFiles(args).length > 0;
 }
 
-// HYK-435: a stamp is one-shot, so a redelivery of the same text can only be
-// stamped on a new copy. One is due only when every identical copy already
+// HYK-435: a stamp is one-shot, so once every identical copy is stamped, that
+// text can take a redelivery's id only on a new copy.
+// One is due only when every identical copy already
 // carries an id the delivery ledger records for this role and label; an
 // unstamped, damaged or unrecorded stamp keeps the duplicate skipped.
 function allStampedWithRecordedIds(copies, recordedDispatchIds) {
@@ -877,9 +878,10 @@ if (
 // snapshot and rewrites its header's dispatch_id field in place -- the
 // round-task snapshot's BODY (the task instructions themselves) is never
 // touched, only the header line this module itself owns. That file is not
-// necessarily one the gate just wrote: the gate keeps no new copy when the
-// same text is already preserved (see archiveRoundTaskFileIfNew), so the
-// target can be an earlier copy.
+// necessarily one the gate just wrote: when the same text is already preserved
+// the gate keeps no new copy unless it can read the delivery ledger and every
+// identical copy carries an id recorded there for this role and label (see
+// archiveRoundTaskFileIfNew), so the target can be an earlier copy.
 //
 // One-shot: refuses (ok:false) to overwrite an already-real (non-"unknown")
 // stamp with a DIFFERENT value -- a second call for the same archive file
