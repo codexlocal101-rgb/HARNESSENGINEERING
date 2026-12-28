@@ -306,29 +306,30 @@ for (const [name, dispatchOver, key] of [
 // T4 재생: 다른 라운드의 «진짜» id 를 베낌 -- Orca 에는 있고 값도 맞지만 task
 // 본문에 이 라운드 라벨이 없다 -> UNAUTHENTIC(harness_task_label)
 // ---------------------------------------------------------------------------
-test("(T4) 재생 줄(진짜 id 인데 task 본문에 이 라벨이 없음) -> UNAUTHENTIC(harness_task_label) · 소비 무변", () => {
+test("(T4) 재생 줄(진짜 id 인데 본문 첫 낱말이 다른 라벨) -> AUTHENTIC 그대로 · label_check different 로 기록 · 소비 무변", () => {
   const w = makeWorld("t4-");
   writeRound(w);
   writeLedger(w.ledgerPath, [receipt()]);
   const res = consume(w, {
     orcaDispatchLookup: recordingStub(
-      found({ top: { taskText: "go HYK-111-other-round\n본문 ..." } }),
+      found({ top: { taskFirstWord: "HYK-111-other-round" } }),
     ),
   });
   assertShadowNeutral(w, res);
   const rows = readShadow(shadowPathOf(w.ledgerPath));
-  assert.equal(rows[0].verdict, V.UNAUTHENTIC);
-  assert.deepEqual(rows[0].mismatch_keys, ["harness_task_label"]);
+  assert.equal(rows[0].verdict, V.AUTHENTIC);
+  assert.deepEqual(rows[0].mismatch_keys, []);
+  assert.equal(rows[0].evidence.label_check, "different");
 });
 
-test("(T4b) task 본문에 이 라벨이 있으면 AUTHENTIC · 좌석 worktree 가 다르면 UNAUTHENTIC(worktree)", () => {
+test("(T4b) 본문 첫 낱말이 이 라벨이면 same · 좌석 worktree 가 다르면 UNAUTHENTIC(worktree)", () => {
   const w = makeWorld("t4b-");
   writeRound(w);
   writeLedger(w.ledgerPath, [receipt()]);
   const ok = consume(w, {
     orcaDispatchLookup: recordingStub(
       found({
-        top: { taskText: `HYK 라벨 ${LABEL} 본문`, worktreePath: w.wt },
+        top: { taskFirstWord: LABEL, worktreePath: w.wt },
       }),
     ),
   });
@@ -342,8 +343,67 @@ test("(T4b) task 본문에 이 라벨이 있으면 AUTHENTIC · 좌석 worktree 
   assertShadowNeutral(w, ok);
   assertShadowNeutral(w, bad);
   assert.equal(rows[0].verdict, V.AUTHENTIC);
+  assert.equal(rows[0].evidence.label_check, "same");
   assert.equal(rows[1].verdict, V.UNAUTHENTIC);
   assert.deepEqual(rows[1].mismatch_keys, ["worktree"]);
+});
+
+// ---------------------------------------------------------------------------
+// HYK-528 본문 라벨 대조 값: 셋 중 하나만 적고 판정 · 불일치 키는 바꾸지 않는다
+// ---------------------------------------------------------------------------
+for (const [name, top, expected] of [
+  ["글자까지 같음", { taskFirstWord: LABEL }, "same"],
+  ["다른 라벨", { taskFirstWord: "HYK-1-other" }, "different"],
+  [
+    "첫 낱말이 이 라벨로 시작(작성 <- 그 검토)",
+    { taskFirstWord: `${LABEL}-review-1` },
+    "different",
+  ],
+  [
+    "이 라벨이 첫 낱말로 시작(검토 <- 그 작성)",
+    { taskFirstWord: LABEL.slice(0, -2) },
+    "different",
+  ],
+  ["대소문자만 다름", { taskFirstWord: LABEL.toLowerCase() }, "different"],
+  ["칸 없음", {}, "unreadable"],
+  ["빈 글자", { taskFirstWord: "" }, "unreadable"],
+  ["글자 아님", { taskFirstWord: 5 }, "unreadable"],
+  ["옛 칸(taskText)은 읽지 않는다", { taskText: LABEL }, "unreadable"],
+]) {
+  test(`(HYK-528 대조-${name}) label_check=${expected} · AUTHENTIC · 불일치 키 0 · 소비 무변`, () => {
+    const w = makeWorld("label-");
+    writeRound(w);
+    writeLedger(w.ledgerPath, [receipt()]);
+    const res = consume(w, {
+      orcaDispatchLookup: recordingStub(found({ top })),
+    });
+    assertShadowNeutral(w, res);
+    const [row] = readShadow(shadowPathOf(w.ledgerPath));
+    assert.equal(row.verdict, V.AUTHENTIC);
+    assert.deepEqual(row.mismatch_keys, []);
+    assert.deepEqual(row.evidence, { label_check: expected });
+  });
+}
+
+test("(HYK-528 대조-다른 불일치와 겹침) 불일치 키에는 라벨이 안 들어간다 · 조회 실패 · 없음 줄의 근거 모양은 그대로", () => {
+  const w = makeWorld("label-mix-");
+  writeRound(w);
+  writeLedger(w.ledgerPath, [receipt()]);
+  for (const response of [
+    found({
+      dispatch: { assignee_pane_key: OTHER_PANE },
+      top: { taskFirstWord: "HYK-1-other" },
+    }),
+    { ok: false, taskFirstWord: LABEL },
+    { ok: true, found: false, taskFirstWord: LABEL },
+  ]) {
+    consume(w, { orcaDispatchLookup: recordingStub(response) });
+  }
+  const rows = readShadow(shadowPathOf(w.ledgerPath));
+  assert.deepEqual(rows[0].mismatch_keys, ["assignee_pane_key"]);
+  assert.deepEqual(rows[0].evidence, { label_check: "different" });
+  assert.deepEqual(rows[1].evidence, { lookup_failure: "not_ok" });
+  assert.deepEqual(rows[2].evidence, { dispatch: "not_found" });
 });
 
 // ---------------------------------------------------------------------------
@@ -728,7 +788,7 @@ test("(파일) 기록 한 줄은 칸 6개: 시각 · 역할 · 라벨 · 판정 
   writeLedger(w.ledgerPath, [receipt()]);
   consume(w, {
     orcaDispatchLookup: recordingStub(
-      found({ top: { taskText: `SECRET-BODY ${LABEL}` } }),
+      found({ top: { taskFirstWord: "SECRET-BODY" } }),
     ),
   });
   const row = readShadow(shadowPathOf(w.ledgerPath))[0];
@@ -747,6 +807,11 @@ test("(파일) 기록 한 줄은 칸 6개: 시각 · 역할 · 라벨 · 판정 
     JSON.stringify(row).includes("SECRET-BODY"),
     false,
     "task 본문은 기록하지 않는다",
+  );
+  assert.deepEqual(
+    row.evidence,
+    { label_check: "different" },
+    "첫 낱말도 기록하지 않는다(대조 값 하나뿐)",
   );
 });
 

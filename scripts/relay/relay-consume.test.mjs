@@ -173,6 +173,7 @@ test("(결선-진짜) 입구가 조회를 이으면 정상 줄 -> AUTHENTIC · d
     "dispatch-show",
     "--task",
     RUNTIME_ID,
+    "--preamble",
     "--json",
   ]);
 });
@@ -599,4 +600,309 @@ test("(입구 결선 · A-3 명시 경로 없음) 입구가 신뢰 경로 없이
   assert.deepEqual(out.lines, [
     "receipt-auth-enforce: 진위 차단 꺼짐(RECEIPT_AUTH_ENFORCE_NO_TRUSTED_PATH) -- 표지 receipt-auth-enforce.json(HYK-390/HYK-392)",
   ]);
+});
+
+// --------------------------------------------------------------------------
+// HYK-528 본문 라벨 설정(`receipt-label-enforce.json`): 입구의 실제 결선 함수 + 실제
+// 어댑터(주입 spawnSync 가 preamble 을 답한다). 합성 원장 폴더만.
+// --------------------------------------------------------------------------
+const AUTH_FLAG = "receipt-auth-enforce.json";
+const LABEL_FLAG = "receipt-label-enforce.json";
+const OFF_ABSENT =
+  "receipt-auth-enforce: 진위 차단 꺼짐(RECEIPT_AUTH_ENFORCE_ABSENT) -- 표지 receipt-auth-enforce.json(HYK-390/HYK-392)";
+const LABEL_ON =
+  "receipt-label-enforce: 본문 라벨 차단 켜짐(RECEIPT_AUTH_ENFORCE_ENABLED) -- 설정 receipt-label-enforce.json(HYK-528)";
+const showWithFirstWord = (word, over = {}) => ({
+  ok: true,
+  result: {
+    ...showOk(over).result,
+    ...(word === null
+      ? {}
+      : { preamble: `머리말\n=== TASK ===\n${word}: harness CODER` }),
+  },
+});
+const putFlag = (w, name, text = '{"enabled": true}') =>
+  writeFileSync(join(dirname(w.ledgerPath), name), text, "utf8");
+
+async function consumeWithLabel(w, stdoutObject) {
+  const mod = await import("./relay-consume.mjs");
+  const prevShadow = mod.wireAuthShadowLookup({
+    spawnSyncFn: fakeSpawnSync(stdoutObject),
+  });
+  const prevEnforce = mod.wireReceiptAuthEnforce({
+    trustedLedgerPath: w.ledgerPath,
+  });
+  const lines = [];
+  const original = console.log;
+  console.log = (...args) => lines.push(args.join(" "));
+  try {
+    const result = checkRelayHandshake({
+      role: "coder",
+      harnessDir: w.harnessDir,
+      now: NOW_MS,
+    });
+    return {
+      result,
+      lines: lines.filter((l) => /^receipt-(auth|label)-enforce:/.test(l)),
+    };
+  } finally {
+    console.log = original;
+    configureAuthShadowDefaults(prevShadow);
+    configureReceiptAuthEnforceDefaults(prevEnforce);
+  }
+}
+
+const WORDS = { same: LABEL, different: "HYK-390-other", unreadable: null };
+for (const marker of [false, true]) {
+  for (const setting of [false, true]) {
+    for (const [check, word] of Object.entries(WORDS)) {
+      const refused = marker && setting && check === "different";
+      test(`(HYK-528 설정 표) 표지 ${marker ? "켜짐" : "꺼짐"} · 설정 ${setting ? "켜짐" : "꺼짐"} · ${check} -> ${refused ? "거부" : "통과"}`, async () => {
+        const w = makeWorld("label-table-");
+        if (marker) putFlag(w, AUTH_FLAG);
+        if (setting) putFlag(w, LABEL_FLAG);
+        const out = await consumeWithLabel(w, showWithFirstWord(word));
+        const row = readShadow(w.ledgerPath).at(-1);
+        assert.equal(row.verdict, "AUTHENTIC");
+        assert.equal(row.evidence.label_check, check);
+        assert.deepEqual(row.mismatch_keys, []);
+        const expected = marker
+          ? [ON, ...(setting ? [LABEL_ON] : [])]
+          : [OFF_ABSENT];
+        assert.deepEqual(out.lines, expected);
+        assert.equal(out.result.ok, !refused, out.result.reason);
+        if (!refused) {
+          assert.equal(out.result.reason, `relay handshake ok for ${LABEL}`);
+          return;
+        }
+        assert.equal(out.result.state, "DISPATCH_TASK_LABEL_MISMATCH");
+        assert.match(out.result.reason, /^DISPATCH_TASK_LABEL_MISMATCH /);
+        assert.equal(out.result.reason.includes(word), false, "첫 낱말 0");
+        assert.equal(existsSync(join(w.harnessDir, "rounds")), false);
+        assert.equal(
+          existsSync(`${w.ledgerPath}.caller-shadow.jsonl`),
+          false,
+          "부작용 0",
+        );
+      });
+    }
+  }
+}
+
+for (const [name, text] of [
+  ["빈 파일", ""],
+  ["깨진 JSON", "{"],
+  ["배열", '[{"enabled": true}]'],
+  ["문자열", '"true"'],
+  ["숫자", "1"],
+  ["null", "null"],
+  ["true", "true"],
+  ["키 없음", "{}"],
+  ["enabled false", '{"enabled": false}'],
+  ['enabled "true"', '{"enabled": "true"}'],
+  ["enabled 1", '{"enabled": 1}'],
+]) {
+  test(`(HYK-528 설정 깨진 꼴-${name}) = 꺼짐: different 여도 통과 · 설정 줄 0`, async () => {
+    const w = makeWorld("label-broken-");
+    putFlag(w, AUTH_FLAG);
+    putFlag(w, LABEL_FLAG, text);
+    const out = await consumeWithLabel(w, showWithFirstWord("HYK-390-other"));
+    assert.equal(out.result.ok, true, out.result.reason);
+    assert.deepEqual(out.lines, [ON]);
+  });
+}
+
+test("(HYK-528 설정 폴더) 설정 자리가 폴더여도 꺼짐", async () => {
+  const w = makeWorld("label-dir-");
+  putFlag(w, AUTH_FLAG);
+  mkdirSync(join(dirname(w.ledgerPath), LABEL_FLAG));
+  const out = await consumeWithLabel(w, showWithFirstWord("HYK-390-other"));
+  assert.equal(out.result.ok, true, out.result.reason);
+  assert.deepEqual(out.lines, [ON]);
+});
+
+test("(HYK-528 차례) 진위 거부가 먼저 · 설정 꺼짐의 진위 거부 글은 옛 label_check 그대로, 켜짐이면 실제 값", async () => {
+  const otherPane =
+    "99999999-9999-9999-9999-999999999999:88888888-8888-8888-8888-888888888888";
+  const answer = showWithFirstWord("HYK-390-other", {
+    assignee_pane_key: otherPane,
+  });
+  for (const setting of [false, true]) {
+    const w = makeWorld("label-order-");
+    putFlag(w, AUTH_FLAG);
+    if (setting) putFlag(w, LABEL_FLAG);
+    const out = await consumeWithLabel(w, answer);
+    assert.equal(out.result.state, "DISPATCH_RECORD_UNAUTHENTIC");
+    assert.ok(
+      out.result.reason.includes(
+        `근거 {"label_check":"${setting ? "different" : "unavailable"}"} --`,
+      ),
+      out.result.reason,
+    );
+    assert.equal(
+      readShadow(w.ledgerPath).at(-1).evidence.label_check,
+      "different",
+      "기록 줄은 늘 실제 값",
+    );
+  }
+});
+
+test("(HYK-528 설정 판정) 표지가 꺼져 있으면 설정 판정을 부르지 않는다 · 판정이 던지면 꺼짐", async () => {
+  const w = makeWorld("label-judge-");
+  const calls = [];
+  const prevShadow = configureAuthShadowDefaults({
+    orcaDispatchLookup: () => ({
+      ok: true,
+      found: true,
+      taskFirstWord: "HYK-390-other",
+      dispatch: {
+        id: DISPATCH_ID,
+        task_id: RUNTIME_ID,
+        assignee_pane_key: PANE,
+      },
+    }),
+  });
+  const run = (on) => {
+    const previous = configureReceiptAuthEnforceDefaults({
+      trustedLedgerPath: w.ledgerPath,
+      judgeFlag: () => ({ on, reason: "X" }),
+      judgeLabelFlag: (path) => {
+        calls.push(path);
+        throw new Error("boom");
+      },
+    });
+    try {
+      return checkRelayHandshake({
+        role: "coder",
+        harnessDir: w.harnessDir,
+        now: NOW_MS,
+      });
+    } finally {
+      configureReceiptAuthEnforceDefaults(previous);
+    }
+  };
+  try {
+    assert.equal(run(false).ok, true);
+    assert.deepEqual(calls, []);
+    assert.equal(run(true).ok, true);
+    assert.deepEqual(calls, [w.ledgerPath]);
+  } finally {
+    configureAuthShadowDefaults(prevShadow);
+  }
+});
+
+// HYK-528 2R: 가짜 Orca 는 인자에 따라 2026-12-28 에 잰 답 모양으로 답한다.
+function orcaByArgs(withBody, plain, calls) {
+  return (cmd, argv) => {
+    calls.push(argv.includes("--preamble") ? "with-body" : "plain");
+    const answer = argv.includes("--preamble") ? withBody : plain;
+    return {
+      status: answer.ok ? 0 : 1,
+      signal: null,
+      stdout: JSON.stringify(answer),
+      stderr: "",
+    };
+  };
+}
+const refusedWith = (code) => ({ ok: false, error: { code, message: "no" } });
+const NO_SUCH_DISPATCH = { ok: true, result: { dispatch: null } };
+
+async function consumeAgainst(prefix, marker, withBody, plain) {
+  const w = makeWorld(prefix);
+  if (marker) putFlag(w, AUTH_FLAG);
+  const calls = [];
+  const out = await consumeAsOperational(w, {
+    trustedLedgerPath: w.ledgerPath,
+    spawnSyncFn: orcaByArgs(withBody, plain, calls),
+  });
+  return { w, calls, result: out.result, row: readShadow(w.ledgerPath).at(-1) };
+}
+
+test("(HYK-528 2R 입구) 인자를 모르는 Orca · 표지 켜짐 = 통과 · AUTHENTIC · unreadable", async () => {
+  const { calls, result, row } = await consumeAgainst(
+    "no-flag-",
+    true,
+    refusedWith("invalid_argument"),
+    showOk(),
+  );
+  assert.equal(result.ok, true, result.reason);
+  assert.deepEqual(calls, ["with-body", "plain"]);
+  assert.equal(row.verdict, "AUTHENTIC");
+  assert.deepEqual(row.mismatch_keys, []);
+  assert.deepEqual(row.evidence, { label_check: "unreadable" });
+});
+
+for (const marker of [true, false]) {
+  test(`(HYK-528 2R 입구) 지어낸 줄(실 답 모양) · 표지 ${marker ? "켜짐 = UNAUTHENTIC 거부" : "꺼짐 = 통과 · 같은 판정 기록"}`, async () => {
+    const { w, calls, result, row } = await consumeAgainst(
+      "forged-shape-",
+      marker,
+      refusedWith("runtime_error"),
+      NO_SUCH_DISPATCH,
+    );
+    assert.deepEqual(calls, ["with-body", "plain"]);
+    assert.equal(row.verdict, "DISPATCH_RECORD_UNAUTHENTIC");
+    assert.deepEqual(row.mismatch_keys, ["dispatch_id"]);
+    assert.deepEqual(row.evidence, { dispatch: "not_found" });
+    assert.equal(result.ok, !marker, result.reason);
+    if (!marker) return;
+    assert.equal(result.state, "DISPATCH_RECORD_UNAUTHENTIC");
+    assert.ok(
+      result.reason.includes(
+        '불일치 키 [dispatch_id] · 근거 {"dispatch":"not_found"} --',
+      ),
+      result.reason,
+    );
+    assert.equal(existsSync(join(w.harnessDir, "rounds")), false, "부작용 0");
+  });
+}
+
+// `no_active_sender_terminal` 답은 일으켜 보지 못했다 -- 설치된 명령줄의 «코드를 읽은 모양».
+for (const code of ["runtime_error", "no_active_sender_terminal"]) {
+  test(`(HYK-528 3R 입구) ${code} + 배달 있음 · 표지 켜짐 = 통과 · AUTHENTIC · unreadable`, async () => {
+    const { calls, result, row } = await consumeAgainst(
+      "third-pass-",
+      true,
+      refusedWith(code),
+      showOk(),
+    );
+    assert.equal(result.ok, true, result.reason);
+    assert.deepEqual(calls, ["with-body", "plain"]);
+    assert.equal(row.verdict, "AUTHENTIC");
+    assert.deepEqual(row.mismatch_keys, []);
+    assert.deepEqual(row.evidence, { label_check: "unreadable" });
+  });
+}
+
+test("(HYK-528 3R 입구) runtime_error + 배달은 있는데 pane 이 다름 · 표지 켜짐 = UNAUTHENTIC · assignee_pane_key", async () => {
+  const { calls, result, row } = await consumeAgainst(
+    "third-pane-",
+    true,
+    refusedWith("runtime_error"),
+    showOk({
+      assignee_pane_key:
+        "99999999-9999-9999-9999-999999999999:88888888-8888-8888-8888-888888888888",
+    }),
+  );
+  assert.deepEqual(calls, ["with-body", "plain"]);
+  assert.equal(result.ok, false);
+  assert.equal(result.state, "DISPATCH_RECORD_UNAUTHENTIC");
+  assert.equal(row.verdict, "DISPATCH_RECORD_UNAUTHENTIC");
+  assert.deepEqual(row.mismatch_keys, ["assignee_pane_key"]);
+});
+
+test("(HYK-528 2R 입구) 죽은 Orca · 표지 켜짐 = LOOKUP_FAILED · 조회 1번 · 거부 글에 label_check 없음", async () => {
+  const { calls, result, row } = await consumeAgainst(
+    "dead-orca-",
+    true,
+    refusedWith("runtime_unavailable"),
+    showOk(),
+  );
+  assert.deepEqual(calls, ["with-body"]);
+  assert.equal(result.state, "DISPATCH_AUTH_LOOKUP_FAILED");
+  assert.ok(
+    result.reason.includes('근거 {"lookup_failure":"not_ok"} --'),
+    result.reason,
+  );
+  assert.deepEqual(row.evidence, { lookup_failure: "not_ok" });
 });

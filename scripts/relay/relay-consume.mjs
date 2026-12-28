@@ -24,7 +24,8 @@
 //
 // 조회 대기 상한 = 값 하나: relay-handshake.mjs 의 AUTH_SHADOW_DEFAULT_TIMEOUT_MS
 // (10초). 실 조회의 spawn 시한에도 같은 값을 건다(어댑터의 별도 기본값을 쓰지
-// 않는다). 소비 1건이 조회에 동기로 최대 이만큼 기다린다.
+// 않는다). 판정의 시한은 이 값 그대로이고, 조회가 두 번이 되는 때의 동기 대기
+// 자체는 이보다 길 수 있다(spawn 마다 시한이 따로 걸린다).
 //
 // HYK-390-auth-enforce-1 (판정 #20261201-0540a 2): 이 입구는 «진위 차단 표지»의 읽기
 // I/O 도 맡는다(⑶). 표지 `receipt-auth-enforce.json` 은 소비가 받은 배달 원장과 같은
@@ -52,10 +53,18 @@
 // ⛔등호형(`--x=path`) · 값 빠짐 · 상대 경로 · 알 수 없는 인자 · 중복 인자는 «조용히 무시하지
 // 않고» 사용법 오류로 끝낸다(소비 0 · 종료 코드 1 -- 관제실 relay-watch 가 등호형 인자를
 // 조용히 무시해 세 번 사고 난 전례).
+//
+// HYK-528: 영수증 진위 그림자 줄에는 Orca 본문 첫 낱말과 라운드 라벨의 대조 값
+// (`label_check` = same · different · unreadable)이 남고, 기록만 한다. ⑶ 은 따로 된 설정
+// `receipt-label-enforce.json`(같은 신뢰 원장 폴더 · 같은 켜짐 조건 · 기본 없음 = 꺼짐)의
+// 판정도 결선한다. 코어는 위 표지와 이 설정이 «둘 다» 켜졌을 때만 different 를
+// DISPATCH_TASK_LABEL_MISMATCH 로 거부한다. ⛔이 입구는 이 설정 파일을 만들거나 지우지
+// 않는다(켜기 = 한용 명시 예 뒤).
 import { existsSync, readFileSync } from "node:fs";
 import { isAbsolute } from "node:path";
 import {
   AUTH_SHADOW_DEFAULT_TIMEOUT_MS,
+  RECEIPT_LABEL_ENFORCE_FLAG_FILENAME,
   configureAuthShadowDefaults,
   configureReceiptAuthEnforceDefaults,
   configureRejectStreakStoppedKeyDefaults,
@@ -94,14 +103,17 @@ export function wireReceiptAuthEnforce({
   readFn = readFileSync,
   trustedLedgerPath,
 } = {}) {
+  const judge = (path, flagFilename) =>
+    judgeReceiptAuthEnforceFlag({
+      trustedLedgerPath: path,
+      existsFn,
+      readFn,
+      flagFilename,
+    });
   return configureReceiptAuthEnforceDefaults({
     trustedLedgerPath,
-    judgeFlag: (path) =>
-      judgeReceiptAuthEnforceFlag({
-        trustedLedgerPath: path,
-        existsFn,
-        readFn,
-      }),
+    judgeFlag: (path) => judge(path),
+    judgeLabelFlag: (path) => judge(path, RECEIPT_LABEL_ENFORCE_FLAG_FILENAME),
   });
 }
 
