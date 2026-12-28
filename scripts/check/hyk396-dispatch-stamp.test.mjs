@@ -14,7 +14,14 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync } from "node:fs";
+import {
+  mkdtempSync,
+  mkdirSync,
+  writeFileSync,
+  rmSync,
+  readFileSync,
+  readdirSync,
+} from "node:fs";
 import { join, dirname } from "node:path";
 import { tmpdir } from "node:os";
 import { fileURLToPath } from "node:url";
@@ -1075,3 +1082,377 @@ test("(o) ★★모양 손상 — 각인 값 뒤 개행 삽입(헤더 파싱 실
     assert.match(r.stderr, /손상/);
   });
 });
+
+// ---------------------------------------------------------------------------
+// HYK-435: 영수증이 남은 뒤 실패하고 같은 지시 파일로 다시 배달하는 길.
+// 진짜 게이트 -> 진짜 영수증 CLI -> finalize-done -> relay-handshake(소비,
+// 진위 조회 미결선)를 임시 폴더에서만 돌린다.
+// ---------------------------------------------------------------------------
+const RECEIPT_CLI = join(HERE, "..", "relay", "dispatch-receipt-cli.mjs");
+const FINALIZE_CLI = join(HERE, "..", "relay", "finalize-done.mjs");
+const HANDSHAKE_CLI = join(HERE, "relay-handshake.mjs");
+const ADMISSION_CLI = join(HERE, "..", "supervisor", "admission-cli.mjs");
+const CAP_PATH = join(HERE, "..", "supervisor", "concurrency-cap.json");
+const PANE_KEY =
+  "11111111-1111-1111-1111-111111111111:22222222-2222-2222-2222-222222222222";
+const REDELIVER_LABEL = "HYK-9620-redeliver-1";
+const REDELIVER_NEXT = "HYK-9620-redeliver-next";
+const FIXED_DROPPED_AT_LINE = "dropped_at: 2026-12-01 09:00 KST\n";
+
+function isolatedEnv(dir) {
+  const env = {};
+  for (const [name, value] of Object.entries(process.env)) {
+    if (
+      !/^(HARNESS|ADMISSION|DISPATCH|RECEIPT|RETIRE|REJECT|ORCA|NODE_TEST)/i.test(
+        name,
+      )
+    ) {
+      env[name] = value;
+    }
+  }
+  env.HARNESS_STATUS_PATH = join(dir, "STATUS.md");
+  env.ADMISSION_LEDGER_PATH = join(dir, "admission-ledger.json");
+  env.ADMISSION_LOCK_PATH = join(dir, "admission-ledger.lock");
+  return env;
+}
+
+function runIsolated(dir, args, input = "") {
+  const r = spawnSync(process.execPath, args, {
+    cwd: dir,
+    encoding: "utf8",
+    input,
+    env: isolatedEnv(dir),
+  });
+  return {
+    status: r.status,
+    stdout: r.stdout ?? "",
+    stderr: r.stderr ?? "",
+  };
+}
+
+function withRedeliveryDir(fn) {
+  withFixtureDir((dir) => {
+    writeLedger(join(dir, "reject-streak.json"), {
+      schema_version: 1,
+      issues: {},
+    });
+    writeFileSync(
+      join(dir, "dispatch-receipt-path.txt"),
+      join(dir, "dispatch-receipts.jsonl"),
+    );
+    // 첫 배달(결과 파일 없음)은 읽을 수 있는 장부가 있어야 통과한다.
+    writeFileSync(join(dir, "dispatch-receipts.jsonl"), "");
+    writeFileSync(
+      join(dir, "admission-ledger.json"),
+      JSON.stringify({
+        schema_version: "admission-ledger/v1",
+        epoch: "2026-12-01T00:00:00.000Z",
+        reservations: {},
+      }),
+    );
+    fn(dir);
+  });
+}
+
+function dropTask(dir, taskId, droppedAtLine = FIXED_DROPPED_AT_LINE) {
+  writeFileSync(
+    join(dir, "coder-task.md"),
+    `task_id: ${taskId}\n${droppedAtLine}${ONE_B_BLOCK}`,
+    "utf8",
+  );
+}
+
+function gate(dir, { withReceiptPath = true } = {}) {
+  return runIsolated(dir, [
+    SCRIPT_PATH,
+    join(dir, "coder-task.md"),
+    "--ledger",
+    join(dir, "reject-streak.json"),
+    "--admission-ledger-path",
+    join(dir, "admission-ledger.json"),
+    ...(withReceiptPath
+      ? ["--dispatch-receipt-path", join(dir, "dispatch-receipts.jsonl")]
+      : []),
+  ]);
+}
+
+// 배달기 순서의 게이트 다음 칸. 자리가 ACTIVE 여야 결과 없는 재배달이 통과한다.
+function admit(dir) {
+  const r = runIsolated(dir, [
+    ADMISSION_CLI,
+    "admit",
+    "--ledger",
+    join(dir, "admission-ledger.json"),
+    "--lock",
+    join(dir, "admission-ledger.lock"),
+    "--reservation-id",
+    REDELIVER_LABEL,
+    "--cap-path",
+    CAP_PATH,
+    "--cap-override-path",
+    join(dir, "concurrency-cap-override.json"),
+    "--inbox-dir",
+    join(dir, "inbox"),
+    "--cap-override-root",
+    dir,
+    "--role",
+    "CODER",
+    "--seat-key",
+    PANE_KEY,
+  ]);
+  assert.equal(r.status, 0, `admit: ${r.stdout}${r.stderr}`);
+}
+
+function allowGate(dir, options) {
+  const r = gate(dir, options);
+  assert.equal(r.status, 0, `gate: ${r.stdout}${r.stderr}`);
+}
+
+// 배달 답의 모양 = `orca orchestration dispatch --json` 응답(result.dispatch).
+function receipt(
+  dir,
+  dispatchId,
+  { role = "CODER", label = REDELIVER_LABEL, stamp = true } = {},
+) {
+  const at = new Date().toISOString().slice(0, 19).replace("T", " ");
+  const answer = JSON.stringify({
+    id: "rpc-1",
+    ok: true,
+    result: {
+      dispatch: {
+        id: dispatchId,
+        task_id: `task_${dispatchId}`,
+        assignee_handle: "term_test",
+        assignee_pane_key: PANE_KEY,
+        status: "dispatched",
+        dispatched_at: at,
+        created_at: at,
+      },
+      injected: true,
+    },
+    _meta: { runtimeId: "runtime-1" },
+  });
+  const r = runIsolated(
+    dir,
+    [
+      RECEIPT_CLI,
+      "--role",
+      role,
+      "--task-label",
+      label,
+      "--receipt-path",
+      join(dir, "dispatch-receipts.jsonl"),
+      ...(stamp ? ["--harness-dir", dir] : []),
+    ],
+    answer,
+  );
+  assert.equal(r.status, 0, `receipt: ${r.stdout}${r.stderr}`);
+  return r;
+}
+
+function deliver(dir, dispatchId) {
+  allowGate(dir);
+  admit(dir);
+  return receipt(dir, dispatchId);
+}
+
+// workerDispatchId = 결과를 쓴 워커가 받은 배달. G1 대조는 최신 장부 줄과
+// 한다 -- receipt() 의 task_id 는 배달마다 다르다.
+function finishAndConsume(dir, workerDispatchId) {
+  writeFileSync(
+    join(dir, "coder.md"),
+    `dispatch_verified: yes\ntask_id_from_dispatch: task_${workerDispatchId}\npane_match: ${PANE_KEY} == ${PANE_KEY} ? 일치\n\ntask_id: ${REDELIVER_LABEL}\n\n결과 본문.\n`,
+    "utf8",
+  );
+  // 완료 시각은 초 단위 -- 영수증 기록 시각보다 뒤의 «초» 가 되게 기다린다.
+  Atomics.wait(
+    new Int32Array(new SharedArrayBuffer(4)),
+    0,
+    0,
+    1050 - (Date.now() % 1000),
+  );
+  const done = runIsolated(dir, [FINALIZE_CLI, "CODER", dir]);
+  assert.equal(done.status, 0, `finalize-done: ${done.stdout}${done.stderr}`);
+  const consumed = runIsolated(dir, [HANDSHAKE_CLI, "CODER", dir]);
+  assert.equal(consumed.status, 0, `consume: ${consumed.stderr}`);
+}
+
+function taskCopies(dir) {
+  return readdirSync(join(dir, "rounds"))
+    .filter((name) => /^coder-task-r\d+\.md$/i.test(name))
+    .sort((a, b) => a.localeCompare(b, "en", { numeric: true }))
+    .map((name) => {
+      const head = readFileSync(join(dir, "rounds", name), "utf8").split(
+        "\n",
+      )[0];
+      return /dispatch_id=(.*?) -->/.exec(head)?.[1];
+    });
+}
+
+function nextDelivery(dir) {
+  dropTask(dir, REDELIVER_NEXT);
+  return gate(dir);
+}
+
+// master 895291d: 둘째 각인이 거절되고 사본이 한 벌이라 다음 라벨이 거부됐다.
+test("(p) HYK-435 같은 지시 파일 두 번 배달 -> 사본 두 벌에 D1·D2, 소비 뒤에도 두 벌, 다음 라벨 게이트 통과", () => {
+  withRedeliveryDir((dir) => {
+    dropTask(dir, REDELIVER_LABEL);
+    deliver(dir, "ctx_redeliver_d1");
+    const second = deliver(dir, "ctx_redeliver_d2");
+    assert.match(second.stdout, /stamp=OK/);
+    finishAndConsume(dir, "ctx_redeliver_d2");
+    assert.deepEqual(taskCopies(dir), ["ctx_redeliver_d1", "ctx_redeliver_d2"]);
+    const next = nextDelivery(dir);
+    assert.equal(next.status, 0, next.stderr);
+  });
+});
+
+const UNRECORDED_STAMPS = [
+  ["장부에 없는 번호", () => "ctx_redeliver_forged"],
+  [
+    "다른 라벨의 번호",
+    (dir) => {
+      receipt(dir, "ctx_redeliver_other_label", {
+        label: "HYK-9620-other-1",
+        stamp: false,
+      });
+      return "ctx_redeliver_other_label";
+    },
+  ],
+  [
+    "다른 역할의 번호",
+    (dir) => {
+      receipt(dir, "ctx_redeliver_other_role", {
+        role: "REVIEW",
+        stamp: false,
+      });
+      return "ctx_redeliver_other_role";
+    },
+  ],
+  ["깨진 각인(빈 값)", () => ""],
+];
+
+for (const [name, tamperedId] of UNRECORDED_STAMPS) {
+  test(`(q) HYK-435 r1 각인이 ${name} -> 재배달에도 새 사본 0, 다음 배달 거부`, () => {
+    withRedeliveryDir((dir) => {
+      dropTask(dir, REDELIVER_LABEL);
+      deliver(dir, "ctx_redeliver_d1");
+      const first = join(dir, "rounds", "coder-task-r1.md");
+      writeFileSync(
+        first,
+        readFileSync(first, "utf8").replace(
+          "dispatch_id=ctx_redeliver_d1 -->",
+          `dispatch_id=${tamperedId(dir)} -->`,
+        ),
+        "utf8",
+      );
+      const second = deliver(dir, "ctx_redeliver_d2");
+      assert.match(second.stdout, /stamp=FAILED/);
+      assert.equal(taskCopies(dir).length, 1);
+      finishAndConsume(dir, "ctx_redeliver_d2");
+      const next = nextDelivery(dir);
+      assert.notEqual(next.status, 0, next.stdout);
+      assert.match(next.stderr, /위조 또는 다른 배달의 사본|손상됨/);
+    });
+  });
+}
+
+test("(r) HYK-435 재배달이 영수증 전에 두 번 실패 -> 사본은 두 벌에서 멈추고, 첫 워커가 끝내면 다음 라벨 통과", () => {
+  withRedeliveryDir((dir) => {
+    dropTask(dir, REDELIVER_LABEL);
+    deliver(dir, "ctx_redeliver_d1");
+    allowGate(dir);
+    assert.deepEqual(taskCopies(dir), ["ctx_redeliver_d1", "unknown"]);
+    allowGate(dir);
+    assert.deepEqual(taskCopies(dir), ["ctx_redeliver_d1", "unknown"]);
+    finishAndConsume(dir, "ctx_redeliver_d1");
+    assert.equal(taskCopies(dir).length, 2);
+    const next = nextDelivery(dir);
+    assert.equal(next.status, 0, next.stderr);
+  });
+});
+
+// master 895291d: 여기서 다음 배달이 «통과» 였다(둘째 각인이 거절돼 r1 의 D1 만
+// 남았다). 지시 파일을 다시 써 재배달한 것과 같은 답으로 닫힌다.
+test("(s) HYK-435 소비가 끝난 라벨을 같은 파일로 또 배달하고 결과가 없음 -> 다음 배달 거부", () => {
+  withRedeliveryDir((dir) => {
+    dropTask(dir, REDELIVER_LABEL);
+    deliver(dir, "ctx_redeliver_d1");
+    finishAndConsume(dir, "ctx_redeliver_d1");
+    deliver(dir, "ctx_redeliver_d2");
+    assert.deepEqual(taskCopies(dir), ["ctx_redeliver_d1", "ctx_redeliver_d2"]);
+    const next = nextDelivery(dir);
+    assert.notEqual(next.status, 0, next.stdout);
+    assert.match(next.stderr, /위조 또는 다른 배달의 사본/);
+  });
+});
+
+test("(t) HYK-435 게이트에 배달 장부 경로가 없으면 새 사본 0, 경로가 있으면 한 벌", () => {
+  withRedeliveryDir((dir) => {
+    dropTask(dir, REDELIVER_LABEL);
+    deliver(dir, "ctx_redeliver_d1");
+    // 장부 경로 없이도 게이트가 통과하는 모양: 영수증 제도 이전의 직전 결과.
+    writeArchivedTaskCopy(dir, "coder", 9, {
+      taskId: "HYK-9620-before-receipts-1",
+      droppedAt: "2026-01-05 09:00:00 KST",
+    });
+    writeFileSync(
+      join(dir, "coder.md"),
+      "task_id: HYK-9620-before-receipts-1\n>>> DONE: CODER @ 2026-01-05 09:10:00 KST\n",
+      "utf8",
+    );
+    allowGate(dir, { withReceiptPath: false });
+    assert.equal(taskCopies(dir).length, 2);
+    allowGate(dir);
+    assert.equal(taskCopies(dir).length, 3);
+  });
+});
+
+function kstMinute(ms) {
+  const iso = new Date(ms + 9 * 60 * 60 * 1000).toISOString();
+  return `${iso.slice(0, 10)} ${iso.slice(11, 16)} KST`;
+}
+
+// 게이트가 낙하 시각을 «새로 찍는» 두 호출 자리. 찍힐 수 있는 분마다 각인된
+// 사본을 미리 깔아, 어느 분에 찍혀도 같은 내용이 정확히 하나 있게 한다.
+for (const [name, droppedAtLine, unstamp] of [
+  ["낙하 시각 줄 없음(삽입)", "", (t) => t.replace(/^dropped_at:.*\n/m, "")],
+  [
+    "빈 낙하 시각 줄(제자리 채움)",
+    "dropped_at:\n",
+    (t) => t.replace(/^dropped_at:.*$/m, "dropped_at:"),
+  ],
+]) {
+  test(`(u) HYK-435 ${name} 재배달이 같은 내용이 되면 새 사본 한 벌`, () => {
+    withRedeliveryDir((dir) => {
+      const taskPath = join(dir, "coder-task.md");
+      dropTask(dir, REDELIVER_LABEL, droppedAtLine);
+      deliver(dir, "ctx_redeliver_d1");
+      const stamped = readFileSync(taskPath, "utf8");
+      const variants = Array.from({ length: 10 }, (_, minute) =>
+        stamped.replace(
+          /^dropped_at:.*$/m,
+          `dropped_at: ${kstMinute(Date.now() + minute * 60_000)}`,
+        ),
+      ).filter((variant) => variant !== stamped);
+      variants.forEach((body, i) =>
+        writeFileSync(
+          join(dir, "rounds", `coder-task-r${i + 2}.md`),
+          `<!-- envelope-archive: role=coder kind=task dispatch_id=ctx_redeliver_d1 -->\n${body}`,
+          "utf8",
+        ),
+      );
+      const before = taskCopies(dir).length;
+      writeFileSync(taskPath, unstamp(stamped), "utf8");
+      allowGate(dir);
+      const redelivered = readFileSync(taskPath, "utf8");
+      assert.ok(
+        redelivered === stamped || variants.includes(redelivered),
+        "미리 깐 사본 가운데 하나와 같은 내용이어야 이 칸이 뜻을 가진다",
+      );
+      assert.equal(taskCopies(dir).length, before + 1);
+      assert.equal(taskCopies(dir).at(-1), "unknown");
+    });
+  });
+}

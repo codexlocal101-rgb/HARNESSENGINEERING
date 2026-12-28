@@ -872,3 +872,78 @@ test("Q4 대조: 원본(되돌리지 않은) 소스를 그대로 스테이징해
     });
   });
 });
+
+// ===========================================================================
+// HYK-435 옛 사고 배치 -- 같은 라벨 r2(각인) · r3(글자 unknown) · 다음 라벨
+// r4(글자 unknown) · 배달 1건 -> ALLOW.
+// ===========================================================================
+test("HYK-435 옛 사고 배치: 같은 라벨 r2 각인·r3 unknown, 다음 라벨 r4 unknown, 배달 1건 -> ALLOW", () => {
+  withFixtureDir((dir) => {
+    const role = "coder";
+    const taskId = "HYK-9700-open-axis-old-incident-1";
+    const nextId = "HYK-9700-open-axis-old-incident-next";
+    const genuineDroppedAt = "2026-08-30 19:13:00 KST";
+    const nextDroppedAt = "2026-08-30 20:00:00 KST";
+    const doneAt = "2026-08-30 19:15:10 KST";
+    const dispatchId = "ctx_hyk435_old_incident_d1";
+
+    writeArchivedTaskCopy(dir, role, 2, {
+      taskId,
+      droppedAt: genuineDroppedAt,
+      dispatchId,
+    });
+    writeArchivedTaskCopy(dir, role, 3, {
+      taskId,
+      droppedAt: "2026-08-30 19:45:00 KST",
+      dispatchId: "unknown",
+    });
+    writeArchivedTaskCopy(dir, role, 4, {
+      taskId: nextId,
+      droppedAt: nextDroppedAt,
+      dispatchId: "unknown",
+    });
+
+    const resultContent = `task_id: ${taskId}\nverdict: approved\n>>> DONE: ${role.toUpperCase()} @ ${doneAt}\n`;
+    writeFileSync(join(dir, `${role}.md`), resultContent, "utf8");
+
+    const dispatchReceiptPath = join(dir, "dispatch-receipts.jsonl");
+    writeDispatchReceiptsLog(dispatchReceiptPath, [
+      {
+        role: role.toUpperCase(),
+        harnessTaskLabel: taskId,
+        dispatchId,
+        recordedAt: "2026-08-30T10:00:00.000Z",
+      },
+    ]);
+
+    writeConsumptionReceipt(
+      dir,
+      role,
+      {
+        taskId,
+        role: role.toUpperCase(),
+        droppedAt: genuineDroppedAt,
+        resultFingerprint: computeFingerprint(resultContent),
+        doneAt,
+      },
+      BASE_EFFECTS,
+      1,
+    );
+
+    const taskPath = writeNextTaskFile(dir, role, {
+      taskId: nextId,
+      droppedAt: nextDroppedAt,
+    });
+    const ledgerPath = join(dir, "reject-streak.json");
+    writeLedger(ledgerPath, { schema_version: 1, issues: {} });
+
+    const r = runCli([
+      taskPath,
+      "--ledger",
+      ledgerPath,
+      "--dispatch-receipt-path",
+      dispatchReceiptPath,
+    ]);
+    assert.equal(r.status, 0, `stdout=${r.stdout} stderr=${r.stderr}`);
+  });
+});

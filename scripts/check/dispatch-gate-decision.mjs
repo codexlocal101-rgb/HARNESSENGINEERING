@@ -1250,14 +1250,22 @@ export function lookupDispatchId({
 // 정확히 하나뿐일 때만 켜지므로 그 구멍을 다시 열지 않는다(재드롭 =
 // 실배달 2건 이상 = 이 축 자체가 발동하지 않음).
 function countDistinctDispatchIdsForLabel(receiptPath, role, harnessTaskLabel) {
+  return (
+    collectDispatchIdsForLabel(receiptPath, role, harnessTaskLabel)?.size ?? 0
+  );
+}
+
+// (role, harnessTaskLabel) 로 배달 장부에 적힌 dispatch_id 전부. 경로·라벨이
+// 없거나 장부를 못 읽으면 undefined("모름" -- 빈 Set 과 구별).
+function collectDispatchIdsForLabel(receiptPath, role, harnessTaskLabel) {
   if (!isNonEmptyString(receiptPath) || !isNonEmptyString(harnessTaskLabel)) {
-    return 0;
+    return undefined;
   }
   let raw;
   try {
     raw = readFileSync(receiptPath, "utf8");
   } catch {
-    return 0;
+    return undefined;
   }
   const ids = new Set();
   for (const line of raw.split("\n")) {
@@ -1278,7 +1286,7 @@ function countDistinctDispatchIdsForLabel(receiptPath, role, harnessTaskLabel) {
       ids.add(rec.dispatch_id);
     }
   }
-  return ids.size;
+  return ids;
 }
 
 // HYK-244 2R-b3 결함1 수리: 게이트는 배달 "전"에 돈다 -- 이 시점에는
@@ -3888,14 +3896,24 @@ function guardAgainstLiveTaskPathStamp(taskPath, args) {
 // 동일. dropped_at: 줄이 아예 없는 파일(구조적 전제 미충족, 위 skip
 // 분기)은 이 함수도 건드리지 않는다 -- 그 부재는 이 라운드가 다루는
 // 실패 모드가 아니다(위 house style 그대로).
-function bestEffortSnapshotRoundTaskFile(taskPath, taskContent) {
+//
+// HYK-435: 같은 지시 파일을 다시 배달할 때, 같은 내용의 사본이 전부 이
+// 라벨의 장부 번호로 각인돼 있으면 사본을 한 벌 더 남긴다 -- 각인은 한
+// 번뿐이라 새 사본이 없으면 이번 배달 번호를 새길 자리가 없다.
+function bestEffortSnapshotRoundTaskFile(taskPath, taskContent, args) {
   const role = deriveRoleFromTaskPath(taskPath);
   if (!role) return;
   try {
+    const label = resolveHeaderTaskId(taskContent);
     const outcome = archiveRoundTaskFileIfNew({
       role,
       taskContent,
       harnessDir: dirname(taskPath),
+      recordedDispatchIds: collectDispatchIdsForLabel(
+        resolveDispatchReceiptPath(args, process.env),
+        role,
+        label.ok ? label.id : undefined,
+      ),
     });
     if (!outcome.ok) {
       console.error(
@@ -3917,7 +3935,7 @@ function bestEffortSnapshotRoundTaskFile(taskPath, taskContent) {
 // (HYK-479 §A) -- 그래서 빈 줄이 남은 채 REJECT 된 라운드는 바이트가 그대로다.
 // `match` 는 findEmptyDroppedAtLines 가 가린 텍스트에서 찾은 «유일한» 빈 줄이다
 // (호출부가 개수 1을 확인한다). 그 자리(index)를 원문에서 그대로 치환한다.
-function fillEmptyDroppedAtLine(taskPath, original, match) {
+function fillEmptyDroppedAtLine(taskPath, original, match, args) {
   const stampedForFill = stampDroppedAt({});
   if (!stampedForFill.ok) {
     console.error(
@@ -3933,7 +3951,7 @@ function fillEmptyDroppedAtLine(taskPath, original, match) {
   console.log(
     `dispatch-gate-decision: dropped_at was EMPTY -- machine-filled in place (HYK-209: an empty line is 'no value', not the next line's text) -- ${taskPath} -> 'dropped_at: ${stampedForFill.value}'`,
   );
-  bestEffortSnapshotRoundTaskFile(taskPath, filled);
+  bestEffortSnapshotRoundTaskFile(taskPath, filled, args);
 }
 
 function bestEffortStampDroppedAt(taskPath, args) {
@@ -3953,7 +3971,7 @@ function bestEffortStampDroppedAt(taskPath, args) {
         return;
       }
       if (emptyLineCount === 1) {
-        fillEmptyDroppedAtLine(taskPath, original, emptyLines[0]);
+        fillEmptyDroppedAtLine(taskPath, original, emptyLines[0], args);
         return;
       }
       // HYK-316-dropped-stamp-1: no existing dropped_at: line. Previously
@@ -4002,7 +4020,7 @@ function bestEffortStampDroppedAt(taskPath, args) {
       console.log(
         `dispatch-gate-decision: dropped_at MISSING -- machine-inserted right after 'task_id:' (HYK-316-dropped-stamp-1: hand-authored task file bypassed the machine stamp) -- ${taskPath} -> 'dropped_at: ${stampedForInsert.value}'`,
       );
-      bestEffortSnapshotRoundTaskFile(taskPath, inserted);
+      bestEffortSnapshotRoundTaskFile(taskPath, inserted, args);
       return;
     }
     // HYK-479-486 (write-once 수리): dropped_at: 줄이 «이미 있으면» 다시
@@ -4018,10 +4036,10 @@ function bestEffortStampDroppedAt(taskPath, args) {
       `dispatch-gate-decision: dropped_at already present -- write-once, leaving existing value untouched (HYK-479-486: 재게이트가 최초 낙하 시각을 덮어쓰지 않는다) -- ${taskPath}`,
     );
     // HYK-307-order-1 §1: 값은 안 바뀌었지만 이 내용이 "이 라운드의 최종
-    // 원문"이라는 사실은 그대로이므로, 여전히 스냅숏할 가치가 있다
-    // (idempotent -- archiveRoundTaskFileIfNew의 동일-내용 중복 방지,
-    // 위 header comment 참조).
-    bestEffortSnapshotRoundTaskFile(taskPath, original);
+    // 원문"이라는 사실은 그대로이므로, 여전히 스냅숏할 가치가 있다. 같은
+    // 내용의 사본이 있으면 보통 스킵되고, 앞선 배달 번호가 모두 새겨진
+    // 재배달일 때만 한 벌 더 남는다(HYK-435).
+    bestEffortSnapshotRoundTaskFile(taskPath, original, args);
   } catch (err) {
     console.error(
       `dispatch-gate-decision: dropped_at stamp best-effort failed (non-fatal to this CLI's own exit code): ${err.message}`,

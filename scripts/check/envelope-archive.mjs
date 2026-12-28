@@ -236,13 +236,14 @@ function stripArchiveHeader(fileText) {
   return fileText.replace(ARCHIVE_HEADER_LINE_RE, "");
 }
 
-// Scans `<harnessDir>/rounds/<role>-task-r*.md` (role match case-insensitive,
-// same convention as nextTaskArchiveFileName/findCaseInsensitiveCollision
-// above) for an existing archive whose body (header line stripped) is
-// byte-identical to `taskContent`. Never throws -- an unreadable archive
-// dir/file is treated as "no match found" (fail toward archiving, not
-// toward silently skipping a round that in fact isn't preserved yet).
-export function hasIdenticalArchivedTaskFile({
+// Returns the whole text (header included) of every
+// `<harnessDir>/rounds/<role>-task-r*.md` (role match case-insensitive, same
+// convention as nextTaskArchiveFileName/findCaseInsensitiveCollision above)
+// whose body (header line stripped) is byte-identical to `taskContent`. Never
+// throws -- an unreadable archive dir/file is treated as "no match found"
+// (fail toward archiving, not toward silently skipping a round that in fact
+// isn't preserved yet).
+function readIdenticalArchivedTaskFiles({
   role,
   taskContent,
   harnessDir,
@@ -254,32 +255,48 @@ export function hasIdenticalArchivedTaskFile({
   try {
     names = readdirFn(archiveDir);
   } catch {
-    return false;
+    return [];
   }
   const pattern = new RegExp(
     `^${escapeForRegex(role)}-task-r(\\d+)\\.md$`,
     "i",
   );
+  const identical = [];
   for (const name of names) {
     if (!pattern.test(name)) continue;
-    let body;
+    let content;
     try {
-      body = stripArchiveHeader(readFileFn(join(archiveDir, name), "utf8"));
+      content = readFileFn(join(archiveDir, name), "utf8");
     } catch {
       continue;
     }
-    if (body === taskContent) return true;
+    if (stripArchiveHeader(content) === taskContent) identical.push(content);
   }
-  return false;
+  return identical;
+}
+
+export function hasIdenticalArchivedTaskFile(args) {
+  return readIdenticalArchivedTaskFiles(args).length > 0;
+}
+
+// HYK-435: a stamp is one-shot, so a redelivery of the same text can only be
+// stamped on a new copy. One is due only when every identical copy already
+// carries an id the delivery ledger records for this role and label; an
+// unstamped, damaged or unrecorded stamp keeps the duplicate skipped.
+function allStampedWithRecordedIds(copies, recordedDispatchIds) {
+  if (recordedDispatchIds === undefined) return false;
+  return copies.every((content) => {
+    const stamp = classifyArchivedDispatchId(content);
+    return stamp.kind === "VALUE" && recordedDispatchIds.has(stamp.value);
+  });
 }
 
 // Thin wrapper around archiveRoundTaskFile: skips the write (ok:true,
 // skipped:true) when an archive with IDENTICAL content already exists for
-// this role, otherwise delegates unchanged. archiveRoundTaskFile itself is
-// untouched (⛔기존 계약 변경 금지) -- every existing caller/test of that
-// function keeps its exact current behavior; this is a new, additive entry
-// point for callers (the dispatch-gate delivery-time snapshot, §1) that
-// need "preserve this round's text, but don't duplicate it" semantics.
+// this role, otherwise delegates unchanged. The one exception is a caller
+// that passes `recordedDispatchIds` (the delivery-time gate): see
+// allStampedWithRecordedIds above. Without it (the consumption-time caller)
+// identical content is always skipped.
 export function archiveRoundTaskFileIfNew({
   role,
   taskContent,
@@ -290,18 +307,21 @@ export function archiveRoundTaskFileIfNew({
   writeFileFn = writeFileSync,
   existsFn = existsSync,
   readFileFn = readFileSync,
+  recordedDispatchIds,
 }) {
+  const copies =
+    typeof role === "string" && role !== "" && typeof taskContent === "string"
+      ? readIdenticalArchivedTaskFiles({
+          role,
+          taskContent,
+          harnessDir,
+          readdirFn,
+          readFileFn,
+        })
+      : [];
   if (
-    typeof role === "string" &&
-    role !== "" &&
-    typeof taskContent === "string" &&
-    hasIdenticalArchivedTaskFile({
-      role,
-      taskContent,
-      harnessDir,
-      readdirFn,
-      readFileFn,
-    })
+    copies.length > 0 &&
+    !allStampedWithRecordedIds(copies, recordedDispatchIds)
   ) {
     return {
       ok: true,
@@ -853,24 +873,21 @@ if (
 // is the second half: called once the real dispatch_id IS known (control
 // room, right after the dispatch response returns -- see the patch proposal
 // docs/control-room-patches/HYK-396-dispatch-id-stamp.md for exactly where),
-// it finds THIS round's own snapshot (the highest-numbered
-// `<role>-task-r<N>.md`, which is guaranteed to be the file
-// bestEffortSnapshotRoundTaskFile just wrote for this exact delivery,
-// because no other delivery for this role can occur between the gate call
-// and the dispatch response in the real single-threaded ps1 flow) and
-// rewrites its header's dispatch_id field in place -- the round-task
-// snapshot's BODY (the task instructions themselves) is never touched,
-// only the header line this module itself owns.
+// it takes the highest-numbered `<role>-task-r<N>.md` as THIS delivery's
+// snapshot and rewrites its header's dispatch_id field in place -- the
+// round-task snapshot's BODY (the task instructions themselves) is never
+// touched, only the header line this module itself owns. That file is not
+// necessarily one the gate just wrote: the gate keeps no new copy when the
+// same text is already preserved (see archiveRoundTaskFileIfNew), so the
+// target can be an earlier copy.
 //
 // One-shot: refuses (ok:false) to overwrite an already-real (non-"unknown")
 // stamp with a DIFFERENT value -- a second call for the same archive file
-// with a different dispatchId means either a retry raced with a new
-// delivery already claiming this label's next round slot, or a forged call;
-// either way, silently overwriting would erase the very binding this axis
-// exists to protect (fail loud instead, never fail silent). A call carrying
-// the SAME dispatchId as what's already stamped is a true no-op retry
-// (ok:true, skipped:true) -- idempotent, matching archiveRoundTaskFileIfNew's
-// house style.
+// with a different dispatchId means a redelivery that got no copy of its
+// own, a race with a new delivery, or a forged call; in every case silently
+// overwriting would erase the very binding this axis exists to protect (fail
+// loud instead, never fail silent). A call carrying the SAME dispatchId as
+// what's already stamped is a true no-op retry (ok:true, skipped:true).
 const ARCHIVE_TASK_FILE_NAME_RE_TEMPLATE = (role) =>
   new RegExp(`^${escapeForRegex(role)}-task-r(\\d+)\\.md$`, "i");
 
