@@ -27,6 +27,7 @@ import {
   archiveUnconsumedRoundEnvelope,
   nextArchiveFileName,
   archiveRoundTaskFile,
+  archiveRoundTaskFileIfNew,
   nextTaskArchiveFileName,
 } from "./envelope-archive.mjs";
 import { checkRelayHandshake } from "./relay-handshake.mjs";
@@ -482,8 +483,8 @@ test("archiveRoundEnvelope: role missing -> ok:false, never throws", () => {
 // ---------------------------------------------------------------------------
 // HYK-209-install-closure-3: archiveRoundEnvelopeIfNew / hasIdenticalArchived
 // RoundEnvelope -- the result-envelope axis's own IDENTICAL-content dedup,
-// mirroring archiveRoundTaskFileIfNew/hasIdenticalArchivedTaskFile's
-// contract one-to-one (envelope-archive.mjs 쪽 그 두 함수 바로 아래 정의).
+// mirroring archiveRoundTaskFileIfNew/hasIdenticalArchivedTaskFile
+// (envelope-archive.mjs 쪽 그 두 함수 바로 아래 정의).
 // ---------------------------------------------------------------------------
 
 test("archiveRoundEnvelopeIfNew: re-archiving IDENTICAL content for the same role is skipped (ok:true, skipped:true) -- no second file is written", () => {
@@ -865,3 +866,56 @@ test("wiring: review-gate.mjs commit-msg hook archives the APPROVED (winning, te
     assert.match(archived, /verdict: approved/);
   });
 });
+
+// ---------------------------------------------------------------------------
+// HYK-435: archiveRoundTaskFileIfNew 의 recordedDispatchIds 인자 시험.
+// ---------------------------------------------------------------------------
+const REDELIVERY_BODY = "task_id: HYK-435\n\n지시 본문.\n";
+const stampedHeader = (idField) =>
+  `<!-- envelope-archive: role=coder kind=task dropped_at=unknown${idField} -->\n`;
+const RECORDED = new Set(["ctx_a", "ctx_b"]);
+const A = " dispatch_id=ctx_a";
+
+for (const [name, idFields, recordedDispatchIds, kept] of [
+  ["인자 없음", [A], undefined, 0],
+  ["빈 Set", [A], new Set(), 0],
+  ["장부 번호 한 벌", [A], RECORDED, 1],
+  ["장부 번호 두 벌", [A, " dispatch_id=ctx_b"], RECORDED, 1],
+  ["미각인(unknown)", [" dispatch_id=unknown"], RECORDED, 0],
+  ["미각인(칸 없음)", [""], RECORDED, 0],
+  ["깨진 각인(빈 값)", [" dispatch_id="], RECORDED, 0],
+  ["깨진 각인(칸 중복)", [`${A}${A}`], RECORDED, 0],
+  ["장부에 없는 번호", [" dispatch_id=ctx_forged"], RECORDED, 0],
+  ["장부 번호 + 미각인", [A, " dispatch_id=unknown"], RECORDED, 0],
+  ["장부 번호 + 장부에 없는 번호", [A, " dispatch_id=ctx_forged"], RECORDED, 0],
+]) {
+  test(`archiveRoundTaskFileIfNew: 같은 내용 사본 ${name} -> 새 사본 ${kept}`, () => {
+    withFixtureDir("envelope-archive-redelivery-", (dir) => {
+      const rounds = join(dir, "rounds");
+      mkdirSync(rounds);
+      idFields.forEach((idField, i) =>
+        writeFileSync(
+          join(rounds, `coder-task-r${i + 1}.md`),
+          stampedHeader(idField) + REDELIVERY_BODY,
+          "utf8",
+        ),
+      );
+      const outcome = archiveRoundTaskFileIfNew({
+        role: "coder",
+        taskContent: REDELIVERY_BODY,
+        harnessDir: dir,
+        recordedDispatchIds,
+      });
+      assert.equal(outcome.ok, true);
+      assert.equal(outcome.skipped, kept === 0);
+      assert.equal(readdirSync(rounds).length, idFields.length + kept);
+      if (kept === 1) {
+        const added = `coder-task-r${idFields.length + 1}.md`;
+        assert.match(
+          readFileSync(join(rounds, added), "utf8"),
+          / dispatch_id=unknown -->\ntask_id: HYK-435/,
+        );
+      }
+    });
+  });
+}
