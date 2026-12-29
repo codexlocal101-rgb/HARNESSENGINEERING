@@ -13,7 +13,7 @@ const FIXED_NOW = Date.UTC(2026, 9, 6, 0, 0, 0);
 
 function withResult(content, fn) {
   const dir = mkdtempSync(join(tmpdir(), "finalize-done-visible-test-"));
-  const resultPath = join(dir, "CODER.md");
+  const resultPath = join(dir, "coder.md");
   writeFileSync(resultPath, content, "utf8");
   try {
     fn({ dir, resultPath });
@@ -60,7 +60,7 @@ test("unclosed fence above the end: refuses, names the fence line, restores byte
     const res = stamp(dir);
     assert.equal(res.ok, false);
     assert.equal(res.reasonCode, FINALIZE_DONE_REASON.STAMP_NOT_VISIBLE);
-    assert.match(res.reason, /unclosed fence opens at .*CODER\.md:2\b/);
+    assert.match(res.reason, /unclosed fence opens at .*coder\.md:2\b/);
     assert.equal(readFileSync(resultPath, "utf8"), original);
   });
 });
@@ -71,7 +71,7 @@ test("unclosed fence in a CRLF file: refuses and restores the CRLF bytes exactly
     const res = stamp(dir);
     assert.equal(res.ok, false);
     assert.equal(res.reasonCode, FINALIZE_DONE_REASON.STAMP_NOT_VISIBLE);
-    assert.match(res.reason, /CODER\.md:2\b/);
+    assert.match(res.reason, /coder\.md:2\b/);
     assert.equal(
       readFileSync(resultPath).equals(Buffer.from(original, "utf8")),
       true,
@@ -86,7 +86,7 @@ test("unclosed HTML comment above the end: refuses, names the comment line, rest
     const res = stamp(dir);
     assert.equal(res.ok, false);
     assert.equal(res.reasonCode, FINALIZE_DONE_REASON.STAMP_NOT_VISIBLE);
-    assert.match(res.reason, /unclosed comment opens at .*CODER\.md:2\b/);
+    assert.match(res.reason, /unclosed comment opens at .*coder\.md:2\b/);
     assert.equal(readFileSync(resultPath, "utf8"), original);
   });
 });
@@ -98,7 +98,7 @@ test("replace path: malformed stamp below an unclosed fence is not replaced, fil
     const res = stamp(dir);
     assert.equal(res.ok, false);
     assert.equal(res.reasonCode, FINALIZE_DONE_REASON.STAMP_NOT_VISIBLE);
-    assert.match(res.reason, /CODER\.md:2\b/);
+    assert.match(res.reason, /coder\.md:2\b/);
     assert.equal(readFileSync(resultPath, "utf8"), original);
     assert.equal(
       /superseded_done:/.test(readFileSync(resultPath, "utf8")),
