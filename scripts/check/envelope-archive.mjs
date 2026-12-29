@@ -228,8 +228,7 @@ export function archiveRoundTaskFile({
 // existing collision guard already refuses that), just a wasteful
 // duplicate that also shifts round numbering. This header-stripping
 // comparison lets a caller ask "is this exact content already preserved?"
-// before calling archiveRoundTaskFile, so a second call for an unchanged
-// round becomes a no-op instead of a second file.
+// before calling archiveRoundTaskFile.
 const ARCHIVE_HEADER_LINE_RE = /^<!-- envelope-archive:[^\n]*-->\n/;
 
 function stripArchiveHeader(fileText) {
@@ -289,11 +288,9 @@ function allStampedWithRecordedIds(copies, recordedDispatchIds) {
   });
 }
 
-// Thin wrapper around archiveRoundTaskFile: skips the write (ok:true,
-// skipped:true) when an archive with IDENTICAL content already exists for
-// this role, otherwise delegates unchanged. The delivery-time gate passes
-// `recordedDispatchIds` (see allStampedWithRecordedIds above); the
-// consumption-time caller does not.
+// Wrapper around archiveRoundTaskFile that decides whether to write a copy of
+// this text; the code below is the rule. The delivery-time gate passes
+// `recordedDispatchIds`; the consumption-time caller does not.
 export function archiveRoundTaskFileIfNew({
   role,
   taskContent,
@@ -415,9 +412,7 @@ export function archiveRoundEnvelope({
   }
 }
 
-// HYK-209-install-closure-3: archiveRoundEnvelope's TASK-file sibling
-// (hasIdenticalArchivedTaskFile above) already refuses to duplicate a
-// byte-identical snapshot; this function never got the same guard, so a
+// HYK-209-install-closure-3: without a guard, a
 // re-consumption of an unchanged result (e.g. the real incident this
 // closes -- first consumption fails after the envelope is already archived
 // (admission-completion exit 3), ORCH re-runs the same CLI against the

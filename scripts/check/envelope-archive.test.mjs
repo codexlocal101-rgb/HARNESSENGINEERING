@@ -483,8 +483,8 @@ test("archiveRoundEnvelope: role missing -> ok:false, never throws", () => {
 // ---------------------------------------------------------------------------
 // HYK-209-install-closure-3: archiveRoundEnvelopeIfNew / hasIdenticalArchived
 // RoundEnvelope -- the result-envelope axis's own IDENTICAL-content dedup,
-// mirroring archiveRoundTaskFileIfNew/hasIdenticalArchivedTaskFile's
-// contract one-to-one (envelope-archive.mjs 쪽 그 두 함수 바로 아래 정의).
+// mirroring archiveRoundTaskFileIfNew/hasIdenticalArchivedTaskFile
+// (envelope-archive.mjs 쪽 그 두 함수 바로 아래 정의).
 // ---------------------------------------------------------------------------
 
 test("archiveRoundEnvelopeIfNew: re-archiving IDENTICAL content for the same role is skipped (ok:true, skipped:true) -- no second file is written", () => {
