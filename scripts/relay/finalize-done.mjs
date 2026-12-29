@@ -468,7 +468,9 @@ export function finalizeDone({
     };
   }
 
-  const resultPath = join(harnessDir, `${role}.md`);
+  // Same lower-casing as the consumer: its recovery advice passes the role as
+  // typed ('CODER'), while the file on disk is always 'coder.md' (HYK-427).
+  const { resultPath } = resolveLiveRoundFilePaths(role, harnessDir);
   if (!existsSync(resultPath)) {
     return {
       ok: false,

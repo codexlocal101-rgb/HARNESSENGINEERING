@@ -3,6 +3,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { mkdtempSync, writeFileSync, rmSync, readFileSync } from "node:fs";
+import { mkdirSync, readdirSync } from "node:fs";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
 import { tmpdir } from "node:os";
@@ -771,6 +772,75 @@ test("HYK-426: active first observation + rewrite to a well-formed DONE with a L
       readFileSync(join(dir, "coder.md"), "utf8"),
       rewritten,
       "the suspicious post-observation rewrite must survive untouched -- no laundered replacement",
+    );
+  });
+});
+
+// HYK-427: the consumer's recovery advice passes the role as typed ('CODER')
+// while the result file is 'coder.md'. The arguments are read out of the
+// advice itself, so this cell follows the advice if its wording of them moves.
+test("HYK-427: the recovery command the consumer prints, run verbatim, stamps coder.md and the same round is then consumed", () => {
+  withDir((dir) => {
+    const harnessDir = join(dir, ".harness");
+    mkdirSync(harnessDir);
+    writeFileSync(
+      join(harnessDir, "coder-task.md"),
+      "task_id: HYK-1\ndropped_at: 2026-08-19 05:00 KST\n",
+      "utf8",
+    );
+    writeFileSync(
+      join(harnessDir, "coder.md"),
+      "task_id: HYK-1\n\nbody\n\n>>> DONE: CODER @ 2026-08-19 05:10:00 KST\n",
+      "utf8",
+    );
+
+    const before = runHandshakeCli(["CODER", harnessDir]);
+    assert.notEqual(before.exit, 0);
+    const advised = before.stderr.match(
+      /Recovery: node scripts\/relay\/finalize-done\.mjs ([^\r\n]+)/,
+    );
+    assert.ok(advised, before.stderr);
+
+    // Nothing is added to the advised arguments: the CLI finds cwd/.harness.
+    const finalize = runCli(advised[1].trim().split(/\s+/), { cwd: dir });
+    assert.equal(finalize.exit, 0, finalize.stderr);
+    assert.deepEqual(
+      readdirSync(harnessDir).filter((name) => /^coder\.md$/i.test(name)),
+      ["coder.md"],
+    );
+
+    const after = runHandshakeCli(["CODER", harnessDir]);
+    assert.equal(after.exit, 0, after.stderr);
+  });
+});
+
+// Compares the message text, so it catches an unfolded role on filesystems
+// that would still open 'CODER.md' as 'coder.md'.
+test("HYK-427: with no result file, a call as 'CODER' names the lower-case file in its refusal", () => {
+  withDir((dir) => {
+    const result = finalizeDone({ role: "CODER", harnessDir: dir });
+    assert.equal(result.reasonCode, FINALIZE_DONE_REASON.RESULT_FILE_NOT_FOUND);
+    assert.ok(result.reason.endsWith(join(dir, "coder.md")), result.reason);
+  });
+});
+
+test("HYK-427: a call as 'REVIEW' stamps review.md and the DONE line keeps the upper-case role", () => {
+  withDir((dir) => {
+    writeFileSync(
+      join(dir, "review.md"),
+      "task_id: HYK-1\nfor: HYK-1-coder-1\n\nbody\n",
+      "utf8",
+    );
+    const result = finalizeDone({
+      role: "REVIEW",
+      harnessDir: dir,
+      nowFn: () => Date.parse("2026-08-09T05:00:00Z"),
+    });
+    assert.equal(result.ok, true, result.reason);
+    assert.deepEqual(readdirSync(dir), ["review.md"]);
+    assert.match(
+      readFileSync(join(dir, "review.md"), "utf8"),
+      />>> DONE: REVIEW @ 2026-08-09 14:00:00 KST/,
     );
   });
 });
