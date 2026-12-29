@@ -1255,8 +1255,8 @@ function countDistinctDispatchIdsForLabel(receiptPath, role, harnessTaskLabel) {
   );
 }
 
-// (role, harnessTaskLabel) 로 배달 장부에 적힌 dispatch_id 전부. 경로·라벨이
-// 없거나 장부를 못 읽으면 undefined("모름" -- 빈 Set 과 구별).
+// (role, harnessTaskLabel) 의 dispatch_id 를 배달 장부에서 모은다. «모름»
+// (undefined)은 빈 Set 과 구별한다 -- 언제 그런지는 아래 코드.
 function collectDispatchIdsForLabel(receiptPath, role, harnessTaskLabel) {
   if (!isNonEmptyString(receiptPath) || !isNonEmptyString(harnessTaskLabel)) {
     return undefined;
@@ -3897,9 +3897,9 @@ function guardAgainstLiveTaskPathStamp(taskPath, args) {
 // 분기)은 이 함수도 건드리지 않는다 -- 그 부재는 이 라운드가 다루는
 // 실패 모드가 아니다(위 house style 그대로).
 //
-// HYK-435: 같은 지시 파일을 다시 배달할 때, 같은 내용의 사본이 전부 이
-// 라벨의 장부 번호로 각인돼 있으면 사본을 한 벌 더 남긴다 -- 각인은 한
-// 번뿐이라 새 사본이 없으면 이번 배달 번호를 새길 자리가 없다.
+// HYK-435: 아래 recordedDispatchIds 는 같은 지시 파일을 다시 배달할 때 이번
+// 배달 번호를 새길 사본을 마련하려는 것이다. 남길지는
+// archiveRoundTaskFileIfNew 를 보라.
 function bestEffortSnapshotRoundTaskFile(taskPath, taskContent, args) {
   const role = deriveRoleFromTaskPath(taskPath);
   if (!role) return;
@@ -4036,9 +4036,8 @@ function bestEffortStampDroppedAt(taskPath, args) {
       `dispatch-gate-decision: dropped_at already present -- write-once, leaving existing value untouched (HYK-479-486: 재게이트가 최초 낙하 시각을 덮어쓰지 않는다) -- ${taskPath}`,
     );
     // HYK-307-order-1 §1: 값은 안 바뀌었지만 이 내용이 "이 라운드의 최종
-    // 원문"이라는 사실은 그대로이므로, 여전히 스냅숏할 가치가 있다. 같은
-    // 내용의 사본이 있으면 보통 스킵되고, 앞선 배달 번호가 모두 새겨진
-    // 재배달일 때만 한 벌 더 남는다(HYK-435).
+    // 원문"이라는 사실은 그대로이므로, 여전히 스냅숏할 가치가 있다. 사본을
+    // 남길지는 archiveRoundTaskFileIfNew 가 정한다(HYK-435).
     bestEffortSnapshotRoundTaskFile(taskPath, original, args);
   } catch (err) {
     console.error(

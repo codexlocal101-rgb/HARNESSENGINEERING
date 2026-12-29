@@ -1140,7 +1140,6 @@ function withRedeliveryDir(fn) {
       join(dir, "dispatch-receipt-path.txt"),
       join(dir, "dispatch-receipts.jsonl"),
     );
-    // 빈 장부를 깐다. 파일이 없어도 첫 배달은 통과한다(거부 예 = 경로 미설정·폴더·통째 깨짐).
     writeFileSync(join(dir, "dispatch-receipts.jsonl"), "");
     writeFileSync(
       join(dir, "admission-ledger.json"),
@@ -1176,7 +1175,7 @@ function gate(dir, { withReceiptPath = true } = {}) {
   ]);
 }
 
-// 배달기 순서의 게이트 다음 칸. 자리가 ACTIVE 여야 결과 없는 재배달이 통과한다.
+// 배달기 순서의 게이트 다음 칸(입장).
 function admit(dir) {
   const r = runIsolated(dir, [
     ADMISSION_CLI,
@@ -1256,8 +1255,8 @@ function deliver(dir, dispatchId) {
   return receipt(dir, dispatchId);
 }
 
-// workerDispatchId = 결과를 쓴 워커가 받은 배달. G1 대조는 최신 장부 줄과
-// 한다 -- receipt() 의 task_id 는 배달마다 다르다.
+// workerDispatchId = 결과를 쓴 워커가 받은 배달. receipt() 의 task_id 는
+// 배달마다 다르다.
 function finishAndConsume(dir, workerDispatchId) {
   writeFileSync(
     join(dir, "coder.md"),
@@ -1374,9 +1373,8 @@ test("(r) HYK-435 재배달이 영수증 전에 두 번 실패 -> 사본은 두 
 });
 
 // master 895291d: 여기서 다음 배달이 «통과» 였다(둘째 각인이 거절돼 r1 의 D1 만
-// 남았다). 이제 거부한다(닫히는 쪽 · 푸는 길 = 새 워크트리, 또는 배달한 지시 글 그대로 둘째
-// 워커의 완료·중단 기록 소비). 지시 파일을 다시 써 영수증까지 재배달하면, 은퇴 기록 작성
-// 표지가 켜졌고 새 낙하 시각이 첫 완료 뒤일 때 다음 라벨이 통과하고 아니면 거부다.
+// 남았다). 거부를 받아들인다: 닫히는 쪽이고 푸는 길이 있다(예: 새 워크트리).
+// 지시 파일을 다시 쓴 재배달의 답은 다를 수 있다.
 test("(s) HYK-435 소비가 끝난 라벨을 같은 파일로 또 배달하고 결과가 없음 -> 다음 배달 거부", () => {
   withRedeliveryDir((dir) => {
     dropTask(dir, REDELIVER_LABEL);
@@ -1394,7 +1392,7 @@ test("(t) HYK-435 게이트에 배달 장부 경로가 없으면 새 사본 0, �
   withRedeliveryDir((dir) => {
     dropTask(dir, REDELIVER_LABEL);
     deliver(dir, "ctx_redeliver_d1");
-    // 장부 경로 없이도 게이트가 통과하는 모양: 영수증 제도 이전의 직전 결과.
+    // 장부 경로 없는 게이트용 픽스처: 영수증 제도 이전의 직전 결과.
     writeArchivedTaskCopy(dir, "coder", 9, {
       taskId: "HYK-9620-before-receipts-1",
       droppedAt: "2026-01-05 09:00:00 KST",
@@ -1416,8 +1414,8 @@ function kstMinute(ms) {
   return `${iso.slice(0, 10)} ${iso.slice(11, 16)} KST`;
 }
 
-// 게이트가 낙하 시각을 «새로 찍는» 두 호출 자리. 찍힐 수 있는 분마다 각인된
-// 사본을 미리 깔아, 어느 분에 찍혀도 같은 내용이 정확히 하나 있게 한다.
+// 게이트가 낙하 시각을 «새로 찍는» 두 호출 자리. 재배달이 이미 있는 사본과
+// 같은 내용이 되게, 각인된 사본을 미리 깐다.
 for (const [name, droppedAtLine, unstamp] of [
   ["낙하 시각 줄 없음(삽입)", "", (t) => t.replace(/^dropped_at:.*\n/m, "")],
   [

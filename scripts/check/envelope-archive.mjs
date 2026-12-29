@@ -236,7 +236,7 @@ function stripArchiveHeader(fileText) {
   return fileText.replace(ARCHIVE_HEADER_LINE_RE, "");
 }
 
-// Returns the whole text (header included) of every
+// Returns the whole text (header included) of the
 // `<harnessDir>/rounds/<role>-task-r*.md` (role match case-insensitive, same
 // convention as nextTaskArchiveFileName/findCaseInsensitiveCollision above)
 // whose body (header line stripped) is byte-identical to `taskContent`. Never
@@ -279,11 +279,8 @@ export function hasIdenticalArchivedTaskFile(args) {
   return readIdenticalArchivedTaskFiles(args).length > 0;
 }
 
-// HYK-435: a stamp is one-shot, so once every identical copy is stamped, that
-// text can take a redelivery's id only on a new copy.
-// One is due only when every identical copy already
-// carries an id the delivery ledger records for this role and label; an
-// unstamped, damaged or unrecorded stamp keeps the duplicate skipped.
+// HYK-435: a stamp is one-shot, so a redelivery may need a new copy to carry
+// its id. The code below is the rule.
 function allStampedWithRecordedIds(copies, recordedDispatchIds) {
   if (recordedDispatchIds === undefined) return false;
   return copies.every((content) => {
@@ -294,10 +291,9 @@ function allStampedWithRecordedIds(copies, recordedDispatchIds) {
 
 // Thin wrapper around archiveRoundTaskFile: skips the write (ok:true,
 // skipped:true) when an archive with IDENTICAL content already exists for
-// this role, otherwise delegates unchanged. The one exception is a caller
-// that passes `recordedDispatchIds` (the delivery-time gate): see
-// allStampedWithRecordedIds above. Without it (the consumption-time caller)
-// identical content is always skipped.
+// this role, otherwise delegates unchanged. The delivery-time gate passes
+// `recordedDispatchIds` (see allStampedWithRecordedIds above); the
+// consumption-time caller does not.
 export function archiveRoundTaskFileIfNew({
   role,
   taskContent,
@@ -878,17 +874,14 @@ if (
 // snapshot and rewrites its header's dispatch_id field in place -- the
 // round-task snapshot's BODY (the task instructions themselves) is never
 // touched, only the header line this module itself owns. That file is not
-// necessarily one the gate just wrote: when the same text is already preserved
-// the gate keeps no new copy unless it can read the delivery ledger and every
-// identical copy carries an id recorded there for this role and label (see
-// archiveRoundTaskFileIfNew), so the target can be an earlier copy.
+// necessarily one the gate just wrote (see archiveRoundTaskFileIfNew), so the
+// target can be an earlier copy.
 //
 // One-shot: refuses (ok:false) to overwrite an already-real (non-"unknown")
 // stamp with a DIFFERENT value -- a second call for the same archive file
-// with a different dispatchId means a redelivery that got no copy of its
-// own, a race with a new delivery, or a forged call; in every case silently
-// overwriting would erase the very binding this axis exists to protect (fail
-// loud instead, never fail silent). A call carrying the SAME dispatchId as
+// with a different dispatchId must not silently overwrite it: that would erase
+// the very binding this axis exists to protect (fail loud instead, never fail
+// silent). A call carrying the SAME dispatchId as
 // what's already stamped is a true no-op retry (ok:true, skipped:true).
 const ARCHIVE_TASK_FILE_NAME_RE_TEMPLATE = (role) =>
   new RegExp(`^${escapeForRegex(role)}-task-r(\\d+)\\.md$`, "i");

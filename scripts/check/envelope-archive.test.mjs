@@ -868,8 +868,7 @@ test("wiring: review-gate.mjs commit-msg hook archives the APPROVED (winning, te
 });
 
 // ---------------------------------------------------------------------------
-// HYK-435: archiveRoundTaskFileIfNew 의 recordedDispatchIds -- 같은 내용의
-// 사본이 «전부» 장부의 번호로 각인돼 있을 때만 한 벌 더 남긴다.
+// HYK-435: archiveRoundTaskFileIfNew 의 recordedDispatchIds 인자 시험.
 // ---------------------------------------------------------------------------
 const REDELIVERY_BODY = "task_id: HYK-435\n\n지시 본문.\n";
 const stampedHeader = (idField) =>
