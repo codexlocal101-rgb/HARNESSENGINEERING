@@ -1270,7 +1270,7 @@ function finishAndConsume(dir, workerDispatchId) {
     0,
     1050 - (Date.now() % 1000),
   );
-  const done = runIsolated(dir, [FINALIZE_CLI, "CODER", dir]);
+  const done = runIsolated(dir, [FINALIZE_CLI, "coder", dir]);
   assert.equal(done.status, 0, `finalize-done: ${done.stdout}${done.stderr}`);
   const consumed = runIsolated(dir, [HANDSHAKE_CLI, "CODER", dir]);
   assert.equal(consumed.status, 0, `consume: ${consumed.stderr}`);
