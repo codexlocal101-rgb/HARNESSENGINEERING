@@ -3,14 +3,17 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
   mkdtempSync,
+  mkdirSync,
   rmSync,
   readFileSync,
   readdirSync,
   writeFileSync,
 } from "node:fs";
-import { join } from "node:path";
+import { join, dirname } from "node:path";
 import { tmpdir } from "node:os";
 import { createHash } from "node:crypto";
+import { spawnSync } from "node:child_process";
+import { fileURLToPath } from "node:url";
 import {
   computeResultFingerprint,
   countVerdictLines,
@@ -499,5 +502,183 @@ test("§4-5 실제 연결 (부분 성공 방지 대조군): admissionReturned:fa
     });
     assert.equal(r.state, CONSUMPTION_RECEIPT_STATE.PARTIAL_SUCCESS);
     assert.equal(r.ok, false);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// HYK-529 -- 같은 영수증은 두 번 쓰지 않는다 · 하나라도 다르면 쓴다.
+// ---------------------------------------------------------------------------
+
+const BINDING = Object.freeze({
+  taskId: "HYK-529",
+  role: "CODER",
+  droppedAt: "2026-12-01 07:00 KST",
+  resultFingerprint: "fp-a",
+  dispatchId: "ctx_a",
+  doneAt: "2026-12-01 07:10:05 KST",
+});
+const EFFECTS = Object.freeze({
+  envelopeArchived: true,
+  taskArchived: true,
+  admissionReturned: true,
+});
+
+function put(dir, { binding = BINDING, ...rest } = {}) {
+  return writeConsumptionReceipt({
+    role: "coder",
+    harnessDir: dir,
+    binding,
+    effects: EFFECTS,
+    ...rest,
+  });
+}
+
+function receiptNames(dir) {
+  return readdirSync(join(dir, "receipts")).sort();
+}
+
+test("HYK-529: the same receipt twice -> one file, ok:true with the existing path, not a byte changed (caller is not compared)", () => {
+  withFixtureDir((dir) => {
+    const first = put(dir, { caller: { n: 1 } });
+    const bytes = readFileSync(first.path);
+    const second = put(dir, { caller: { n: 2 } });
+    assert.equal(second.ok, true);
+    assert.equal(second.path, first.path);
+    assert.match(
+      second.reason,
+      /already recorded, not written again -> .*coder-receipt-r1\.json$/,
+    );
+    assert.deepEqual(receiptNames(dir), ["coder-receipt-r1.json"]);
+    assert.deepEqual(readFileSync(first.path), bytes);
+  });
+});
+
+test("HYK-529: alternating lowercase and uppercase role for the same receipt -> still one file", () => {
+  withFixtureDir((dir) => {
+    for (const role of ["coder", "CODER", "coder", "CODER"]) {
+      assert.equal(put(dir, { role }).ok, true);
+    }
+    assert.deepEqual(receiptNames(dir), ["coder-receipt-r1.json"]);
+  });
+});
+
+test("HYK-529: changing exactly one binding field, one effect, or the verdict line count -> a new receipt", () => {
+  const changes = [
+    ...Object.keys(BINDING).map((field) => [
+      field,
+      { binding: { ...BINDING, [field]: `${BINDING[field]}x` } },
+    ]),
+    ["effect value", { effects: { ...EFFECTS, taskArchived: false } }],
+    ["effect added", { effects: { ...EFFECTS, ledgerRecorded: true } }],
+    ["verdictLineCount", { verdictLineCount: 1 }],
+  ];
+  for (const [name, change] of changes) {
+    withFixtureDir((dir) => {
+      put(dir);
+      const second = put(dir, change);
+      assert.equal(second.ok, true, name);
+      assert.deepEqual(
+        receiptNames(dir),
+        ["coder-receipt-r1.json", "coder-receipt-r2.json"],
+        name,
+      );
+    });
+  }
+});
+
+test("HYK-529: dispatchId absent on both sides is the same receipt; present on one side only is a different one", () => {
+  const without = { ...BINDING };
+  delete without.dispatchId;
+  const cases = [
+    [without, without, 1],
+    [without, BINDING, 2],
+    [BINDING, without, 2],
+  ];
+  for (const [first, second, expected] of cases) {
+    withFixtureDir((dir) => {
+      put(dir, { binding: first });
+      put(dir, { binding: second });
+      assert.equal(receiptNames(dir).length, expected);
+    });
+  }
+});
+
+test("HYK-529: an empty or missing binding field never counts as the same receipt, even when both sides match", () => {
+  for (const field of Object.keys(BINDING)) {
+    // dispatchId 만 «양쪽 다 없음» 이 같은 것이다 -- 빈 글자는 그것도 아니다.
+    const values = field === "dispatchId" ? [""] : ["", undefined];
+    for (const value of values) {
+      withFixtureDir((dir) => {
+        const binding = { ...BINDING, [field]: value };
+        put(dir, { binding });
+        put(dir, { binding });
+        assert.equal(receiptNames(dir).length, 2, `${field}=${value}`);
+      });
+    }
+  }
+});
+
+test("HYK-529: broken or unreadable receipt files are not counted as the same receipt and do not make the writer throw", () => {
+  withFixtureDir((dir) => {
+    const receipts = join(dir, "receipts");
+    mkdirSync(receipts);
+    writeFileSync(join(receipts, "coder-receipt-r1.json"), "{not json", "utf8");
+    writeFileSync(join(receipts, "coder-receipt-r2.json"), "null", "utf8");
+    mkdirSync(join(receipts, "coder-receipt-r3.json")); // 읽으면 던진다
+    const first = put(dir);
+    assert.equal(first.ok, true, first.reason);
+    assert.match(first.path, /coder-receipt-r4\.json$/);
+    const second = put(dir);
+    assert.equal(second.path, first.path);
+    assert.equal(receiptNames(dir).length, 4);
+  });
+});
+
+test("HYK-529: a folder that already holds two identical receipts gets no third one", () => {
+  withFixtureDir((dir) => {
+    const first = put(dir);
+    const second = join(dir, "receipts", "coder-receipt-r2.json");
+    writeFileSync(second, readFileSync(first.path));
+    const third = put(dir);
+    assert.equal(third.ok, true);
+    assert.ok([first.path, second].includes(third.path), third.path);
+    assert.equal(receiptNames(dir).length, 2);
+  });
+});
+
+test("HYK-529: an identical body under another role's name or another file pattern is not counted", () => {
+  withFixtureDir((dir) => {
+    const first = put(dir);
+    const body = readFileSync(first.path);
+    rmSync(first.path);
+    for (const name of [
+      "review-receipt-r1.json",
+      "coder-receipt-r1.json.bak",
+    ]) {
+      writeFileSync(join(dir, "receipts", name), body);
+    }
+    put(dir);
+    assert.ok(receiptNames(dir).includes("coder-receipt-r1.json"));
+  });
+});
+
+test("HYK-529 CLI: the second identical call exits 0 and says it did not write again", () => {
+  withFixtureDir((dir) => {
+    const writer = join(
+      dirname(fileURLToPath(import.meta.url)),
+      "consumption-receipt-writer.mjs",
+    );
+    const payload = JSON.stringify({
+      role: "coder",
+      binding: BINDING,
+      effects: EFFECTS,
+    });
+    const run = () =>
+      spawnSync("node", [writer, dir, payload], { encoding: "utf8" });
+    assert.equal(run().status, 0);
+    const second = run();
+    assert.equal(second.status, 0, second.stderr);
+    assert.match(second.stdout, /already recorded, not written again/);
+    assert.deepEqual(receiptNames(dir), ["coder-receipt-r1.json"]);
   });
 });

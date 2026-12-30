@@ -375,3 +375,121 @@ test("dispatchId 미전달: 넘어오지 않으면 binding에 그대로 없다 (
     rmSync(ledgerDir, { recursive: true, force: true });
   }
 });
+
+// ---------------------------------------------------------------------------
+// HYK-529: 실제 소비 길로 같은 라운드를 다시 소비해도 영수증은 한 벌이고,
+// 다른 라운드는 새 영수증을 받는다.
+// ---------------------------------------------------------------------------
+
+function withRound(fn) {
+  const harnessDir = tmpDir("hyk529-wire-harness-");
+  const ledgerDir = tmpDir("hyk529-wire-ledger-");
+  const ledger = join(ledgerDir, "l.json");
+  const lock = join(ledgerDir, "l.lock");
+  const admit = (id) =>
+    runAdmissionCli([
+      "admit",
+      "--ledger",
+      ledger,
+      "--lock",
+      lock,
+      "--reservation-id",
+      id,
+      "--cap",
+      "1",
+    ]);
+  const consume = (role) => {
+    const result = withEnv(
+      { ADMISSION_LEDGER_PATH: ledger, ADMISSION_LOCK_PATH: lock },
+      () =>
+        checkRelayHandshake({
+          role,
+          harnessDir,
+          now: Date.parse("2026-08-01T07:20:00+09:00"),
+        }),
+    );
+    assert.equal(result.ok, true, result.reason);
+  };
+  try {
+    initAndAdmit(ledger, lock, "HYK-529-WIRE-1");
+    writeFixture(harnessDir, "coder", ...FIRST_ROUND);
+    fn({ harnessDir, consume, admit });
+  } finally {
+    rmSync(harnessDir, { recursive: true, force: true });
+    rmSync(ledgerDir, { recursive: true, force: true });
+  }
+}
+
+const FIRST_ROUND = [
+  "HYK-529-WIRE-1",
+  "2026-08-01 07:00 KST",
+  "2026-08-01 07:10:05 KST",
+];
+
+test("HYK-529: the same finished round consumed twice -> one receipt, first bytes unchanged", () => {
+  withRound(({ harnessDir, consume }) => {
+    consume("coder");
+    const path = join(harnessDir, "receipts", "coder-receipt-r1.json");
+    const bytes = readFileSync(path);
+    consume("coder");
+    assert.deepEqual(receiptsIn(harnessDir), ["coder-receipt-r1.json"]);
+    assert.deepEqual(readFileSync(path), bytes);
+  });
+});
+
+test("HYK-529: the same finished round consumed with alternating role casing -> one receipt", () => {
+  withRound(({ harnessDir, consume }) => {
+    for (const role of ["coder", "CODER", "coder"]) consume(role);
+    assert.deepEqual(receiptsIn(harnessDir), ["coder-receipt-r1.json"]);
+  });
+});
+
+test("HYK-529: a redelivery, a different result, a different completion time or a different label each get their own receipt", () => {
+  const [taskId, droppedAt, doneAt] = FIRST_ROUND;
+  const rewrite = (harnessDir, round, body) => {
+    writeFixture(harnessDir, "coder", ...round);
+    if (body) {
+      const path = join(harnessDir, "coder.md");
+      const text = readFileSync(path, "utf8").replace(
+        "\n\n",
+        `\n\n${body}\n\n`,
+      );
+      writeFileSync(path, text, "utf8");
+    }
+  };
+  const cases = {
+    "new dropped_at only": (h) =>
+      rewrite(h, [taskId, "2026-08-01 07:05 KST", doneAt]),
+    "one more character in the result": (h) => rewrite(h, FIRST_ROUND, "."),
+    "completion time only": (h) =>
+      rewrite(h, [taskId, droppedAt, "2026-08-01 07:10:06 KST"]),
+    "different label": (h, admit) => {
+      admit("HYK-529-WIRE-2");
+      rewrite(h, ["HYK-529-WIRE-2", droppedAt, doneAt]);
+    },
+  };
+  for (const [name, change] of Object.entries(cases)) {
+    withRound(({ harnessDir, consume, admit }) => {
+      consume("coder");
+      change(harnessDir, admit);
+      consume("coder");
+      assert.deepEqual(
+        receiptsIn(harnessDir).sort(),
+        ["coder-receipt-r1.json", "coder-receipt-r2.json"],
+        name,
+      );
+    });
+  }
+});
+
+test("HYK-529: another role with the same label and times gets its own receipt", () => {
+  withRound(({ harnessDir, consume }) => {
+    consume("coder");
+    writeFixture(harnessDir, "verify", ...FIRST_ROUND);
+    consume("verify");
+    assert.deepEqual(receiptsIn(harnessDir).sort(), [
+      "coder-receipt-r1.json",
+      "verify-receipt-r1.json",
+    ]);
+  });
+});
