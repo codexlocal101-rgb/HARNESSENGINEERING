@@ -20,6 +20,8 @@ import {
   buildCutoverLedger,
   countActive,
   createEmptyLedger,
+  isWellFormedLedger,
+  ADMISSION_REASON,
 } from "./admission-ledger-core.mjs";
 import {
   withLedgerLock,
@@ -385,17 +387,43 @@ function cmdAdmit(args) {
   return EXIT.OK;
 }
 
+// parseArgs 는 «값 없음» · «두 번 씀»을 지워 버리므로 새 선택 인자는 원문 argv 를
+// 본다. `--name=값` 도 거부한다 -- 조용히 무시하면 까닭 없이 반납되고 되붙일 수 없다.
+function readOptionalFlag(argv, name) {
+  const flag = `--${name}`;
+  const hits = argv.filter((a) => a === flag || a.startsWith(`${flag}=`));
+  if (hits.length === 0) return { ok: true, value: undefined };
+  const value = argv[argv.indexOf(flag) + 1];
+  if (hits.length > 1 || hits[0] !== flag || !value) return { ok: false };
+  return { ok: true, value };
+}
+
+// completion_reason 은 배달 게이트 · 은퇴 축이 «회수 증거»로 읽는 칸이다. 손으로 쓰는
+// 값은 MANUAL_ 모양만 받아 기계 낱말과 겹치지 않게 한다.
+const MANUAL_REASON_SHAPE = /^MANUAL_[A-Z0-9_]{1,80}$/;
+
+const COMPLETE_USAGE =
+  "usage: complete --ledger <path> --lock <path> --reservation-id <id> [--reason MANUAL_<A-Z0-9_, 1-80>] (returning a BLOCKED round by hand closes its formal closure path -- see control-room relay-terminal-setup.md)";
+
 // complete -- called by the neutral consumer (relay-handshake.mjs's
 // checkRelayHandshake, coder-task §1 항 2), never by the worker itself.
-function cmdComplete(args) {
+function cmdComplete(args, argv) {
   const {
     ledger: ledgerPath,
     lock: lockPath,
     "reservation-id": reservationId,
   } = args;
   if (!ledgerPath || !lockPath || !reservationId) {
+    console.error(COMPLETE_USAGE);
+    return EXIT.USAGE;
+  }
+  const reason = readOptionalFlag(argv, "reason");
+  if (
+    !reason.ok ||
+    (reason.value !== undefined && !MANUAL_REASON_SHAPE.test(reason.value))
+  ) {
     console.error(
-      "usage: complete --ledger <path> --lock <path> --reservation-id <id>",
+      `complete: --reason takes exactly one value shaped MANUAL_<A-Z0-9_, 1-80>; machine reasons are refused\n${COMPLETE_USAGE}`,
     );
     return EXIT.USAGE;
   }
@@ -413,6 +441,7 @@ function cmdComplete(args) {
     const complete = completeReservation(readResult.ledger, {
       reservationId,
       now,
+      reason: reason.value,
     });
     if (!complete.ok) {
       return {
@@ -593,16 +622,48 @@ function cmdInitCutover(args) {
   return EXIT.OK;
 }
 
-function cmdStatus(args) {
+// 장부 값에 줄바꿈 · 제어 글자가 있어도 한 줄을 지킨다.
+function oneLine(value) {
+  if (value === undefined || value === null || value === "") return "-";
+  const text = typeof value === "string" ? value : JSON.stringify(value);
+  return text.replace(
+    /[\p{Cc}\p{Zl}\p{Zp}]/gu,
+    (c) => `\\u${c.charCodeAt(0).toString(16).padStart(4, "0")}`,
+  );
+}
+
+// 라벨 하나의 자리를 읽기만 한다. 없는 자리의 종료 값 BLOCKED(3)은 status 의 다른
+// 답(0 · 2 · 4)과 겹치지 않아 «장부를 못 읽음»과 섞이지 않는다.
+function printSeat(ledger, label) {
+  if (!isWellFormedLedger(ledger)) {
+    printStateUnavailable(ADMISSION_REASON.LEDGER_MALFORMED);
+    return EXIT.STATE_UNAVAILABLE;
+  }
+  if (!Object.hasOwn(ledger.reservations, label)) {
+    console.log(`CAP_SEAT_NOT_FOUND reservation=${oneLine(label)}`);
+    return EXIT.BLOCKED;
+  }
+  const e = ledger.reservations[label];
+  console.log(
+    `CAP_SEAT reservation=${oneLine(label)} status=${e.status} role=${oneLine(e.role)} admitted_at=${oneLine(e.admitted_at)} completed_at=${oneLine(e.completed_at)} reason=${oneLine(e.completion_reason)}`,
+  );
+  return EXIT.OK;
+}
+
+function cmdStatus(args, argv) {
   const { ledger: ledgerPath } = args;
-  if (!ledgerPath) {
-    console.error("usage: status --ledger <path>");
+  const seat = readOptionalFlag(argv, "reservation-id");
+  if (!ledgerPath || !seat.ok) {
+    console.error("usage: status --ledger <path> [--reservation-id <label>]");
     return EXIT.USAGE;
   }
   const readResult = readLedgerUnlocked(ledgerPath);
   if (!readResult.ok) {
     printStateUnavailable(readResult.reasonCode, readResult.detail);
     return EXIT.STATE_UNAVAILABLE;
+  }
+  if (seat.value !== undefined) {
+    return printSeat(readResult.ledger, seat.value);
   }
   console.log(
     `CAP_STATUS active=${countActive(readResult.ledger)} epoch=${readResult.ledger.epoch}`,
@@ -617,13 +678,13 @@ export function runAdmissionCli(argv) {
     case "admit":
       return cmdAdmit(args);
     case "complete":
-      return cmdComplete(args);
+      return cmdComplete(args, rest);
     case "sweep":
       return cmdSweep(args);
     case "init-cutover":
       return cmdInitCutover(args);
     case "status":
-      return cmdStatus(args);
+      return cmdStatus(args, rest);
     default:
       console.error(
         "usage: admission-cli.mjs <admit|complete|sweep|init-cutover|status> ...",
