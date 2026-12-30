@@ -38,10 +38,10 @@ import { ENGINE_PROFILE_LOAD_REASON } from "../check/engine-profile.mjs";
 // the real engine-profiles.json. ALLOWED_ADAPTER_DIR is never
 // test-steerable (fixed at the module's own on-disk location, by design),
 // so those cells load a fresh byte copy of the module (makeRegistryCopy)
-// and place the file in THAT copy's adapters folder, next to a small default
-// adapter and re-exports of the repo's modules. Nothing is written into this
-// worktree's scripts/: other test files list that tree and then read each
-// entry, and a file removed in between fails them with ENOENT.
+// and place the file in THAT copy's adapters folder, next to re-exports of the
+// repo's modules. Nothing is written into this worktree's scripts/: other test
+// files list that tree and then read each entry, and a file removed in between
+// fails them with ENOENT.
 
 const SYNTHETIC_ADAPTER_PREFIX = "hyk153c2-";
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -192,20 +192,13 @@ const COPY_DEFAULT_ENTRY = {
   adapterModule: "scripts/relay/adapters/orca-relay-adapter.mjs",
 };
 
-// The default adapter's name holds a small adapter that meets the contract,
-// and the other non-test modules of these folders are one-line re-exports of
-// the repo's own. So a registry that silently falls back to a default or a
-// neighbor has it to fall back to in the copy too. A healthy registry imports
-// none of the re-exports. Only file names are listed for them, contents are
-// not read: other tests add and remove files there.
+// The non-test modules of these folders, the default adapter's name included,
+// are one-line re-exports of the repo's own. So a registry that silently falls
+// back to a default or a neighbor has it to fall back to in the copy too. A
+// healthy registry imports only the default one, and only in the positive
+// control's process. Only file names are listed for them, contents are not
+// read: other tests add and remove files there.
 const NEIGHBOR_DIRS = ["check", "relay", "relay/adapters", "supervisor"];
-const COPY_DEFAULT_SOURCE = [
-  "export function createRelayAdapter() {",
-  `  const adapter = { ${REQUIRED_ADAPTER_PORTS.map((port) => `${port}() {}`).join(", ")} };`,
-  "  return { adapter, execFn() {} };",
-  "}",
-  "",
-].join("\n");
 
 // Copied from the working tree on every call, so a change to a copied file is
 // what gets tested.
@@ -216,18 +209,15 @@ function makeRegistryCopy() {
     fs.mkdtempSync(path.join(os.tmpdir(), "hyk153c2-registry-copy-")),
   );
   const adapterDir = path.join(root, "scripts", "relay", "adapters");
-  const defaultPath = path.join(root, COPY_DEFAULT_ENTRY.adapterModule);
   for (const dir of NEIGHBOR_DIRS) {
     fs.mkdirSync(path.join(root, "scripts", dir), { recursive: true });
     for (const name of fs.readdirSync(path.join(HERE, "..", dir))) {
       const target = path.join(root, "scripts", dir, name);
       if (!name.endsWith(".mjs") || name.endsWith(".test.mjs")) continue;
-      if (target === defaultPath) continue;
       const real = pathToFileURL(path.join(HERE, "..", dir, name)).href;
       fs.writeFileSync(target, `export * from ${JSON.stringify(real)};\n`);
     }
   }
-  fs.writeFileSync(defaultPath, COPY_DEFAULT_SOURCE);
   for (const rel of REGISTRY_COPY_FILES) {
     fs.copyFileSync(
       path.join(HERE, "..", rel),
@@ -247,9 +237,22 @@ function makeRegistryCopy() {
 }
 
 // Positive control: without a selectable default in the copy, a silent
-// fallback would fail too and the refusal cells would stay green.
-async function assertCopyDefaultSelectable(server) {
-  const result = await server.ask(COPY_DEFAULT_ENTRY.role);
+// fallback would fail too and the refusal cells would stay green. It has its
+// own config and process, so the first question a refusal cell's process gets
+// is about the broken adapter.
+async function assertCopyDefaultSelectable(copy) {
+  const configPath = writeMultiRoleTestConfig(copy.root, [COPY_DEFAULT_ENTRY]);
+  const server = startRegistryProbeServer(configPath, copy.registryPath);
+  // A child that stays alive without answering would be waited on forever.
+  const giveUp = setTimeout(() => server.close(), 60_000);
+  let result;
+  try {
+    await server.ready;
+    result = await server.ask(COPY_DEFAULT_ENTRY.role);
+  } finally {
+    clearTimeout(giveUp);
+    server.close();
+  }
   assert.equal(
     result.ok,
     true,
@@ -481,13 +484,12 @@ test("selectRelayAdapterForRole (env path, persistent probe server on a temporar
       engineName: "testengine",
       adapterModule: `scripts/relay/adapters/${linkName}`,
     },
-    COPY_DEFAULT_ENTRY,
   ]);
   const server = startRegistryProbeServer(configPath, copy.registryPath);
   let linkCreated = false;
   try {
     await server.ready;
-    await assertCopyDefaultSelectable(server);
+    await assertCopyDefaultSelectable(copy);
     try {
       fs.symlinkSync(outsideFile, linkPath, "file");
       linkCreated = true;
@@ -646,15 +648,12 @@ test("selectRelayAdapterForRole (env path, one real file at a time against a per
     engineName: engine,
     adapterModule: `scripts/relay/adapters/${SYNTHETIC_ADAPTER_PREFIX}${suffix}-relay-adapter.mjs`,
   }));
-  const configPath = writeMultiRoleTestConfig(dir, [
-    ...entries,
-    COPY_DEFAULT_ENTRY,
-  ]);
+  const configPath = writeMultiRoleTestConfig(dir, entries);
   const copy = makeRegistryCopy();
   const server = startRegistryProbeServer(configPath, copy.registryPath);
   try {
     await server.ready;
-    await assertCopyDefaultSelectable(server);
+    await assertCopyDefaultSelectable(copy);
     for (const c of CASES) {
       const fileName = `${SYNTHETIC_ADAPTER_PREFIX}${c.suffix}-relay-adapter.mjs`;
       const absPath = path.join(copy.adapterDir, fileName);
