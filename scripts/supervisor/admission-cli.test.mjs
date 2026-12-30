@@ -2091,3 +2091,563 @@ for (const [probe, targetName] of [
     }
   });
 }
+
+// ===========================================================================
+// HYK-440 · HYK-381 -- complete 의 선택 인자 `--reason MANUAL_…` 와 status 의
+// 선택 인자 `--reservation-id <라벨>`(읽기만). 장부 시각은 전부 리터럴로 심고,
+// complete 가 새로 찍는 completed_at 은 «찍힌 값을 그대로 되받아» 비교한다
+// (시계 값에 기대지 않는다).
+// ===========================================================================
+import { spawnSync } from "node:child_process";
+import {
+  completeReservation,
+  admitReservation,
+  createEmptyLedger as createEmptySeatLedger,
+} from "./admission-ledger-core.mjs";
+import { writeAbortRecord } from "../check/abort-record-writer.mjs";
+import { confirmRetirementBlockReason } from "../check/retirement-block-reason-shared.mjs";
+
+const SEAT_EPOCH = "2026-01-01T00:00:00.000Z";
+
+const seatEntry = (patch = {}) => ({
+  status: "ACTIVE",
+  role: "CODER",
+  seat_key: "tab:leaf",
+  admitted_at: "2026-01-02T03:04:05.000Z",
+  completed_at: null,
+  suspect_at: null,
+  flagged_unjudgeable_at: null,
+  source: "admission",
+  ...patch,
+});
+
+const seatLedgerText = (reservations) =>
+  JSON.stringify(
+    {
+      schema_version: "admission-ledger/v1",
+      epoch: SEAT_EPOCH,
+      reservations,
+    },
+    null,
+    2,
+  );
+
+function withSeatRoom(reservations, fn) {
+  const room = tmpPaths();
+  writeFileSync(room.ledger, seatLedgerText(reservations));
+  try {
+    return fn({
+      ...room,
+      bytes: () => readFileSync(room.ledger, "utf8"),
+      files: () => readdirSync(room.dir).sort(),
+    });
+  } finally {
+    rmSync(room.dir, { recursive: true, force: true });
+  }
+}
+
+function callCli(argv) {
+  const c = captureConsole();
+  let exit;
+  try {
+    exit = runAdmissionCli(argv);
+  } finally {
+    c.restore();
+  }
+  return { exit, lines: c.lines };
+}
+
+const completeArgs = (room, id, ...extra) => [
+  "complete",
+  "--ledger",
+  room.ledger,
+  "--lock",
+  room.lock,
+  "--reservation-id",
+  id,
+  ...extra,
+];
+
+const statusArgs = (room, ...extra) => [
+  "status",
+  "--ledger",
+  room.ledger,
+  ...extra,
+];
+
+// 반납 뒤 장부가 «before + status/completed_at(+까닭)» 과 바이트까지 같은가.
+function assertReturnedBytes(room, id, before, reason) {
+  const after = JSON.parse(room.bytes());
+  const stamped = after.reservations[id].completed_at;
+  assert.match(stamped, /^\d{4}-\d{2}-\d{2}T[\d:.]+Z$/);
+  const expected = JSON.parse(before);
+  expected.reservations[id] = {
+    ...expected.reservations[id],
+    status: "COMPLETED",
+    completed_at: stamped,
+    ...(reason === undefined ? {} : { completion_reason: reason }),
+  };
+  assert.equal(room.bytes(), JSON.stringify(expected, null, 2));
+}
+
+const ACCEPTED_REASONS = [
+  "MANUAL_A",
+  "MANUAL__",
+  "MANUAL_B12_CONSUMPTION_REFUSED_G1_REPLACED",
+  `MANUAL_${"9".repeat(80)}`,
+];
+
+for (const reason of ACCEPTED_REASONS) {
+  test(`HYK-440 complete --reason ${reason.length} chars (${reason.slice(0, 20)}): same answer line, completion_reason is written, nothing else moves`, () => {
+    withSeatRoom({ L: seatEntry(), M: seatEntry() }, (room) => {
+      const before = room.bytes();
+      const r = callCli(completeArgs(room, "L", "--reason", reason));
+      assert.equal(r.exit, 0);
+      assert.deepEqual(r.lines, ["CAP_COMPLETED reservation=L changed=true"]);
+      assertReturnedBytes(room, "L", before, reason);
+    });
+  });
+}
+
+test("HYK-440 complete without --reason: same answer line and the ledger bytes carry no completion_reason", () => {
+  withSeatRoom({ L: seatEntry() }, (room) => {
+    const before = room.bytes();
+    const r = callCli(completeArgs(room, "L"));
+    assert.equal(r.exit, 0);
+    assert.deepEqual(r.lines, ["CAP_COMPLETED reservation=L changed=true"]);
+    assertReturnedBytes(room, "L", before, undefined);
+  });
+});
+
+const REFUSED_REASON_ARGS = [
+  ["empty value", ["--reason", ""]],
+  ["no value (last token)", ["--reason"]],
+  ["given twice", ["--reason", "MANUAL_A", "--reason", "MANUAL_B"]],
+  ["given twice, same value", ["--reason", "MANUAL_A", "--reason", "MANUAL_A"]],
+  ["--reason=value form", ["--reason=MANUAL_A"]],
+  ["all lowercase", ["--reason", "manual_a"]],
+  ["lowercase tail", ["--reason", "MANUAL_a"]],
+  ["space inside", ["--reason", "MANUAL_A B"]],
+  ["leading space", ["--reason", " MANUAL_A"]],
+  ["trailing space", ["--reason", "MANUAL_A "]],
+  ["trailing newline", ["--reason", "MANUAL_A\n"]],
+  ["newline inside", ["--reason", "MANUAL_A\nMANUAL_B"]],
+  ["prefix only", ["--reason", "MANUAL_"]],
+  ["81 characters after the prefix", ["--reason", `MANUAL_${"A".repeat(81)}`]],
+  ["hyphen", ["--reason", "MANUAL_A-B"]],
+  ["no prefix", ["--reason", "OPERATOR_RETURN"]],
+  ["prefix not at the start", ["--reason", "X_MANUAL_A"]],
+  [
+    "machine word SUSPECT_TIMEOUT_RECOVERED",
+    ["--reason", "SUSPECT_TIMEOUT_RECOVERED"],
+  ],
+  ["machine word RETIREMENT_RELEASED", ["--reason", "RETIREMENT_RELEASED"]],
+  [
+    "machine word BLOCKED_TERMINATION_RELEASED",
+    ["--reason", "BLOCKED_TERMINATION_RELEASED"],
+  ],
+  ["machine word SUSPECT_TIMEOUT", ["--reason", "SUSPECT_TIMEOUT"]],
+];
+
+for (const [name, extra] of REFUSED_REASON_ARGS) {
+  test(`HYK-440 complete refuses --reason (${name}): usage exit 2, ledger bytes untouched, no lock file`, () => {
+    withSeatRoom({ L: seatEntry() }, (room) => {
+      const before = room.bytes();
+      const r = callCli(completeArgs(room, "L", ...extra));
+      assert.equal(r.exit, 2, r.lines.join("|"));
+      assert.equal(r.lines.length, 1);
+      assert.match(r.lines[0], /^complete: --reason takes exactly one value/);
+      assert.equal(room.bytes(), before);
+      assert.deepEqual(room.files(), ["ledger.json"]);
+    });
+  });
+}
+
+test("HYK-440 complete on an already COMPLETED seat: changed=false as before, an existing reason is never overwritten and a missing one is never added", () => {
+  const done = {
+    status: "COMPLETED",
+    completed_at: "2026-01-03T00:00:00.000Z",
+  };
+  withSeatRoom(
+    {
+      KEPT: seatEntry({
+        ...done,
+        completion_reason: "SUSPECT_TIMEOUT_RECOVERED",
+      }),
+      BARE: seatEntry(done),
+    },
+    (room) => {
+      const before = room.bytes();
+      for (const id of ["KEPT", "BARE"]) {
+        const r = callCli(completeArgs(room, id, "--reason", "MANUAL_LATE"));
+        assert.equal(r.exit, 0);
+        assert.deepEqual(r.lines, [
+          `CAP_COMPLETED reservation=${id} changed=false`,
+        ]);
+      }
+      assert.equal(room.bytes(), before);
+    },
+  );
+});
+
+test("HYK-440 complete --reason on an unknown label / a missing ledger answers exactly like the call without it", () => {
+  for (const reservations of [{}, { OTHER: seatEntry() }]) {
+    withSeatRoom(reservations, (room) => {
+      const before = room.bytes();
+      const plain = callCli(completeArgs(room, "nope"));
+      const withReason = callCli(
+        completeArgs(room, "nope", "--reason", "MANUAL_A"),
+      );
+      assert.equal(plain.exit, 4);
+      assert.deepEqual(withReason, plain);
+      assert.equal(room.bytes(), before);
+      rmSync(room.ledger);
+      const gone = callCli(completeArgs(room, "nope"));
+      assert.deepEqual(
+        callCli(completeArgs(room, "nope", "--reason", "MANUAL_A")),
+        gone,
+      );
+      assert.deepEqual(room.files(), []);
+    });
+  }
+});
+
+test("HYK-440 complete --reason under a lock that cannot be taken: same lock failure as without it, ledger and lock untouched", async () => {
+  const room = tmpPaths();
+  try {
+    writeFileSync(room.ledger, seatLedgerText({ L: seatEntry() }));
+    writeFileSync(room.lock, "no owner pid");
+    const before = readFileSync(room.ledger, "utf8");
+    const run = (extra) =>
+      runCli(completeArgs(room, "L", ...extra)).then(
+        () => assert.fail("must not get the lock"),
+        (err) => ({
+          code: err.code,
+          stdout: err.stdout,
+          stderr: err.stderr,
+        }),
+      );
+    const [plain, withReason] = await Promise.all([
+      run([]),
+      run(["--reason", "MANUAL_A"]),
+    ]);
+    assert.equal(plain.code, 4);
+    assert.match(plain.stdout, /reason=LOCK_PIDLESS_MANUAL_RELEASE_REQUIRED/);
+    assert.deepEqual(withReason, plain);
+    assert.equal(readFileSync(room.ledger, "utf8"), before);
+    assert.equal(readFileSync(room.lock, "utf8"), "no owner pid");
+  } finally {
+    rmSync(room.dir, { recursive: true, force: true });
+  }
+});
+
+const SEAT_ROWS = {
+  "HYK-1-coder-1": seatEntry(),
+  "HYK-2-review-1": seatEntry({
+    status: "COMPLETED",
+    role: null,
+    completed_at: "2026-01-03T00:00:00.000Z",
+    completion_reason: "MANUAL_B12_CONSUMPTION_REFUSED_G1_REPLACED",
+  }),
+  "HYK-3-coder-1": seatEntry({
+    status: "SUSPECT",
+    suspect_at: "2026-01-02T05:00:00.000Z",
+  }),
+};
+
+const SEAT_LINES = [
+  [
+    "HYK-1-coder-1",
+    "CAP_SEAT reservation=HYK-1-coder-1 status=ACTIVE role=CODER admitted_at=2026-01-02T03:04:05.000Z completed_at=- reason=-",
+  ],
+  [
+    "HYK-2-review-1",
+    "CAP_SEAT reservation=HYK-2-review-1 status=COMPLETED role=- admitted_at=2026-01-02T03:04:05.000Z completed_at=2026-01-03T00:00:00.000Z reason=MANUAL_B12_CONSUMPTION_REFUSED_G1_REPLACED",
+  ],
+  [
+    "HYK-3-coder-1",
+    "CAP_SEAT reservation=HYK-3-coder-1 status=SUSPECT role=CODER admitted_at=2026-01-02T03:04:05.000Z completed_at=- reason=-",
+  ],
+];
+
+for (const [label, line] of SEAT_LINES) {
+  test(`HYK-381 status --reservation-id ${label}: one line, exit 0, nothing created or changed`, () => {
+    withSeatRoom(SEAT_ROWS, (room) => {
+      const before = room.bytes();
+      const r = callCli(statusArgs(room, "--reservation-id", label));
+      assert.equal(r.exit, 0);
+      assert.deepEqual(r.lines, [line]);
+      assert.equal(room.bytes(), before);
+      assert.deepEqual(room.files(), ["ledger.json"]);
+    });
+  });
+}
+
+test("HYK-381 status --reservation-id of an unknown label (object prototype names included): one NOT_FOUND line, exit 3, nothing created", () => {
+  withSeatRoom(SEAT_ROWS, (room) => {
+    const before = room.bytes();
+    for (const label of ["nope", "constructor", "toString", "__proto__"]) {
+      const r = callCli(statusArgs(room, "--reservation-id", label));
+      assert.equal(r.exit, 3, label);
+      assert.deepEqual(r.lines, [`CAP_SEAT_NOT_FOUND reservation=${label}`]);
+    }
+    assert.equal(room.bytes(), before);
+    assert.deepEqual(room.files(), ["ledger.json"]);
+  });
+});
+
+test("HYK-381 status --reservation-id keeps one line when stored values or the label carry newlines and control characters", () => {
+  const label = "HYK-4\nCAP_SEAT forged";
+  withSeatRoom(
+    {
+      [label]: seatEntry({
+        role: "CO\r\nDER\t\u0000\u007f\u0085",
+        completion_reason: `x${String.fromCharCode(0x2028)}y${String.fromCharCode(0x2029)}z`,
+      }),
+      OBJ: seatEntry({ completion_reason: { toString: "not a function" } }),
+    },
+    (room) => {
+      const r = callCli(statusArgs(room, "--reservation-id", label));
+      assert.equal(r.exit, 0);
+      assert.deepEqual(r.lines, [
+        "CAP_SEAT reservation=HYK-4\\u000aCAP_SEAT forged status=ACTIVE role=CO\\u000d\\u000aDER\\u0009\\u0000\\u007f\\u0085 admitted_at=2026-01-02T03:04:05.000Z completed_at=- reason=x\\u2028y\\u2029z",
+      ]);
+      const obj = callCli(statusArgs(room, "--reservation-id", "OBJ"));
+      assert.equal(obj.exit, 0);
+      assert.match(obj.lines[0], /reason=\{"toString":"not a function"\}$/);
+      const gone = callCli(statusArgs(room, "--reservation-id", "a\nb"));
+      assert.deepEqual(gone.lines, [
+        "CAP_SEAT_NOT_FOUND reservation=a\\u000ab",
+      ]);
+    },
+  );
+});
+
+test("HYK-381 status --reservation-id when the ledger cannot be trusted: STATE_UNAVAILABLE exit 4 (never NOT_FOUND), nothing created", () => {
+  for (const [text, reason] of [
+    [null, "LEDGER_MISSING"],
+    ["{ not json", "LEDGER_MALFORMED_JSON"],
+    ["{}", "LEDGER_MALFORMED"],
+    ["null", "LEDGER_MALFORMED"],
+  ]) {
+    withSeatRoom({}, (room) => {
+      if (text === null) rmSync(room.ledger);
+      else writeFileSync(room.ledger, text);
+      const r = callCli(statusArgs(room, "--reservation-id", "L"));
+      assert.equal(r.exit, 4, reason);
+      assert.equal(r.lines[0], `CAP_STATE_UNAVAILABLE reason=${reason}`);
+      assert.deepEqual(room.files(), text === null ? [] : ["ledger.json"]);
+    });
+  }
+});
+
+const REFUSED_SEAT_ARGS = [
+  ["no value", ["--reservation-id"]],
+  ["empty value", ["--reservation-id", ""]],
+  ["given twice", ["--reservation-id", "a", "--reservation-id", "b"]],
+  ["--reservation-id=value form", ["--reservation-id=a"]],
+];
+
+for (const [name, extra] of REFUSED_SEAT_ARGS) {
+  test(`HYK-381 status refuses --reservation-id (${name}): usage exit 2 that names the argument`, () => {
+    withSeatRoom(SEAT_ROWS, (room) => {
+      const r = callCli(statusArgs(room, ...extra));
+      assert.equal(r.exit, 2);
+      assert.deepEqual(r.lines, [
+        "usage: status --ledger <path> [--reservation-id <label>]",
+      ]);
+      assert.deepEqual(room.files(), ["ledger.json"]);
+    });
+  });
+}
+
+test("HYK-381 status WITHOUT --reservation-id: the CAP_STATUS stdout is byte-for-byte the old one, stderr empty (child process)", async () => {
+  const room = tmpPaths();
+  try {
+    writeFileSync(room.ledger, seatLedgerText(SEAT_ROWS));
+    const r = await runCli(statusArgs(room));
+    assert.equal(r.stdout, `CAP_STATUS active=1 epoch=${SEAT_EPOCH}\n`);
+    assert.equal(r.stderr, "");
+  } finally {
+    rmSync(room.dir, { recursive: true, force: true });
+  }
+});
+
+test("HYK-440 complete usage line names --reason and points to the BLOCKED-round record", () => {
+  const r = callCli(["complete"]);
+  assert.equal(r.exit, 2);
+  assert.deepEqual(r.lines, [
+    "usage: complete --ledger <path> --lock <path> --reservation-id <id> [--reason MANUAL_<A-Z0-9_, 1-80>] (returning a BLOCKED round by hand closes its formal closure path -- see control-room relay-terminal-setup.md)",
+  ]);
+});
+
+// 배달 게이트까지: 이름표 없이 정지한 라운드 + 중단 기록. 게이트가 읽는 것은 반납한
+// 자리의 completion_reason 이다. 기계 낱말(대조군)만 ALLOW · 손 까닭은 까닭 없음과 같다.
+const GATE_PATH = join(
+  dirname(fileURLToPath(import.meta.url)),
+  "..",
+  "check",
+  "dispatch-gate-decision.mjs",
+);
+const STOPPED_LABEL = "HYK-9440-stopped-round";
+const STOPPED_RESULT =
+  "dispatch_verified: yes\ntask_id_from_dispatch: task_0123456789ab\npane_match: x == x\n>>> BLOCKED: synthetic stop\n";
+
+// reason: undefined = 까닭 없이 CLI 반납 · MANUAL_… = CLI 반납 · machine = 기계 길
+// (core 직접 · BLOCKED_TERMINATION_RELEASED).
+function returnStoppedSeat(room, { reason, machine }) {
+  let ledger = createEmptySeatLedger(SEAT_EPOCH);
+  ledger = admitReservation(ledger, {
+    reservationId: STOPPED_LABEL,
+    cap: 1,
+    now: "2026-08-18T00:00:00.000Z",
+    role: "REVIEW",
+    seatKey: "tab:leaf",
+  }).ledger;
+  if (machine) {
+    ledger = completeReservation(ledger, {
+      reservationId: STOPPED_LABEL,
+      now: "2026-08-18T00:30:00.000Z",
+      reason: "BLOCKED_TERMINATION_RELEASED",
+    }).ledger;
+  }
+  writeFileSync(room.ledger, JSON.stringify(ledger, null, 2));
+  if (!machine) {
+    const extra = reason === undefined ? [] : ["--reason", reason];
+    assert.equal(callCli(completeArgs(room, STOPPED_LABEL, ...extra)).exit, 0);
+  }
+  const entry = JSON.parse(readFileSync(room.ledger, "utf8")).reservations[
+    STOPPED_LABEL
+  ];
+  assert.equal(entry.status, "COMPLETED");
+  return entry;
+}
+
+// 정지한 라운드의 .harness 모양(결과 파일 · 배달 영수증 · 다음 task · 중단 기록).
+function writeStoppedHarness(harness) {
+  writeFileSync(join(harness, "review.md"), STOPPED_RESULT);
+  const receipts = join(harness, "dispatch-receipts.jsonl");
+  writeFileSync(
+    receipts,
+    JSON.stringify({
+      recorded_at: "2020-01-01T00:00:00.000Z",
+      runtime_task_id: "task_0123456789ab",
+      dispatch_id: "ctx_hyk440",
+      assignee_pane_key: "tab:leaf",
+      dispatch_timestamp_utc: "2020-01-01T00:00:00.000Z",
+      dispatch_timestamp_source: "response.dispatched_at",
+      role: "REVIEW",
+      harness_task_label: STOPPED_LABEL,
+    }) + "\n",
+  );
+  const taskPath = join(harness, "review-task.md");
+  writeFileSync(
+    taskPath,
+    `task_id: HYK-9440-next-round\ndropped_at: 2026-08-18 10:00:00 KST\nhead_commit: ${"b".repeat(40)}\n1b_exec_line: node gate\n1b_shown: ALLOW or REJECT\n1b_reach_path: exit code\n`,
+  );
+  const written = writeAbortRecord({
+    role: "REVIEW",
+    harnessDir: harness,
+    harnessTaskLabel: STOPPED_LABEL,
+    dispatchId: "ctx_hyk440",
+    droppedAt: "2026-08-18 00:00:00 KST",
+    leftoverFingerprint: createHash("sha256")
+      .update(STOPPED_RESULT, "utf8")
+      .digest("hex"),
+    leftoverPath: "review.md",
+    recordedAt: "2026-08-18 10:05:00 KST",
+    evidence: "synthetic",
+  });
+  assert.equal(written.ok, true, written.reason);
+  const streak = join(harness, "reject-streak.json");
+  writeFileSync(streak, JSON.stringify({ schema_version: 1, issues: {} }));
+  return { taskPath, receipts, streak };
+}
+
+function gateAfterReturn({ reason, machine = false }) {
+  const room = tmpPaths();
+  try {
+    const harness = room.dir;
+    const entry = returnStoppedSeat(room, { reason, machine });
+    const { taskPath, receipts, streak } = writeStoppedHarness(harness);
+    const env = Object.fromEntries(
+      Object.entries(process.env).filter(
+        ([k]) => !/^(HARNESS|ADMISSION)_/i.test(k),
+      ),
+    );
+    const g = spawnSync(
+      process.execPath,
+      [
+        GATE_PATH,
+        taskPath,
+        "--ledger",
+        streak,
+        "--dispatch-receipt-path",
+        receipts,
+        "--admission-ledger-path",
+        room.ledger,
+      ],
+      { encoding: "utf8", env },
+    );
+    const clean = (s) => s.replaceAll(harness, "<dir>");
+    return {
+      status: g.status,
+      stdout: clean(g.stdout),
+      stderr: clean(g.stderr),
+      entry,
+    };
+  } finally {
+    rmSync(room.dir, { recursive: true, force: true });
+  }
+}
+
+const gateAnswer = ({ status, stdout, stderr }) => ({ status, stdout, stderr });
+
+test("HYK-440 delivery gate: a stopped round returned with MANUAL_ is judged exactly like one returned with no reason (never as recovered)", () => {
+  const machine = gateAfterReturn({ machine: true });
+  assert.equal(machine.status, 0, `control must ALLOW: ${machine.stderr}`);
+
+  const bare = gateAfterReturn({});
+  assert.notEqual(bare.status, 0, bare.stdout);
+  assert.match(bare.stderr, /abort-record:/);
+
+  for (const reason of [
+    "MANUAL_SUSPECT_TIMEOUT_RECOVERED",
+    "MANUAL_BLOCKED_TERMINATION_RELEASED",
+    "MANUAL_B12_CONSUMPTION_REFUSED_G1_REPLACED",
+  ]) {
+    const manual = gateAfterReturn({ reason });
+    assert.equal(manual.entry.completion_reason, reason);
+    assert.deepEqual(gateAnswer(manual), gateAnswer(bare), reason);
+  }
+});
+
+test("HYK-440 retirement axis (author seat lost before stamp): MANUAL_ reason does not count as a swept seat, same as no reason", () => {
+  withSeatRoom({}, (room) => {
+    const ask = (reason) => {
+      writeFileSync(
+        room.ledger,
+        seatLedgerText({
+          L: seatEntry({
+            status: "COMPLETED",
+            completed_at: "2026-01-03T00:00:00.000Z",
+            ...(reason === undefined ? {} : { completion_reason: reason }),
+          }),
+        }),
+      );
+      return confirmRetirementBlockReason(
+        {
+          blockReasonCode: "AUTHOR_SEAT_LOST_BEFORE_STAMP",
+          harnessTaskLabel: "L",
+        },
+        "no done marker here\n",
+        null,
+        room.dir,
+        room.ledger,
+      );
+    };
+    assert.equal(ask("SUSPECT_TIMEOUT_RECOVERED"), true);
+    assert.equal(ask(undefined), false);
+    assert.equal(ask("MANUAL_SUSPECT_TIMEOUT_RECOVERED"), false);
+  });
+});
