@@ -38,9 +38,10 @@ import { ENGINE_PROFILE_LOAD_REASON } from "../check/engine-profile.mjs";
 // the real engine-profiles.json. ALLOWED_ADAPTER_DIR is never
 // test-steerable (fixed at the module's own on-disk location, by design),
 // so those cells load a fresh byte copy of the module (makeRegistryCopy)
-// and place the file in THAT copy's adapters folder. Nothing is written
-// into this worktree's scripts/: other test files list that tree and then
-// read each entry, and a file removed in between fails them with ENOENT.
+// and place the file in THAT copy's adapters folder, next to a small default
+// adapter and re-exports of the repo's modules. Nothing is written into this
+// worktree's scripts/: other test files list that tree and then read each
+// entry, and a file removed in between fails them with ENOENT.
 
 const SYNTHETIC_ADAPTER_PREFIX = "hyk153c2-";
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -177,22 +178,56 @@ function writeMultiRoleTestConfig(dir, entries) {
   return configPath;
 }
 
-// The registry and the one repo module it imports. A new import there
-// makes the copy fail to load (red) until it is listed here.
+// The registry, the one repo module it imports, and the default config beside
+// that module.
 const REGISTRY_COPY_FILES = [
   "relay/engine-adapter-registry.mjs",
   "check/engine-profile.mjs",
+  "check/engine-profiles.json",
 ];
 
-// Copied from the working tree on every call, so a change to either file is
+const COPY_DEFAULT_ENTRY = {
+  role: "DEFAULTROLE",
+  engineName: "defaultengine",
+  adapterModule: "scripts/relay/adapters/orca-relay-adapter.mjs",
+};
+
+// The default adapter's name holds a small adapter that meets the contract,
+// and the other non-test modules of these folders are one-line re-exports of
+// the repo's own. So a registry that silently falls back to a default or a
+// neighbor has it to fall back to in the copy too. A healthy registry imports
+// none of the re-exports. Only file names are listed for them, contents are
+// not read: other tests add and remove files there.
+const NEIGHBOR_DIRS = ["check", "relay", "relay/adapters", "supervisor"];
+const COPY_DEFAULT_SOURCE = [
+  "export function createRelayAdapter() {",
+  `  const adapter = { ${REQUIRED_ADAPTER_PORTS.map((port) => `${port}() {}`).join(", ")} };`,
+  "  return { adapter, execFn() {} };",
+  "}",
+  "",
+].join("\n");
+
+// Copied from the working tree on every call, so a change to a copied file is
 // what gets tested.
 function makeRegistryCopy() {
-  const root = fs.mkdtempSync(
-    path.join(os.tmpdir(), "hyk153c2-registry-copy-"),
+  // The long real path: under a short (8.3) TEMP name, the containment check
+  // could refuse for the two spellings instead of for the link.
+  const root = fs.realpathSync.native(
+    fs.mkdtempSync(path.join(os.tmpdir(), "hyk153c2-registry-copy-")),
   );
   const adapterDir = path.join(root, "scripts", "relay", "adapters");
-  fs.mkdirSync(adapterDir, { recursive: true });
-  fs.mkdirSync(path.join(root, "scripts", "check"));
+  const defaultPath = path.join(root, COPY_DEFAULT_ENTRY.adapterModule);
+  for (const dir of NEIGHBOR_DIRS) {
+    fs.mkdirSync(path.join(root, "scripts", dir), { recursive: true });
+    for (const name of fs.readdirSync(path.join(HERE, "..", dir))) {
+      const target = path.join(root, "scripts", dir, name);
+      if (!name.endsWith(".mjs") || name.endsWith(".test.mjs")) continue;
+      if (target === defaultPath) continue;
+      const real = pathToFileURL(path.join(HERE, "..", dir, name)).href;
+      fs.writeFileSync(target, `export * from ${JSON.stringify(real)};\n`);
+    }
+  }
+  fs.writeFileSync(defaultPath, COPY_DEFAULT_SOURCE);
   for (const rel of REGISTRY_COPY_FILES) {
     fs.copyFileSync(
       path.join(HERE, "..", rel),
@@ -209,6 +244,17 @@ function makeRegistryCopy() {
       "engine-adapter-registry.mjs",
     ),
   };
+}
+
+// Positive control: without a selectable default in the copy, a silent
+// fallback would fail too and the refusal cells would stay green.
+async function assertCopyDefaultSelectable(server) {
+  const result = await server.ask(COPY_DEFAULT_ENTRY.role);
+  assert.equal(
+    result.ok,
+    true,
+    `the copy's default adapter must be selectable: ${JSON.stringify(result)}`,
+  );
 }
 
 // Only this file's own prefix: other test files may put their own
@@ -413,7 +459,7 @@ test("selectRelayAdapterForRole (env path): an adapterModule value containing '.
 
 // ---- negative: ADAPTER_MODULE_OUTSIDE_ALLOWED_DIR (real symlink/junction escape, Windows real fs) ----
 
-test("selectRelayAdapterForRole (env path, via a persistent probe server -- see startRegistryProbeServer's header): a REAL symlink placed directly inside scripts/relay/adapters/ that resolves outside it on disk is ADAPTER_MODULE_OUTSIDE_ALLOWED_DIR (junction/link escape, 실경로 -- not just the naming-pattern string check)", async (t) => {
+test("selectRelayAdapterForRole (env path, persistent probe server on a temporary copy of the registry): a REAL symlink placed directly inside the copy's scripts/relay/adapters/ that resolves outside it on disk is ADAPTER_MODULE_OUTSIDE_ALLOWED_DIR (junction/link escape, 실경로 -- not just the naming-pattern string check)", async (t) => {
   const outsideDir = fs.mkdtempSync(
     path.join(os.tmpdir(), "hyk153-adapter-registry-escape-target-"),
   );
@@ -429,13 +475,19 @@ test("selectRelayAdapterForRole (env path, via a persistent probe server -- see 
   const dir = fs.mkdtempSync(
     path.join(os.tmpdir(), "hyk153c2-config-symlink-"),
   );
-  const configPath = writeTestConfig(dir, {
-    adapterModule: `scripts/relay/adapters/${linkName}`,
-  });
+  const configPath = writeMultiRoleTestConfig(dir, [
+    {
+      role: "TESTROLE",
+      engineName: "testengine",
+      adapterModule: `scripts/relay/adapters/${linkName}`,
+    },
+    COPY_DEFAULT_ENTRY,
+  ]);
   const server = startRegistryProbeServer(configPath, copy.registryPath);
   let linkCreated = false;
   try {
     await server.ready;
+    await assertCopyDefaultSelectable(server);
     try {
       fs.symlinkSync(outsideFile, linkPath, "file");
       linkCreated = true;
@@ -584,7 +636,7 @@ const CONTRACT_BATCH_CASES = [
   },
 ];
 
-test("selectRelayAdapterForRole (env path, one real file at a time against a persistent probe server to minimize the real scripts/relay/adapters/ exposure window): import-throws is ADAPTER_MODULE_IMPORT_FAILED, and no-export/missing-port/bad-execFn/createRelayAdapter-throws are each ADAPTER_CONTRACT_INVALID", async () => {
+test("selectRelayAdapterForRole (env path, one real file at a time against a persistent probe server on a temporary copy of the registry): import-throws is ADAPTER_MODULE_IMPORT_FAILED, and no-export/missing-port/bad-execFn/createRelayAdapter-throws are each ADAPTER_CONTRACT_INVALID", async () => {
   const CASES = CONTRACT_BATCH_CASES;
   const dir = fs.mkdtempSync(
     path.join(os.tmpdir(), "hyk153c2-config-contract-batch-"),
@@ -594,11 +646,15 @@ test("selectRelayAdapterForRole (env path, one real file at a time against a per
     engineName: engine,
     adapterModule: `scripts/relay/adapters/${SYNTHETIC_ADAPTER_PREFIX}${suffix}-relay-adapter.mjs`,
   }));
-  const configPath = writeMultiRoleTestConfig(dir, entries);
+  const configPath = writeMultiRoleTestConfig(dir, [
+    ...entries,
+    COPY_DEFAULT_ENTRY,
+  ]);
   const copy = makeRegistryCopy();
   const server = startRegistryProbeServer(configPath, copy.registryPath);
   try {
     await server.ready;
+    await assertCopyDefaultSelectable(server);
     for (const c of CASES) {
       const fileName = `${SYNTHETIC_ADAPTER_PREFIX}${c.suffix}-relay-adapter.mjs`;
       const absPath = path.join(copy.adapterDir, fileName);
