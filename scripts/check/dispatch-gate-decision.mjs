@@ -2927,6 +2927,7 @@ function resolveRetirementOutcome({
   admissionLedgerPath,
   taskPath,
   env,
+  authorReentry,
 }) {
   const retirementDecision = evaluateRetirementDecision({
     role,
@@ -2937,6 +2938,7 @@ function resolveRetirementOutcome({
     admissionLedgerPath,
     taskPath,
     env,
+    authorReentry,
   });
   if (retirementDecision === null) return { done: true, result: null };
   if (retirementDecision.state !== RETIREMENT_RECORD_STATE.NO_RECORD) {
@@ -2958,6 +2960,7 @@ function maybeResolveRetirementForValidLabel({
   admissionLedgerPath,
   taskPath,
   env,
+  authorReentry,
 }) {
   if (labelInfo.kind !== "VALID") return { done: false };
   return resolveRetirementOutcome({
@@ -2969,6 +2972,7 @@ function maybeResolveRetirementForValidLabel({
     admissionLedgerPath,
     taskPath,
     env,
+    authorReentry,
   });
 }
 
@@ -3606,7 +3610,141 @@ function resolveConsumptionAllowOrFallthrough({
   return { done: false, decision };
 }
 
+// HYK-532: 결과 머리의 번호가 가장 새 배달의 것이 아니면 그 결과는 앞 배달의
+// 것이다. 머리 줄 읽는 규칙은 relay-handshake.mjs 의 G1 과 같아야 한다 --
+// 그 파일을 들이면 이 파일을 낱개로 복사해 돌리는 시험들이 깨져서 복제하고, 두
+// 답은 dispatch-gate-consumption-wire.test.mjs 가 댄다.
+const RESULT_DISPATCH_TASK_ID_RE_G =
+  /^[ \t]*(?:[-*+][ \t]+|\d+\.[ \t]+)?\*{0,2}task_id_from_dispatch\*{0,2}[ \t]*[:：][ \t]*(\S.*?)[ \t]*$/gim;
+
+export function readResultRuntimeTaskId(resultText) {
+  const scan = maskQuotedMarkerRegions(resultText, { indentedBlocks: true });
+  const matches = [...scan.matchAll(RESULT_DISPATCH_TASK_ID_RE_G)];
+  if (matches.length !== 1) return undefined;
+  return matches[0][1]
+    .trim()
+    .replace(/^[`'"*]+/, "")
+    .replace(/[`'"*]+$/, "")
+    .trim();
+}
+
+function readReceiptRows(receiptPath, role) {
+  let raw;
+  try {
+    raw = readFileSync(receiptPath, "utf8");
+  } catch {
+    return [];
+  }
+  const rows = [];
+  for (const line of raw.split("\n")) {
+    try {
+      const rec = JSON.parse(line);
+      if (String(rec?.role).toUpperCase() === role.toUpperCase()) {
+        rows.push(rec);
+      }
+    } catch {
+      // 빈 줄 · 깨진 줄은 세지 않는다.
+    }
+  }
+  return rows;
+}
+
+// 견줄 배달은 둘이다: 그 라벨의 장부 마지막 줄, 가장 새 지시 사본에 새긴 번호의
+// 장부 줄(라벨을 틀려 다시 배달하면 앞엣것만으로는 안 보인다). 어느 하나와 번호가
+// 다르면 앞 배달의 결과다. 견줄 것이 없으면 null(판정하지 않는다).
+function findStaleDelivery({
+  role,
+  harnessDir,
+  harnessTaskLabel,
+  resultText,
+  receiptPath,
+}) {
+  const found = readResultRuntimeTaskId(resultText);
+  if (!found || !harnessTaskLabel) return null;
+  const rows = readReceiptRows(receiptPath, role);
+  if (rows.length === 0) return null;
+  const stampedId = findArchivedRoundMeta(
+    harnessDir,
+    role,
+    harnessTaskLabel,
+  ).dispatchId;
+  const known = [
+    rows.findLast((r) => r.harness_task_label === harnessTaskLabel),
+    stampedId && rows.findLast((r) => r.dispatch_id === stampedId),
+  ].filter((r) => isNonEmptyString(r?.runtime_task_id));
+  const odd = known.filter(
+    (r) => r.runtime_task_id.toLowerCase() !== found.toLowerCase(),
+  );
+  if (odd.length === 0) return null;
+  const at = (r) => Date.parse(r.recorded_at);
+  // 둘 다 어긋나면 늦게 적힌 배달이 «죽었는지» 를 물을 상대다.
+  return { found, other: odd.reduce((a, b) => (at(b) > at(a) ? b : a)) };
+}
+
+// 다시 배달된 워커가 결과 없이 죽었을 때의 길: 자리 회수(sweep)가 «그 배달의
+// 자리» 를 죽은 것으로 적었으면 물러난다. 예약이 다른 자리를 가리키면(앞 예약이
+// 살아 있는 채 다시 배달) 그 배달이 죽었는지는 모른다.
+function isDeliveryConfirmedDead(row, ledgerPath) {
+  let entry;
+  try {
+    entry = JSON.parse(readFileSync(ledgerPath, "utf8"))?.reservations?.[
+      row.harness_task_label
+    ];
+  } catch {
+    return false;
+  }
+  return (
+    entry?.completion_reason === "SUSPECT_TIMEOUT_RECOVERED" &&
+    isNonEmptyString(row.assignee_pane_key) &&
+    entry.seat_key === row.assignee_pane_key &&
+    Date.parse(entry.completed_at) > Date.parse(row.recorded_at)
+  );
+}
+
+// 낡은 결과면 거부 하나, 아니거나 모르면 null.
+function evaluateStaleResult(taskPath, args, env) {
+  const role = deriveRoleFromTaskPath(taskPath);
+  if (!role) return null;
+  const harnessDir = dirname(taskPath);
+  let resultText;
+  try {
+    resultText = readFileSync(join(harnessDir, `${role}.md`), "utf8");
+  } catch {
+    return null;
+  }
+  const { harnessTaskLabel } = classifyAndLabel(resultText);
+  const stale = findStaleDelivery({
+    role,
+    harnessDir,
+    harnessTaskLabel,
+    resultText,
+    receiptPath: resolveDispatchReceiptPath(args, env),
+  });
+  if (!stale) return null;
+  const { found, other } = stale;
+  const ledgerPath = resolveAdmissionLedgerPathForAbort(args, env);
+  if (isDeliveryConfirmedDead(other, ledgerPath)) return null;
+  const label = other.harness_task_label;
+  const pane = other.assignee_pane_key;
+  return {
+    state: "REJECT_STALE_DISPATCH_RESULT",
+    allow: false,
+    reason: `dispatch-gate-decision consumption: REJECT_STALE_DISPATCH_RESULT (HYK-532) -- label=${harnessTaskLabel} 결과의 task_id_from_dispatch '${found}' 는 앞 배달의 것이다(새 배달의 번호 '${other.runtime_task_id}' · 배달 라벨 ${label} · 자리 ${pane}). 이 결과로는 통과시키지 않고 은퇴 기록도 쓰지 않는다. 푸는 길 ⑴ 그 배달의 워커가 완료 또는 중단 표지를 쓰면 node scripts/check/relay-handshake.mjs ${role.toUpperCase()} <harnessDir> 로 소비 ⑵ 워커가 결과 없이 죽었으면 node scripts/supervisor/admission-cli.mjs sweep --ledger <원장> --lock <잠금> --live-seats '<살아 있는 paneKey 배열>' 를 간격을 두고 두 번(SUSPECT 다음 SUSPECT_TIMEOUT_RECOVERED). 예약 ${label} 이 위 자리로 살아 있지 않으면(이미 끝남 · 다른 자리) 먼저 sweep 으로 비우고 admission-cli.mjs admit --reservation-id ${label} --seat-key ${pane} (상한 인자 포함) 뒤에 sweep`,
+  };
+}
+
+// 낡은 결과는 «통과» 만 막는다: 옛 길을 은퇴 작성 없이 그대로 돌려, 전부터 거부인
+// 갈래는 그 사유를 남기고 통과였을 갈래는 이 거부가 대신한다. 은퇴를 안 쓰므로
+// 자리 반납도 없다(반납 예약은 최종 ALLOW 에서만 돈다).
 function evaluateConsumptionDecision(taskPath, args, env = process.env) {
+  const stale = evaluateStaleResult(taskPath, args, env);
+  const decision = evaluateResultPaths(taskPath, args, env, stale !== null);
+  if (!stale) return decision;
+  if (!decision) return stale;
+  return { ...decision, reason: `${decision.reason}\n${stale.reason}` };
+}
+
+function evaluateResultPaths(taskPath, args, env, holdAuthoring) {
   const role = deriveRoleFromTaskPath(taskPath);
   if (!role) return null;
 
@@ -3703,6 +3841,7 @@ function evaluateConsumptionDecision(taskPath, args, env = process.env) {
     // 표지 환경). 표지가 없으면 판정에 아무 영향이 없다.
     taskPath,
     env,
+    authorReentry: holdAuthoring,
   });
   if (retirementOutcome.done) return retirementOutcome.result;
 

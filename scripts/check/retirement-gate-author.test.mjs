@@ -655,6 +655,48 @@ test("사람 손 0 ① 합성 STALE 라운드: 표지 켜짐 -> 게이트가 기
   });
 });
 
+test("HYK-532: 낡은 결과(머리 번호가 가장 새 배달의 것이 아님)면 표지가 켜져 있어도 WROTE 가 안 나오고 자리도 그대로다 -- 번호가 맞는 같은 세계는 WROTE(대조)", () => {
+  for (const [header, stale] of [
+    ["task_000000000001", true],
+    ["task_000000000002", false],
+  ]) {
+    withTempDir("gaStale-", (dir) => {
+      const world = buildWorld(dir, { kind: "STALE" });
+      const resultText = `task_id_from_dispatch: ${header}\n${world.resultText}`;
+      writeFileSync(join(world.harnessDir, "coder.md"), resultText, "utf8");
+      writeArchive(world.harnessDir, "ok", resultText);
+      const receipts = join(world.sideDir, "dispatch-receipts.jsonl");
+      const rows = [1, 2].map((n) =>
+        JSON.stringify({
+          recorded_at: `2026-11-0${n + 1}T0${n}:00:00.000Z`,
+          runtime_task_id: `task_00000000000${n}`,
+          dispatch_id: `ctx_${n}`,
+          role: "CODER",
+          harness_task_label: LABEL,
+        }),
+      );
+      writeFileSync(receipts, `${rows.join("\n")}\n`, "utf8");
+      const before = readFileSync(world.admissionLedgerPath, "utf8");
+      const run = runGate(GATE_PATH, world, {
+        flag: "on",
+        extraEnv: { DISPATCH_RECEIPT_PATH: receipts },
+      });
+      const words = shadowLines(run.stderr).map((l) => `${l.kind}=${l.word}`);
+      if (stale) {
+        assert.notEqual(run.status, 0, run.stderr);
+        assert.match(run.stderr, /REJECT_STALE_DISPATCH_RESULT/);
+        assert.deepEqual(words, []);
+        assert.deepEqual(retirementFiles(world), []);
+        assert.equal(readFileSync(world.admissionLedgerPath, "utf8"), before);
+      } else {
+        assert.equal(run.status, 0, run.stderr);
+        assert.ok(words.includes("retire-gate-author=WROTE"), String(words));
+        assert.equal(reservationStatus(world), "COMPLETED");
+      }
+    });
+  }
+});
+
 test("사람 손 0 ② 러너 계약 거부 라운드(실제 relay 거부 길이 만든 세계): 표지 켜짐 -> 기록 1 · ALLOW · 반납 -- 증거 영수증 경로가 기록에 실린다", () => {
   withTempDir("gaB2-", (dir) => {
     const world = buildRelayRefusedWorld(dir);
