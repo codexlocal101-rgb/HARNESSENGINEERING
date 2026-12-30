@@ -13,13 +13,7 @@
 // ⛔이 모듈은 배달 게이트에 결선되지 않는다(consumption-receipt-writer.mjs
 // 와 동일 원칙) -- dispatch-gate-decision.mjs가 이 파일이 남긴 JSON을
 // 읽어 검증하는 것은 그 파일 쪽의 몫이다.
-import {
-  existsSync,
-  mkdirSync,
-  readdirSync,
-  readFileSync,
-  writeFileSync,
-} from "node:fs";
+import { existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 const ABORT_SUBDIR = "aborts";
@@ -58,46 +52,7 @@ function findCaseInsensitiveCollisionLocal(target, names) {
   return null;
 }
 
-function isSameFilled(prior, next) {
-  return typeof next === "string" && next !== "" && prior === next;
-}
-
-// HYK-529: 다섯 칸이 모두 같으면 같은 기록이다. recordedAt 과 evidence 는 부를
-// 때마다 달라질 수 있어 견주지 않는다. dispatchId 만 «양쪽 다 없음» 을 같다고
-// 본다. 그 밖의 칸이 비어 있으면 같다고 보지 않는다.
-function isSameRecord(prior, next) {
-  const filled = [
-    "role",
-    "harnessTaskLabel",
-    "droppedAt",
-    "leftoverFingerprint",
-  ].every((field) => isSameFilled(prior?.[field], next[field]));
-  if (!filled) return false;
-  return next.dispatchId === undefined
-    ? prior.dispatchId === undefined
-    : isSameFilled(prior.dispatchId, next.dispatchId);
-}
-
-// 게이트가 읽는 것과 같은 이름의 파일만 본다. 못 읽거나 깨진 파일은 세지 않는다.
-function findSameRecordName({ role, abortsDir, names, next, readFileFn }) {
-  const pattern = new RegExp(
-    `^${escapeForRegex(role)}-abort-r\\d+\\.json$`,
-    "i",
-  );
-  for (const name of names) {
-    if (!pattern.test(name)) continue;
-    try {
-      const prior = JSON.parse(readFileFn(join(abortsDir, name), "utf8"));
-      if (isSameRecord(prior, next)) return name;
-    } catch {
-      // 같은 기록으로 세지 않는다 -- 새로 쓴다.
-    }
-  }
-  return null;
-}
-
-// 중단 기록을 `<harnessDir>/aborts/<role>-abort-r<N>.json`에 쓴다. 같은 기록이
-// 이미 있으면 쓰지 않고 그 파일을 답한다(HYK-529).
+// 중단 기록을 `<harnessDir>/aborts/<role>-abort-r<N>.json`에 쓴다.
 // ⛔envelope-archive.mjs/consumption-receipt-writer.mjs와 같은 계약:
 // **Never throws** -- 기록을 못 쓰는 것이 호출자의 다른 작업을 막아서는
 // 안 된다. 실패는 {ok:false, reason}으로만 알린다.
@@ -115,7 +70,6 @@ export function writeAbortRecord({
   mkdirFn = mkdirSync,
   writeFileFn = writeFileSync,
   existsFn = existsSync,
-  readFileFn = readFileSync,
 }) {
   if (typeof role !== "string" || role === "") {
     return {
@@ -129,30 +83,6 @@ export function writeAbortRecord({
       mkdirFn(abortsDir, { recursive: true });
     }
     const existing = readdirFn(abortsDir);
-    const record = {
-      role,
-      harnessTaskLabel,
-      dispatchId,
-      droppedAt,
-      leftoverFingerprint,
-      leftoverPath,
-      recordedAt,
-      evidence,
-    };
-    const sameName = findSameRecordName({
-      role,
-      abortsDir,
-      names: existing,
-      next: record,
-      readFileFn,
-    });
-    if (sameName) {
-      return {
-        ok: true,
-        reason: `abort-record-writer: ${role} 라운드 중단 기록이 이미 있어 새로 쓰지 않음 -> ${join(ABORT_SUBDIR, sameName)}`,
-        path: join(abortsDir, sameName),
-      };
-    }
     const fileName = nextAbortFileName(role, existing);
     // TOCTOU 창을 좁힌다 -- consumption-receipt-writer.mjs의 동일 수리와
     // 같은 이유(쓰기 직전 재확인).
@@ -167,6 +97,16 @@ export function writeAbortRecord({
       };
     }
     const destPath = join(abortsDir, fileName);
+    const record = {
+      role,
+      harnessTaskLabel,
+      dispatchId,
+      droppedAt,
+      leftoverFingerprint,
+      leftoverPath,
+      recordedAt,
+      evidence,
+    };
     writeFileFn(destPath, JSON.stringify(record, null, 2) + "\n", "utf8");
     return {
       ok: true,

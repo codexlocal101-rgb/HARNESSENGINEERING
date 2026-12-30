@@ -228,73 +228,13 @@ test("§A GREEN: VALID 라벨 BLOCKED-termination 라운드 + 검증 가능한 �
 });
 
 // ---------------------------------------------------------------------------
-// HYK-529: 정지 라운드를 두 번 소비해도 다음 배달은 통과한다.
-// ---------------------------------------------------------------------------
-
-test("HYK-529: a blocked round consumed twice -> one abort record and the next delivery is still ALLOWed", () => {
-  withFixtureDir((dir) => {
-    const fixture = buildValidLabelBlockedFixture(dir);
-    const nextTask = readFileSync(fixture.taskPath, "utf8");
-    writeFileSync(
-      fixture.taskPath,
-      `task_id: ${fixture.harnessTaskLabel}\ndropped_at: 2026-08-24 09:00:00 KST\n${ONE_B_BLOCK}`,
-      "utf8",
-    );
-    // 원장은 «소비 전» 모양(자리 ACTIVE)에서 시작한다 -- 회수 표식은 소비가 남긴다.
-    const admit = admitReservation(
-      createEmptyLedger("2026-08-24T00:00:00.000Z"),
-      {
-        reservationId: fixture.harnessTaskLabel,
-        cap: 1,
-        now: "2026-08-24T00:00:00.000Z",
-        role: "CODER",
-        seatKey: "seat-blocked",
-      },
-    );
-    writeFileSync(fixture.ledgerPath, JSON.stringify(admit.ledger), "utf8");
-    writeFileSync(
-      fixture.dispatchReceiptPath,
-      `${JSON.stringify({ role: "CODER", harness_task_label: fixture.harnessTaskLabel, dispatch_id: fixture.dispatchId, assignee_pane_key: "seat-blocked" })}\n`,
-      "utf8",
-    );
-    const saved = {
-      ADMISSION_LEDGER_PATH: process.env.ADMISSION_LEDGER_PATH,
-      DISPATCH_RECEIPT_PATH: process.env.DISPATCH_RECEIPT_PATH,
-    };
-    process.env.ADMISSION_LEDGER_PATH = fixture.ledgerPath;
-    process.env.DISPATCH_RECEIPT_PATH = fixture.dispatchReceiptPath;
-    try {
-      for (let i = 0; i < 2; i += 1) {
-        const consumed = checkRelayHandshake({
-          role: "coder",
-          harnessDir: dir,
-          now: Date.parse("2026-08-24T09:10:00+09:00") + i * 60_000,
-        });
-        assert.equal(consumed.state, "BLOCKED", consumed.reason);
-      }
-    } finally {
-      for (const [key, value] of Object.entries(saved)) {
-        if (value === undefined) delete process.env[key];
-        else process.env[key] = value;
-      }
-    }
-    assert.deepEqual(readdirSync(join(dir, "aborts")), ["CODER-abort-r1.json"]);
-
-    writeFileSync(fixture.taskPath, nextTask, "utf8");
-    const r = runGate(fixture);
-    assert.equal(r.status, 0, `stderr=${r.stderr}\nstdout=${r.stdout}`);
-    assert.match(r.stdout, /ALLOW/);
-  });
-});
-
-// ---------------------------------------------------------------------------
 // HYK-532: 정지 라운드 뒤의 재배달. 게이트 -> 자리 -> 장부 한 줄 -> 사본 각인
 // -> 결과(머리 번호 포함) -> 소비의 순서 그대로 잇는다.
 // ---------------------------------------------------------------------------
 
 const AGAIN = "HYK-9532-blocked-again";
 const AGAIN_OTHER = "HYK-9532-blocked-other";
-const AGAIN_PANES = [1, 2].map((n) => {
+const AGAIN_PANES = [1, 2, 3].map((n) => {
   const half = `0000000${n}-0000-4000-8000-000000000000`;
   return `${half}:${half}`;
 });
@@ -378,7 +318,7 @@ function admitSeat(world, label, seat) {
   ]);
 }
 
-function deliverBlocked(world, { goLabel = AGAIN } = {}) {
+function deliverBlocked(world, { goLabel = AGAIN, stamp = true, taskId } = {}) {
   const gate = gateBlocked(world, AGAIN, "2026-08-24 09:00:00 KST");
   assert.equal(gate.status, 0, gate.stderr);
   world.deliveries += 1;
@@ -386,7 +326,7 @@ function deliverBlocked(world, { goLabel = AGAIN } = {}) {
   admitSeat(world, goLabel, AGAIN_PANES[n - 1]);
   const row = {
     recorded_at: `2026-08-24T00:0${n}:00.000Z`,
-    runtime_task_id: `task_00000000000${n}`,
+    runtime_task_id: taskId ?? `task_00000000000${n}`,
     dispatch_id: `ctx_blocked_${n}`,
     assignee_pane_key: AGAIN_PANES[n - 1],
     role: "CODER",
@@ -397,19 +337,24 @@ function deliverBlocked(world, { goLabel = AGAIN } = {}) {
     readFileSync(world.receipts, "utf8") + JSON.stringify(row) + "\n",
     "utf8",
   );
-  const stamped = stampDispatchIdOnLatestArchivedTaskFile({
-    role: "CODER",
-    harnessDir: world.dir,
-    dispatchId: row.dispatch_id,
-  });
-  assert.equal(stamped.ok, true, stamped.reason);
+  if (stamp) {
+    const stamped = stampDispatchIdOnLatestArchivedTaskFile({
+      role: "CODER",
+      harnessDir: world.dir,
+      dispatchId: row.dispatch_id,
+    });
+    assert.equal(stamped.ok, true, stamped.reason);
+  }
   return row;
 }
 
-function writeBlockedResult(world, row) {
+function writeBlockedResult(world, row, { header = true } = {}) {
+  const head = header
+    ? `dispatch_verified: yes\ntask_id_from_dispatch: ${row.runtime_task_id}\npane_match: ${row.assignee_pane_key} == ${row.assignee_pane_key} ? 일치\n`
+    : "";
   writeFileSync(
     join(world.dir, "coder.md"),
-    `dispatch_verified: yes\ntask_id_from_dispatch: ${row.runtime_task_id}\npane_match: ${row.assignee_pane_key} == ${row.assignee_pane_key} ? 일치\nrole: CODER\ntask_id: ${AGAIN}\n\n>>> BLOCKED: 합성 시험 -- 전제 미성립\n`,
+    `${head}role: CODER\ntask_id: ${AGAIN}\n\n>>> BLOCKED: 합성 시험 -- 전제 미성립\n`,
     "utf8",
   );
 }
@@ -462,18 +407,6 @@ function abortNames(world) {
 
 const STALE_RE = /REJECT_STALE_DISPATCH_RESULT/;
 
-test("HYK-532/531: a blocked round with a G1 header consumed two or three times -> one abort record, next delivery ALLOWed", () => {
-  for (const times of [2, 3]) {
-    withBlockedWorld((world) => {
-      writeBlockedResult(world, deliverBlocked(world));
-      consumeBlocked(world, times);
-      assert.deepEqual(abortNames(world), ["CODER-abort-r1.json"]);
-      const next = nextBlocked(world);
-      assert.equal(next.status, 0, next.stderr);
-    });
-  }
-});
-
 test("HYK-532: blocked, delivered again, second worker unfinished -> consuming the old stop again never opens the next delivery (right or wrong label)", () => {
   for (const goLabel of [AGAIN, AGAIN_OTHER]) {
     for (const times of [0, 1, 2]) {
@@ -486,7 +419,7 @@ test("HYK-532: blocked, delivered again, second worker unfinished -> consuming t
         const next = nextBlocked(world);
         assert.notEqual(next.status, 0, cell);
         assert.match(next.stderr, STALE_RE, cell);
-        assert.deepEqual(abortNames(world), ["CODER-abort-r1.json"], cell);
+        assert.equal(abortNames(world).length, 1 + times, cell);
       });
     }
   }
@@ -502,12 +435,12 @@ test("HYK-532/530: delivered again before any result, the first worker stops lat
       const next = nextBlocked(world);
       assert.notEqual(next.status, 0, `x${times}`);
       assert.match(next.stderr, STALE_RE, `x${times}`);
-      assert.deepEqual(abortNames(world), ["CODER-abort-r1.json"]);
+      assert.equal(abortNames(world).length, times);
     });
   }
 });
 
-test("HYK-532: the redelivered worker stops too -> consumed once or twice, next delivery ALLOWed", () => {
+test("HYK-532: the redelivered worker stops too -> consumed once, next delivery ALLOWed; consumed twice, refused as before (two records for one round)", () => {
   for (const times of [1, 2]) {
     withBlockedWorld((world) => {
       writeBlockedResult(world, deliverBlocked(world));
@@ -515,9 +448,58 @@ test("HYK-532: the redelivered worker stops too -> consumed once or twice, next 
       writeBlockedResult(world, deliverBlocked(world));
       consumeBlocked(world, times);
       const next = nextBlocked(world);
-      assert.equal(next.status, 0, next.stderr);
+      assert.equal(next.status === 0, times === 1, next.stderr);
+      assert.doesNotMatch(next.stderr, STALE_RE, `x${times}`);
+      assert.equal(abortNames(world).length, 1 + times);
     });
   }
+});
+
+// 새 확인이 못 알아보는 재배달. 막는 것은 «다시 소비하면 중단 기록이 두 벌» 인
+// 기존 거동이다 -- 기록을 한 벌로 줄이면 아래 칸이 전부 열린다.
+test("HYK-532: blocked, delivered again in a shape the stale check cannot see, the old stop consumed again -> next delivery still refused", () => {
+  const shapes = {
+    "same orca task id": { sameTaskId: true },
+    "first result has no header line": { header: false },
+    "wrong label, not stamped": { goLabel: AGAIN_OTHER, stamp: false },
+    "label in another letter case, not stamped": {
+      goLabel: AGAIN.toLowerCase(),
+      stamp: false,
+    },
+  };
+  for (const [name, shape] of Object.entries(shapes)) {
+    withBlockedWorld((world) => {
+      const first = deliverBlocked(world);
+      writeBlockedResult(world, first, { header: shape.header });
+      consumeBlocked(world, 1);
+      deliverBlocked(world, {
+        goLabel: shape.goLabel,
+        stamp: shape.stamp,
+        taskId: shape.sameTaskId ? first.runtime_task_id : undefined,
+      });
+      consumeBlocked(world, 1);
+      const seats = readFileSync(world.admission, "utf8");
+      const next = nextBlocked(world);
+      assert.notEqual(next.status, 0, name);
+      assert.doesNotMatch(next.stderr, STALE_RE, name);
+      assert.equal(abortNames(world).length, 2, name);
+      assert.equal(readFileSync(world.admission, "utf8"), seats, name);
+    });
+  }
+});
+
+test("HYK-532: both newest deliveries differ -> the LATER one is asked whether it died (second swept, third with a wrong label still alive -> refused)", () => {
+  withBlockedWorld((world) => {
+    writeBlockedResult(world, deliverBlocked(world));
+    consumeBlocked(world, 1);
+    deliverBlocked(world);
+    sweepSeats(world, []);
+    const third = deliverBlocked(world, { goLabel: AGAIN_OTHER });
+    sweepSeats(world, [third.assignee_pane_key]);
+    const next = nextBlocked(world);
+    assert.notEqual(next.status, 0);
+    assert.match(next.stderr, STALE_RE);
+  });
 });
 
 test("HYK-532: blocked, delivered again, second worker died with no result -> the seat sweep opens the next delivery", () => {

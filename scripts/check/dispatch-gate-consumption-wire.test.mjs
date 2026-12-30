@@ -1721,14 +1721,14 @@ function admissionCli(world, [sub, ...args]) {
   assert.equal(code, 0, `admission ${sub} exit ${code}`);
 }
 
-function gateStale(world, { ledgerArg = true } = {}) {
+function gateStale(world, { ledgerArg = true, dir = world.dir } = {}) {
   const env = { ...process.env, ...world.env };
   if (!ledgerArg) delete env.DISPATCH_RECEIPT_PATH;
   const r = spawnSync(
     "node",
     [
       SCRIPT_PATH,
-      join(world.dir, "coder-task.md"),
+      join(dir, "coder-task.md"),
       "--ledger",
       world.rejectLedger,
       ...(ledgerArg ? ["--dispatch-receipt-path", world.ledger] : []),
@@ -2120,4 +2120,116 @@ test("HYK-532: the header reader answers like the consume tool's G1 reader", () 
   });
   assert.ok(answers.filter(Boolean).length >= 7, String(answers));
   assert.ok(answers.filter((a) => a === undefined).length >= 4);
+});
+
+function appendRow(world, row) {
+  writeFileSync(
+    world.ledger,
+    readFileSync(world.ledger, "utf8") + JSON.stringify(row) + "\n",
+    "utf8",
+  );
+}
+
+test("HYK-532: a later delivery of the same label to another role is not counted", () => {
+  withStaleWorld((world) => {
+    const row = finishedFirst(world);
+    appendRow(world, {
+      ...row,
+      role: "VERIFY",
+      runtime_task_id: "task_000000000009",
+      dispatch_id: "ctx_verify",
+      recorded_at: "2026-08-14T00:30:00.000Z",
+    });
+    const next = nextStale(world);
+    assert.equal(next.status, 0, next.stderr);
+  });
+});
+
+test("HYK-532: the header number is compared without letter case", () => {
+  withStaleWorld((world) => {
+    const row = deliverStale(world, {
+      clock: "09:00:30",
+      droppedAt: DROPPED.first,
+    });
+    writeStaleResult(world, row, {
+      number: row.runtime_task_id.toUpperCase(),
+    });
+    const consumed = consumeStale(world, "09:15:00");
+    assert.equal(consumed.ok, true, consumed.reason);
+    const next = nextStale(world);
+    assert.equal(next.status, 0, next.stderr);
+  });
+});
+
+// 알려진 한계: 이 라벨로 다른 워크트리의 일을 잘못 배달한 적이 있으면, 끝난 원래
+// 워크트리의 다음 배달이 거부된다. 거부 글에 적은 푸는 길을 함께 잇는다.
+test("HYK-532 known limit: another worktree's task was sent with this label -> refused here; a new worktree passes, and so does closing that seat plus two sweeps", () => {
+  withStaleWorld((world) => {
+    const row = finishedFirst(world);
+    admissionCli(world, [
+      "admit",
+      "--reservation-id",
+      STALE_LABEL,
+      "--cap",
+      "9",
+      "--role",
+      "CODER",
+      "--seat-key",
+      paneOf(2),
+    ]);
+    appendRow(world, {
+      ...row,
+      runtime_task_id: "task_000000000002",
+      dispatch_id: "ctx_elsewhere",
+      assignee_pane_key: paneOf(2),
+      recorded_at: "2026-08-14T00:30:00.000Z",
+    });
+
+    const refused = nextStale(world);
+    assert.notEqual(refused.status, 0);
+    assert.match(refused.stderr, STALE_RE);
+    assert.match(refused.stderr, /그 좌석을 닫고 .*sweep .*두 번/);
+    assert.match(refused.stderr, /새 워크트리로/);
+
+    const fresh = join(world.dir, "fresh", ".harness");
+    mkdirSync(fresh, { recursive: true });
+    writeFileSync(
+      join(fresh, "coder-task.md"),
+      `task_id: HYK-9532-stale-next\ndropped_at: 2026-08-14 10:00:00 KST\n${ONE_B_BLOCK}`,
+      "utf8",
+    );
+    const elsewhere = gateStale(world, { dir: fresh });
+    assert.equal(elsewhere.status, 0, elsewhere.stderr);
+
+    sweepSeats(world, [paneOf(2)]);
+    assert.match(nextStale(world).stderr, STALE_RE);
+    sweepSeats(world, []);
+    const next = nextStale(world);
+    assert.equal(next.status, 0, next.stderr);
+  });
+});
+
+test("HYK-532: a recovery stamped in the same millisecond as the delivery does not speak for it, one stamped a millisecond after does", () => {
+  withStaleWorld((world) => {
+    finishedFirst(world);
+    const second = deliverStale(world, {
+      clock: "09:30:00",
+      droppedAt: DROPPED.late,
+      stamp: false,
+    });
+    sweepSeats(world, []);
+    const recoveredAt = Date.parse(seatOf(world).completed_at);
+    const [firstLine] = readFileSync(world.ledger, "utf8").split("\n");
+    const deliveredAt = (ms) =>
+      writeFileSync(
+        world.ledger,
+        `${firstLine}\n${JSON.stringify({ ...second, recorded_at: new Date(ms).toISOString() })}\n`,
+        "utf8",
+      );
+    deliveredAt(recoveredAt);
+    assert.match(nextStale(world).stderr, STALE_RE);
+    deliveredAt(recoveredAt - 1);
+    const next = nextStale(world);
+    assert.equal(next.status, 0, next.stderr);
+  });
 });
