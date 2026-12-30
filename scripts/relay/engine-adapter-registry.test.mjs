@@ -33,16 +33,14 @@ import { ENGINE_PROFILE_LOAD_REASON } from "../check/engine-profile.mjs";
 // probeSelectRelayAdapterForRole below for why a child process, not an
 // in-process dynamic import, is required). A cell that needs the registry
 // to actually import a module with specific content/shape places a REAL
-// file directly inside the real scripts/relay/adapters/ directory of THIS
-// worktree, under a fixed, unique synthetic-only prefix, removed again in
-// a `finally` (coder-task.md §4 evidence_rule/live_send_ban -- synthetic
-// injected config/adapter only, never the real engine-profiles.json).
-// ALLOWED_ADAPTER_DIR itself is never test-steerable (fixed at this
-// module's own on-disk location, by design) -- the one test that needs a
-// REAL symlink/junction escape places it directly inside the real
-// scripts/relay/adapters/ directory of THIS worktree (a separate git
-// worktree's own checkout, not the shared main repo) and removes it again
-// in a `finally`.
+// file (or a REAL symlink) under a fixed synthetic-only prefix, removed
+// again in a `finally` -- synthetic injected config/adapter only, never
+// the real engine-profiles.json. ALLOWED_ADAPTER_DIR is never
+// test-steerable (fixed at the module's own on-disk location, by design),
+// so those cells load a fresh byte copy of the module (makeRegistryCopy)
+// and place the file in THAT copy's adapters folder. Nothing is written
+// into this worktree's scripts/: other test files list that tree and then
+// read each entry, and a file removed in between fails them with ENOENT.
 
 const SYNTHETIC_ADAPTER_PREFIX = "hyk153c2-";
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -179,28 +177,56 @@ function writeMultiRoleTestConfig(dir, entries) {
   return configPath;
 }
 
-// HYK-153-fake-engine-2 (discovered writing this round's own cells, not a
-// pre-existing finding -- see the batched contract-invalid test below for
-// the full writeup): a ONE-SHOT child process per real adapter file still
-// leaves that file sitting in the real, shared scripts/relay/adapters/
-// directory for that whole process's lifetime (Node startup + the entire
-// engine-profile.mjs/engine-adapter-registry.mjs import chain, measured
-// ~200-400ms) -- long enough to race a concurrently-running, repo-wide
-// file-scanning test in a SEPARATE node --test child process. This starts
-// ONE PERSISTENT child (a tiny stdin/stdout line-protocol loop) that pays
-// that whole startup+import-chain cost exactly ONCE, up front, before any
-// case-specific adapter file is ever written -- each subsequent role
-// lookup only needs its own one small file's dynamic import() (observed:
-// low single-digit ms), so the caller can write that ONE file immediately
-// before asking and delete it immediately after the answer comes back,
-// shrinking the real-file exposure window by roughly two orders of
-// magnitude versus a fresh process per case.
-function startRegistryProbeServer(configPath) {
+// The registry and the one repo module it imports. A new import there
+// makes the copy fail to load (red) until it is listed here.
+const REGISTRY_COPY_FILES = [
+  "relay/engine-adapter-registry.mjs",
+  "check/engine-profile.mjs",
+];
+
+// Copied from the working tree on every call, so a change to either file is
+// what gets tested.
+function makeRegistryCopy() {
+  const root = fs.mkdtempSync(
+    path.join(os.tmpdir(), "hyk153c2-registry-copy-"),
+  );
+  const adapterDir = path.join(root, "scripts", "relay", "adapters");
+  fs.mkdirSync(adapterDir, { recursive: true });
+  fs.mkdirSync(path.join(root, "scripts", "check"));
+  for (const rel of REGISTRY_COPY_FILES) {
+    fs.copyFileSync(
+      path.join(HERE, "..", rel),
+      path.join(root, "scripts", rel),
+    );
+  }
+  return {
+    root,
+    adapterDir,
+    registryPath: path.join(
+      root,
+      "scripts",
+      "relay",
+      "engine-adapter-registry.mjs",
+    ),
+  };
+}
+
+// Only this file's own prefix: other test files may put their own
+// short-lived files in the same repo folder.
+function repoSyntheticNames() {
+  return fs
+    .readdirSync(ALLOWED_ADAPTER_DIR)
+    .filter((name) => name.startsWith(SYNTHETIC_ADAPTER_PREFIX));
+}
+
+// One persistent child (a tiny stdin/stdout line-protocol loop) that loads
+// the given registry once, so several roles can be asked of one process.
+function startRegistryProbeServer(configPath, registryPath) {
   const runnerDir = fs.mkdtempSync(
     path.join(os.tmpdir(), "hyk153c2-registry-probe-server-"),
   );
   const runnerPath = path.join(runnerDir, "server.mjs");
-  const registryHref = pathToFileURL(REGISTRY_PATH).href;
+  const registryHref = pathToFileURL(registryPath).href;
   fs.writeFileSync(
     runnerPath,
     [
@@ -235,8 +261,16 @@ function startRegistryProbeServer(configPath) {
     if (waiter) waiter(line);
     else pendingLines.push(line);
   });
+  // A child that dies (e.g. a copy that cannot load) ends stdout; without
+  // this the pending wait never settles and the test hangs.
+  let ended = false;
+  rl.on("close", () => {
+    ended = true;
+    for (const waiter of waiters.splice(0)) waiter(null);
+  });
   function nextLine() {
     if (pendingLines.length > 0) return Promise.resolve(pendingLines.shift());
+    if (ended) return Promise.resolve(null);
     return new Promise((resolve) => waiters.push(resolve));
   }
   const readyPromise = nextLine().then((line) => {
@@ -390,18 +424,15 @@ test("selectRelayAdapterForRole (env path, via a persistent probe server -- see 
     "utf8",
   );
   const linkName = `${SYNTHETIC_ADAPTER_PREFIX}junction-escape-relay-adapter.mjs`;
-  const linkPath = path.join(ALLOWED_ADAPTER_DIR, linkName);
+  const copy = makeRegistryCopy();
+  const linkPath = path.join(copy.adapterDir, linkName);
   const dir = fs.mkdtempSync(
     path.join(os.tmpdir(), "hyk153c2-config-symlink-"),
   );
-  // The config (pointing TESTROLE at this fixed linkName) is written and
-  // the probe server started up front -- the symlink itself is the only
-  // thing this test places in the real, scanned directory, and only for
-  // the brief window between creating it and getting the server's answer.
   const configPath = writeTestConfig(dir, {
     adapterModule: `scripts/relay/adapters/${linkName}`,
   });
-  const server = startRegistryProbeServer(configPath);
+  const server = startRegistryProbeServer(configPath, copy.registryPath);
   let linkCreated = false;
   try {
     await server.ready;
@@ -422,6 +453,11 @@ test("selectRelayAdapterForRole (env path, via a persistent probe server -- see 
     }
     let result;
     try {
+      assert.deepEqual(
+        repoSyntheticNames(),
+        [],
+        "the placed symlink must not appear in this repo's adapters folder",
+      );
       result = await server.ask("TESTROLE");
     } finally {
       fs.rmSync(linkPath, { force: true });
@@ -436,6 +472,7 @@ test("selectRelayAdapterForRole (env path, via a persistent probe server -- see 
   } finally {
     server.close();
     if (linkCreated) fs.rmSync(linkPath, { force: true });
+    fs.rmSync(copy.root, { recursive: true, force: true });
     fs.rmSync(outsideDir, { recursive: true, force: true });
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -468,34 +505,6 @@ test("selectRelayAdapterForRole (env path): an adapterModule naming a file that 
 
 // ---- negative: ADAPTER_MODULE_IMPORT_FAILED (real throw) + ADAPTER_CONTRACT_INVALID (several sub-shapes), each via a REAL file, one-at-a-time against a persistent probe server ----
 //
-// Discovered while writing this round's own cells (not a pre-existing
-// finding): engine-name-literal.test.mjs's own repo-wide scanner
-// (scripts/check/engine-name-literal.test.mjs's listScanTargets/scanRepo)
-// walks scripts/ with a plain readdirSync, snapshotting file NAMES, then
-// readFileSync's each one -- a transient synthetic *-relay-adapter.mjs file
-// that exists at snapshot time but is removed (by this file's own cleanup,
-// running concurrently in a SEPARATE node --test child process) before the
-// scanner gets to read it throws ENOENT and fails that unrelated test
-// (reproduced directly: `node --test` with multiple file args runs them
-// with real cross-process concurrency by default). A fresh process PER
-// case (5 separate spawns) failed repeatedly; merging into one SHORT-LIVED
-// spawn per batch still failed in 2 of 5 repeated runs (each spawn's whole
-// Node-startup-plus-import-chain lifetime, ~200-400ms, is still long
-// enough to collide with the scanner's own ~150-350ms pass). `--test-
-// concurrency=1` reproduces 0 failures, confirming the diagnosis.
-// engine-name-literal.test.mjs is not in this round's allowed file list
-// (coder-task.md §2 product_scope), so the fix lives entirely on this
-// side: startRegistryProbeServer above pays the Node-startup-plus-import
-// cost exactly ONCE, up front, with no case-specific adapter file on disk
-// yet -- each case below then writes its own real file immediately before
-// asking that already-warm server and deletes it immediately after the
-// answer returns, so each individual file's real-disk lifetime is bounded
-// by one small dynamic import() (observed: low single-digit ms) rather
-// than a whole process lifetime, roughly two orders of magnitude shorter
-// than the one-spawn-per-case version. Residual risk and a scanner-side
-// hardening suggestion (tolerate ENOENT as "skip", not "fail") are
-// recorded in this round's result file for the responsible party, since
-// this file cannot change the scanner itself.
 // Data for the batched contract-invalid/import-failed test below, hoisted
 // to module scope purely to keep that test under quality-check's
 // max-lines-per-function ceiling -- not reused anywhere else.
@@ -580,25 +589,27 @@ test("selectRelayAdapterForRole (env path, one real file at a time against a per
   const dir = fs.mkdtempSync(
     path.join(os.tmpdir(), "hyk153c2-config-contract-batch-"),
   );
-  // The config (role -> engine -> adapterModule PATH) is written up front --
-  // it lives in mkdtemp, never in the real, scanned scripts/relay/adapters/
-  // directory, so it carries none of this test's race risk. Only the real
-  // adapter FILES named below are written one at a time, below.
   const entries = CASES.map(({ suffix, role, engine }) => ({
     role,
     engineName: engine,
     adapterModule: `scripts/relay/adapters/${SYNTHETIC_ADAPTER_PREFIX}${suffix}-relay-adapter.mjs`,
   }));
   const configPath = writeMultiRoleTestConfig(dir, entries);
-  const server = startRegistryProbeServer(configPath);
+  const copy = makeRegistryCopy();
+  const server = startRegistryProbeServer(configPath, copy.registryPath);
   try {
     await server.ready;
     for (const c of CASES) {
       const fileName = `${SYNTHETIC_ADAPTER_PREFIX}${c.suffix}-relay-adapter.mjs`;
-      const absPath = path.join(ALLOWED_ADAPTER_DIR, fileName);
+      const absPath = path.join(copy.adapterDir, fileName);
       fs.writeFileSync(absPath, c.content, "utf8");
       let result;
       try {
+        assert.deepEqual(
+          repoSyntheticNames(),
+          [],
+          `${c.role}: the placed adapter must not appear in this repo's adapters folder`,
+        );
         result = await server.ask(c.role);
       } finally {
         fs.rmSync(absPath, { force: true });
@@ -609,6 +620,7 @@ test("selectRelayAdapterForRole (env path, one real file at a time against a per
     }
   } finally {
     server.close();
+    fs.rmSync(copy.root, { recursive: true, force: true });
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
