@@ -19,9 +19,16 @@
 // `writeConsumptionReceipt`를 ok:true 분기에서 호출해 영수증을 "쌓아
 // 두기만" 한다. 그 영수증을 실제로 읽어 배달을 막거나 통과시키는 일은
 // 2R-b의 몫이다.
-import { existsSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  writeFileSync,
+} from "node:fs";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
+import { isDeepStrictEqual } from "node:util";
 import { findCaseInsensitiveCollision } from "./envelope-archive.mjs";
 
 const RECEIPT_SUBDIR = "receipts";
@@ -81,10 +88,68 @@ export function nextReceiptFileName(role, existingNames) {
   return `${role}-receipt-r${maxRound + 1}.json`;
 }
 
+function isSameFilled(prior, next) {
+  return typeof next === "string" && next !== "" && prior === next;
+}
+
+// HYK-529: 결속 칸 · effects · verdictLineCount 가 모두 같으면 같은 영수증이다.
+// dispatchId 만 «양쪽 다 없음» 을 같다고 본다(소비 도구는 자기 배달 번호를
+// 모른다). 그 밖의 결속 칸이 비어 있으면 같다고 보지 않는다.
+function isSameReceipt(prior, next) {
+  const before = prior?.binding;
+  const after = next.binding;
+  const filled = [
+    "taskId",
+    "role",
+    "droppedAt",
+    "resultFingerprint",
+    "doneAt",
+  ].every((field) => isSameFilled(before?.[field], after?.[field]));
+  if (!filled) return false;
+  const sameDispatch =
+    after.dispatchId === undefined
+      ? before.dispatchId === undefined
+      : isSameFilled(before.dispatchId, after.dispatchId);
+  return (
+    sameDispatch &&
+    isDeepStrictEqual(prior.effects, next.effects) &&
+    prior.verdictLineCount === next.verdictLineCount
+  );
+}
+
+// 게이트가 읽는 것과 같은 이름의 파일만 본다. 못 읽거나 깨진 파일은 세지 않는다.
+function findSameReceiptName({ role, receiptDir, names, next, readFileFn }) {
+  const pattern = new RegExp(
+    `^${escapeForRegex(role)}-receipt-r\\d+\\.json$`,
+    "i",
+  );
+  for (const name of names) {
+    if (!pattern.test(name)) continue;
+    try {
+      const prior = JSON.parse(readFileFn(join(receiptDir, name), "utf8"));
+      if (isSameReceipt(prior, next)) return name;
+    } catch {
+      // 같은 영수증으로 세지 않는다 -- 새로 쓴다.
+    }
+  }
+  return null;
+}
+
+// HYK-268-caller-shadow-2: `caller`(소비 호출자 기록)는 binding 의 «형제 칸»으로
+// 그대로 통과만 한다 -- 이 모듈은 값을 만들지도 해석하지도 않는다. 값이 없으면
+// (undefined) 키 자체가 없어 영수증은 이전과 같은 모양이다.
+function buildReceipt({ binding, caller, effects, verdictLineCount }) {
+  return caller === undefined
+    ? { binding, effects, verdictLineCount }
+    : { binding, caller, effects, verdictLineCount };
+}
+
 // 소비 완료 영수증을 `<harnessDir>/receipts/<role>-receipt-r<N>.json`에
-// 쓴다. 내용은 consumption-receipt-core.checkConsumptionReceipt의 후보
-// 배열 원소 모양(binding/effects/verdictLineCount) 그 자체다 -- 2R-b는
-// 이 파일들을 읽어 그대로 candidates 배열에 넣기만 하면 된다.
+// 쓴다. 같은 영수증이 이미 있으면 쓰지 않고 그 파일을 답한다(HYK-529 -- 둘이면
+// 배달 게이트가 고를 수 없다고 거부한다). 내용은
+// consumption-receipt-core.checkConsumptionReceipt의 후보 배열 원소
+// 모양(binding/effects/verdictLineCount) 그 자체다 -- 2R-b는 이 파일들을 읽어
+// 그대로 candidates 배열에 넣기만 하면 된다.
 //
 // ⛔envelope-archive.mjs의 archiveRoundEnvelope와 같은 계약: **Never
 // throws** -- 영수증을 못 쓰는 것이 소비 판정 자체(checkRelayHandshake의
@@ -102,6 +167,7 @@ export function writeConsumptionReceipt({
   mkdirFn = mkdirSync,
   writeFileFn = writeFileSync,
   existsFn = existsSync,
+  readFileFn = readFileSync,
 }) {
   if (typeof role !== "string" || role === "") {
     return {
@@ -116,6 +182,26 @@ export function writeConsumptionReceipt({
       mkdirFn(receiptDir, { recursive: true });
     }
     const existing = readdirFn(receiptDir);
+    const receipt = buildReceipt({
+      binding,
+      caller,
+      effects,
+      verdictLineCount,
+    });
+    const sameName = findSameReceiptName({
+      role,
+      receiptDir,
+      names: existing,
+      next: JSON.parse(JSON.stringify(receipt)),
+      readFileFn,
+    });
+    if (sameName) {
+      return {
+        ok: true,
+        reason: `consumption-receipt-writer: ${role} round consumption receipt already recorded, not written again -> ${join(RECEIPT_SUBDIR, sameName)}`,
+        path: join(receiptDir, sameName),
+      };
+    }
     const fileName = nextReceiptFileName(role, existing);
     // HYK-269 2R P1① 수리: envelope-archive.mjs의 archiveRoundEnvelope/
     // archiveRoundTaskFile과 같은 두 번째 겹 -- 번호 계산에 쓴 스냅샷
@@ -136,13 +222,6 @@ export function writeConsumptionReceipt({
       };
     }
     const destPath = join(receiptDir, fileName);
-    // HYK-268-caller-shadow-2: `caller`(소비 호출자 기록)는 binding 의 «형제 칸»으로
-    // 그대로 통과만 한다 -- 이 모듈은 값을 만들지도 해석하지도 않는다. 값이 없으면
-    // (undefined) 키 자체가 없어 영수증은 이전과 같은 모양이다.
-    const receipt =
-      caller === undefined
-        ? { binding, effects, verdictLineCount }
-        : { binding, caller, effects, verdictLineCount };
     writeFileFn(destPath, JSON.stringify(receipt, null, 2) + "\n", "utf8");
     return {
       ok: true,

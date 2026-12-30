@@ -33,6 +33,7 @@ import { writeLedger } from "./reject-streak.mjs";
 import { DISPATCH_GATE_DECISION_SIBLINGS } from "./dispatch-gate-decision-deps.mjs";
 import { checkRelayHandshake } from "./relay-handshake.mjs";
 import { runAdmissionCli } from "../supervisor/admission-cli.mjs";
+import { stampDispatchIdOnLatestArchivedTaskFile } from "./envelope-archive.mjs";
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const SCRIPT_PATH = join(HERE, "dispatch-gate-decision.mjs");
@@ -1393,4 +1394,262 @@ test("부트스트랩: 형제 결과 파일(<role>.md)이 아예 없으면 새 �
       `ALLOW 기대(부트스트랩), 실제 stderr: ${r.stderr}`,
     );
   });
+});
+
+// ---------------------------------------------------------------------------
+// HYK-529: 끝난 라운드를 두 번 소비해도 다음 배달은 통과한다.
+// ---------------------------------------------------------------------------
+
+test("HYK-529: a finished round consumed twice -> the next delivery is still ALLOWed", () => {
+  withFixtureDir((dir) => {
+    const prevTaskId = "HYK-9529-consumed-twice-prev";
+    const ledgerDir = mkdtempSync(join(tmpdir(), "hyk529-gate-ledger-"));
+    try {
+      const admissionLedger = join(ledgerDir, "l.json");
+      const admissionLock = join(ledgerDir, "l.lock");
+      initAndAdmit(admissionLedger, admissionLock, prevTaskId);
+      writeFileSync(
+        join(dir, "coder-task.md"),
+        `task_id: ${prevTaskId}\ndropped_at: 2026-08-14 09:00:00 KST\n${ONE_B_BLOCK}`,
+        "utf8",
+      );
+      writeFileSync(
+        join(dir, "coder.md"),
+        `task_id: ${prevTaskId}\n\n>>> DONE: CODER @ 2026-08-14 09:10:05 KST\ndone_stamped_by: finalize-done\n`,
+        "utf8",
+      );
+      for (let i = 0; i < 2; i += 1) {
+        const consumed = withEnv(
+          {
+            ADMISSION_LEDGER_PATH: admissionLedger,
+            ADMISSION_LOCK_PATH: admissionLock,
+          },
+          () =>
+            checkRelayHandshake({
+              role: "CODER",
+              harnessDir: dir,
+              now: Date.parse("2026-08-14T09:20:00+09:00") + i * 60_000,
+            }),
+        );
+        assert.equal(consumed.ok, true, consumed.reason);
+      }
+    } finally {
+      rmSync(ledgerDir, { recursive: true, force: true });
+    }
+    const dispatchReceiptPath = join(dir, "dispatch-receipts.jsonl");
+    writeDispatchReceiptLine(dispatchReceiptPath, {
+      role: "CODER",
+      harnessTaskLabel: prevTaskId,
+      dispatchId: "ctx_test_twice",
+    });
+    writeFileSync(
+      join(dir, "coder-task.md"),
+      `task_id: HYK-9529-consumed-twice-next\ndropped_at: 2026-08-14 10:00:00 KST\n${ONE_B_BLOCK}`,
+      "utf8",
+    );
+    const ledgerPath = join(dir, "reject-streak.json");
+    writeLedger(ledgerPath, { schema_version: 1, issues: {} });
+    const r = runCli(SCRIPT_PATH, [
+      join(dir, "coder-task.md"),
+      "--ledger",
+      ledgerPath,
+      "--dispatch-receipt-path",
+      dispatchReceiptPath,
+    ]);
+    assert.equal(r.status, 0, `ALLOW 기대, 실제 stderr: ${r.stderr}`);
+    assert.match(r.stdout, /ALLOW/);
+    assert.deepEqual(readdirSync(join(dir, "receipts")), [
+      "CODER-receipt-r1.json",
+    ]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// HYK-529: 끝난 라운드가 다시 배달된 뒤의 판정. 게이트가 지시 사본을 남기고
+// -> 배달 번호를 찍고 -> 결과 -> 소비 -> 재배달, 의 실제 순서로 잇는다.
+// ---------------------------------------------------------------------------
+
+const AGAIN_LABEL = "HYK-9529-again-prev";
+const OTHER_LABEL = "HYK-9528-again-other";
+
+function writeAgainTask(dir, { label, droppedAt, heading = "" }) {
+  writeFileSync(
+    join(dir, "coder-task.md"),
+    `${heading}task_id: ${label}\ndropped_at: ${droppedAt}\n${ONE_B_BLOCK}`,
+    "utf8",
+  );
+}
+
+function writeAgainResult(dir) {
+  writeFileSync(
+    join(dir, "coder.md"),
+    `task_id: ${AGAIN_LABEL}\n\n>>> DONE: CODER @ 2026-08-14 09:10:05 KST\ndone_stamped_by: finalize-done\n`,
+    "utf8",
+  );
+}
+
+function gateAgain(world) {
+  return runCli(SCRIPT_PATH, [
+    join(world.dir, "coder-task.md"),
+    "--ledger",
+    world.rejectLedger,
+    "--dispatch-receipt-path",
+    world.env.DISPATCH_RECEIPT_PATH,
+    "--admission-ledger-path",
+    world.env.ADMISSION_LEDGER_PATH,
+  ]);
+}
+
+// 게이트가 통과시키면 자리를 받고 배달 영수증을 남기며 사본에 번호를 찍는다.
+function deliverAgain(world, clock, goLabel = AGAIN_LABEL) {
+  const gate = gateAgain(world);
+  if (gate.status !== 0) return gate;
+  world.deliveries += 1;
+  const at = `2026-08-14T${clock}+09:00`;
+  const pane = `pane-${world.deliveries}`;
+  const admitted = runAdmissionCli([
+    "admit",
+    "--ledger",
+    world.env.ADMISSION_LEDGER_PATH,
+    "--lock",
+    world.env.ADMISSION_LOCK_PATH,
+    "--reservation-id",
+    goLabel,
+    "--cap",
+    "9",
+    "--role",
+    "CODER",
+    "--seat-key",
+    pane,
+  ]);
+  assert.equal(admitted, 0, `admit exit ${admitted}`);
+  // 배달기의 영수증 CLI 와 같은 차례: 장부에 한 줄 덧붙이고 사본에 번호를 찍는다.
+  const dispatchId = `ctx_again_${world.deliveries}`;
+  const ledger = world.env.DISPATCH_RECEIPT_PATH;
+  const line = join(world.dir, "dispatch-line.jsonl");
+  writeDispatchReceiptLine(line, {
+    role: "CODER",
+    harnessTaskLabel: goLabel,
+    dispatchId,
+    recordedAt: new Date(at).toISOString(),
+  });
+  const prior = world.deliveries > 1 ? readFileSync(ledger, "utf8") : "";
+  writeFileSync(ledger, prior + readFileSync(line, "utf8"), "utf8");
+  const stamp = stampDispatchIdOnLatestArchivedTaskFile({
+    role: "CODER",
+    harnessDir: world.dir,
+    dispatchId,
+  });
+  assert.equal(stamp.ok, true, stamp.reason);
+  return gate;
+}
+
+function consumeAgain(world, times) {
+  for (let i = 0; i < times; i += 1) {
+    const consumed = withEnv(world.env, () =>
+      checkRelayHandshake({
+        role: "CODER",
+        harnessDir: world.dir,
+        now: Date.parse("2026-08-14T09:40:00+09:00") + i * 60_000,
+      }),
+    );
+    assert.equal(consumed.ok, true, consumed.reason);
+  }
+}
+
+function nextDeliveryAgain(world) {
+  writeAgainTask(world.dir, {
+    label: "HYK-9529-again-next",
+    droppedAt: "2026-08-14 10:00:00 KST",
+  });
+  return gateAgain(world);
+}
+
+function withAgainRound(fn, { heading } = {}) {
+  withFixtureDir((dir) => {
+    const world = {
+      dir,
+      deliveries: 0,
+      rejectLedger: join(dir, "reject-streak.json"),
+      env: {
+        ADMISSION_LEDGER_PATH: join(dir, "l.json"),
+        ADMISSION_LOCK_PATH: join(dir, "l.lock"),
+        DISPATCH_RECEIPT_PATH: join(dir, "dispatch-receipts.jsonl"),
+      },
+    };
+    writeLedger(world.rejectLedger, { schema_version: 1, issues: {} });
+    runAdmissionCli([
+      "init-cutover",
+      "--ledger",
+      world.env.ADMISSION_LEDGER_PATH,
+      "--lock",
+      world.env.ADMISSION_LOCK_PATH,
+      "--live-seats",
+      "[]",
+    ]);
+    writeAgainTask(dir, {
+      label: AGAIN_LABEL,
+      droppedAt: "2026-08-14 09:00:00 KST",
+      heading,
+    });
+    const first = deliverAgain(world, "09:00:30");
+    assert.equal(first.status, 0, first.stderr);
+    fn(world);
+  });
+}
+
+test("HYK-529: finished, consumed, delivered again, second worker unfinished -> consuming once or twice more still refuses the next delivery (right or wrong label on the redelivery)", () => {
+  for (const goLabel of [AGAIN_LABEL, OTHER_LABEL]) {
+    for (const times of [1, 2]) {
+      withAgainRound((world) => {
+        writeAgainResult(world.dir);
+        consumeAgain(world, 1);
+        const second = deliverAgain(world, "09:30:00", goLabel);
+        assert.equal(second.status, 0, second.stderr);
+        consumeAgain(world, times);
+        const next = nextDeliveryAgain(world);
+        const cell = `${goLabel} x${times}`;
+        assert.notEqual(next.status, 0, cell);
+        assert.match(next.stderr, /각인된 dispatch_id/, cell);
+        assert.deepEqual(readdirSync(join(world.dir, "receipts")), [
+          "CODER-receipt-r1.json",
+        ]);
+      });
+    }
+  }
+});
+
+test("HYK-529: with a heading line above task_id the redelivery of the finished round is itself refused", () => {
+  withAgainRound(
+    (world) => {
+      writeAgainResult(world.dir);
+      consumeAgain(world, 1);
+      const second = deliverAgain(world, "09:30:00");
+      assert.notEqual(second.status, 0);
+      assert.match(second.stderr, /consumption-receipt:/);
+      assert.equal(world.deliveries, 1);
+    },
+    { heading: "# work order\n\n" },
+  );
+});
+
+test("HYK-529: delivered again before any result, the first worker finishes later -> one and two consumptions judge the next delivery alike", () => {
+  const cases = [
+    [AGAIN_LABEL, true],
+    [OTHER_LABEL, false],
+  ];
+  for (const [goLabel, allowed] of cases) {
+    const verdicts = [1, 2].map((times) => {
+      let status;
+      withAgainRound((world) => {
+        const second = deliverAgain(world, "09:05:00", goLabel);
+        assert.equal(second.status, 0, second.stderr);
+        writeAgainResult(world.dir);
+        consumeAgain(world, times);
+        status = nextDeliveryAgain(world).status;
+      });
+      return status === 0;
+    });
+    assert.deepEqual(verdicts, [allowed, allowed], goLabel);
+  }
 });
