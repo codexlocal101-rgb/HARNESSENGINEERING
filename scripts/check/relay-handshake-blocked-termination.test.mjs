@@ -222,3 +222,89 @@ test("HYK-342/HYK-249 (5) ADMISSION_LEDGER_PATH가 설정돼 있으면 BLOCKED �
     );
   });
 });
+
+// HYK-534: 같은 라벨을 다시 배달한 뒤 앞 배달의 정지 결과를 다시 소비하면, 지금
+// 일하는 둘째의 자리는 남는다. 좌석 증거(HYK-443 5R)는 둘째의 영수증 줄로
+// 통과하므로 막는 것은 배달 번호 견주기뿐이다.
+function consumeBlockedAfterRedelivery(t, dir, resultNumber) {
+  const secondSeat = "tab-second:leaf-second";
+  writeTask(dir, "coder", TASK_HEADER);
+  writeResult(
+    dir,
+    "coder",
+    `task_id_from_dispatch: ${resultNumber}\ntask_id: HYK-1\n\n>>> BLOCKED: 원장 반납 시험\n`,
+  );
+  const admit = admitReservation(
+    createEmptyLedger("2026-08-08T00:00:00.000Z"),
+    {
+      reservationId: "HYK-1",
+      cap: 1,
+      now: "2026-08-08T00:00:00.000Z",
+      role: "CODER",
+      seatKey: secondSeat,
+    },
+  );
+  const ledgerPath = join(dir, "ledger.json");
+  writeFileSync(ledgerPath, JSON.stringify(admit.ledger), "utf8");
+  const receiptPath = join(dir, "dispatch-receipts.jsonl");
+  const row = (number, pane) =>
+    JSON.stringify({
+      role: "CODER",
+      harness_task_label: "HYK-1",
+      runtime_task_id: number,
+      assignee_pane_key: pane,
+    });
+  writeFileSync(
+    receiptPath,
+    `${row("task_first", "tab-first:leaf-first")}\n${row("task_second", secondSeat)}\n`,
+    "utf8",
+  );
+  writeFileSync(join(dir, "dispatch-receipt-path.txt"), receiptPath, "utf8");
+  const errors = t.mock.method(console, "error", () => {});
+  const prev = process.env.ADMISSION_LEDGER_PATH;
+  process.env.ADMISSION_LEDGER_PATH = ledgerPath;
+  let result;
+  try {
+    result = checkRelayHandshake({ role: "coder", harnessDir: dir });
+  } finally {
+    if (prev === undefined) delete process.env.ADMISSION_LEDGER_PATH;
+    else process.env.ADMISSION_LEDGER_PATH = prev;
+  }
+  const abortNames = readdirSync(join(dir, "aborts"));
+  return {
+    result,
+    printed: errors.mock.calls.map((c) => c.arguments.join(" ")).join("\n"),
+    reservation: JSON.parse(readFileSync(ledgerPath, "utf8")).reservations[
+      "HYK-1"
+    ],
+    abort: JSON.parse(readFileSync(join(dir, "aborts", abortNames[0]), "utf8")),
+  };
+}
+
+test("HYK-534: 앞 배달의 정지 결과는 둘째 자리를 ACTIVE 로 남기고 두 번호를 적어 거부한다(판정 반환값은 그대로)", (t) => {
+  withFixtureDir((dir) => {
+    const r = consumeBlockedAfterRedelivery(t, dir, "task_first");
+    assert.equal(r.result.state, "BLOCKED");
+    assert.equal(r.reservation.status, "ACTIVE");
+    assert.equal(r.abort.evidence.abortReleased, false);
+    for (const word of [
+      "STALE_DISPATCH_RESULT",
+      "'task_first'",
+      "'task_second'",
+    ]) {
+      assert.ok(r.printed.includes(word), `${word} 없음: ${r.printed}`);
+    }
+  });
+});
+
+test("HYK-534: 가장 새 배달의 정지 결과는 전처럼 반납된다", (t) => {
+  withFixtureDir((dir) => {
+    const r = consumeBlockedAfterRedelivery(t, dir, "task_second");
+    assert.equal(r.reservation.status, "COMPLETED");
+    assert.equal(
+      r.reservation.completion_reason,
+      "BLOCKED_TERMINATION_RELEASED",
+    );
+    assert.equal(r.abort.evidence.abortReleased, true);
+  });
+});

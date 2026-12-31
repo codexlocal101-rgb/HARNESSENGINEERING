@@ -23,6 +23,7 @@ import { tmpdir } from "node:os";
 import { spawnSync, execFileSync } from "node:child_process";
 import { runAdmissionCli } from "../supervisor/admission-cli.mjs";
 import { RELAY_HANDSHAKE_STATIC_SIBLINGS } from "./relay-handshake-fixture-siblings.mjs";
+import { isolatedChildEnvWithLedger } from "./admission-ledger-env-isolation.mjs";
 
 const CHECK_DIR = dirname(fileURLToPath(import.meta.url));
 const RELAY_HANDSHAKE_PATH = join(CHECK_DIR, "relay-handshake.mjs");
@@ -336,3 +337,97 @@ test("HYK-225-5R §1-1: relay-handshake CLI does NOT spawn admission completion 
 // would test a fiction, not this code). Documented here instead of
 // silently omitted, per coder-task.md §1 항 2's explicit "만들 수 없으면
 // 사유를 대라" allowance.
+
+// HYK-534: 진짜 소비 명령으로, 앞 배달의 결과(첫 배달 뒤에 끝났고 그 뒤 같은
+// 라벨이 다시 배달됨)를 소비했을 때의 종료 값과 자리. 시각은 고정 문자열이다.
+const PANE_FIRST =
+  "aaaaaaaa-0000-4000-8000-000000000001:aaaaaaaa-0000-4000-8000-000000000002";
+const PANE_SECOND =
+  "bbbbbbbb-0000-4000-8000-000000000001:bbbbbbbb-0000-4000-8000-000000000002";
+
+function consumeAfterRedelivery({ resultNumber, resultPane }) {
+  const harnessDir = mkdtempSync(join(tmpdir(), "admission-spawn-stale-"));
+  const ledger = join(harnessDir, "l.json");
+  const lock = join(harnessDir, "l.lock");
+  const taskId = "HYK-9534-a-1";
+  const row = (number, pane, recordedAt) =>
+    JSON.stringify({
+      role: "CODER",
+      harness_task_label: taskId,
+      runtime_task_id: number,
+      assignee_pane_key: pane,
+      recorded_at: recordedAt,
+    });
+  try {
+    writeFixture(harnessDir, taskId);
+    writeFileSync(
+      join(harnessDir, "coder.md"),
+      `dispatch_verified: yes\ntask_id_from_dispatch: ${resultNumber}\npane_match: ${resultPane} == ${resultPane} ? 일치\ntask_id: ${taskId}\n\n>>> DONE: CODER @ 2026-08-11 06:10:00 KST\ndone_stamped_by: finalize-done\n`,
+      "utf8",
+    );
+    const receipts = join(harnessDir, "dispatch-receipts.jsonl");
+    // 둘째 줄은 첫 결과의 완료(06:10) «뒤» 에 적혔다 -- 소비 도구의 G1 은 완료
+    // 앞 줄만 견주므로 통과시키고, 막는 것은 반납 직전의 견주기뿐이다.
+    const secondAt =
+      resultNumber === "task_first"
+        ? "2026-08-11T06:30:00+09:00"
+        : "2026-08-11T06:05:00+09:00";
+    writeFileSync(
+      receipts,
+      `${row("task_first", PANE_FIRST, "2026-08-11T05:30:00+09:00")}\n${row("task_second", PANE_SECOND, secondAt)}\n`,
+      "utf8",
+    );
+    writeFileSync(join(harnessDir, "dispatch-receipt-path.txt"), receipts);
+    for (const args of [
+      ["init-cutover", "--live-seats", "[]"],
+      ["admit", "--reservation-id", taskId, "--cap", "1"],
+    ]) {
+      runAdmissionCli([...args, "--ledger", ledger, "--lock", lock]);
+    }
+    const res = spawnSync(
+      process.execPath,
+      [RELAY_HANDSHAKE_PATH, "coder", harnessDir],
+      {
+        encoding: "utf8",
+        env: isolatedChildEnvWithLedger({
+          admissionLedgerPath: ledger,
+          admissionLockPath: lock,
+        }),
+      },
+    );
+    return {
+      exit: res.status,
+      stderr: res.stderr ?? "",
+      status: JSON.parse(readFileSync(ledger, "utf8")).reservations[taskId]
+        .status,
+    };
+  } finally {
+    rmSync(harnessDir, { recursive: true, force: true });
+  }
+}
+
+test("HYK-534: 소비 명령 -- 앞 배달의 완료 결과는 자리를 남기고 종료 값 3 으로 크게 거부한다", () => {
+  const r = consumeAfterRedelivery({
+    resultNumber: "task_first",
+    resultPane: PANE_FIRST,
+  });
+  assert.equal(r.exit, 3, r.stderr);
+  assert.equal(r.status, "ACTIVE");
+  for (const word of [
+    "STALE_DISPATCH_RESULT",
+    "'task_first'",
+    "'task_second'",
+    PANE_SECOND,
+  ]) {
+    assert.ok(r.stderr.includes(word), `${word} 없음: ${r.stderr}`);
+  }
+});
+
+test("HYK-534: 소비 명령 -- 가장 새 배달의 완료 결과는 반납되고 종료 값 0 이다", () => {
+  const r = consumeAfterRedelivery({
+    resultNumber: "task_second",
+    resultPane: PANE_SECOND,
+  });
+  assert.equal(r.exit, 0, r.stderr);
+  assert.equal(r.status, "COMPLETED");
+});
