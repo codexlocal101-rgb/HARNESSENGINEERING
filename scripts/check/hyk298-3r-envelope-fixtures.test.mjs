@@ -103,12 +103,13 @@ function writeDispatchReceiptLine(
     role,
     harnessTaskLabel,
     dispatchId,
+    runtimeTaskId,
     recordedAt = "2020-01-01T00:00:00.000Z",
   },
 ) {
   const record = {
     recorded_at: recordedAt,
-    runtime_task_id: `task_${Math.random().toString(16).slice(2, 14)}`,
+    runtime_task_id: runtimeTaskId,
     dispatch_id: dispatchId,
     assignee_pane_key: "test-pane-key",
     dispatch_timestamp_utc: recordedAt,
@@ -153,7 +154,15 @@ function extractDoneAt(resultText) {
 // (buildConsumedFixture, dispatch-gate-consumption-wire.test.mjs 선례).
 function buildConsumedEnvelopeFixture(
   dir,
-  { role, content, harnessTaskLabel, droppedAt, dispatchId, isReviewFamily },
+  {
+    role,
+    content,
+    harnessTaskLabel,
+    droppedAt,
+    dispatchId,
+    runtimeTaskId,
+    isReviewFamily,
+  },
 ) {
   writeFileSync(join(dir, `${role}.md`), content, "utf8");
 
@@ -171,6 +180,7 @@ function buildConsumedEnvelopeFixture(
     role: upperRole,
     harnessTaskLabel,
     dispatchId,
+    runtimeTaskId,
   });
 
   writeConsumptionReceipt(
@@ -224,6 +234,7 @@ const ENVELOPES = [
     harnessTaskLabel: "HYK-298-abort-record-2",
     droppedAt: "2026-08-18 12:00:00 KST",
     dispatchId: "ctx_test_3r_coder_env",
+    runtimeTaskId: "task_8243e4ea45b9",
     isReviewFamily: false,
   },
   {
@@ -234,6 +245,7 @@ const ENVELOPES = [
     harnessTaskLabel: "HYK-298-abort-record-review-1",
     droppedAt: "2026-08-18 11:00:00 KST",
     dispatchId: "ctx_test_3r_review_env",
+    runtimeTaskId: "task_47e490fff01f",
     isReviewFamily: true,
   },
 ];

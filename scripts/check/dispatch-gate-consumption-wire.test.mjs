@@ -31,7 +31,11 @@ import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
 import { writeLedger } from "./reject-streak.mjs";
 import { DISPATCH_GATE_DECISION_SIBLINGS } from "./dispatch-gate-decision-deps.mjs";
-import { checkRelayHandshake } from "./relay-handshake.mjs";
+import {
+  checkRelayHandshake,
+  resolveG1DispatchVerificationVerdict,
+} from "./relay-handshake.mjs";
+import { readResultRuntimeTaskId } from "./dispatch-gate-decision.mjs";
 import { runAdmissionCli } from "../supervisor/admission-cli.mjs";
 import { stampDispatchIdOnLatestArchivedTaskFile } from "./envelope-archive.mjs";
 
@@ -1652,4 +1656,580 @@ test("HYK-529: delivered again before any result, the first worker finishes late
     });
     assert.deepEqual(verdicts, [allowed, allowed], goLabel);
   }
+});
+
+// ---------------------------------------------------------------------------
+// HYK-532: 결과 머리의 배달 번호가 가장 새 배달의 것이 아니면 그 결과로는 다음
+// 배달이 통과하지 않는다. 장부 위치 파일 · uuid 좌석 키 · 은퇴 작성 표지까지 켠
+// 실물 모양의 순서로 잇는다.
+// ---------------------------------------------------------------------------
+
+const STALE_LABEL = "HYK-9532-stale-round";
+const STALE_OTHER = "HYK-9532-stale-other";
+const STALE_RE = /REJECT_STALE_DISPATCH_RESULT/;
+const DROPPED = {
+  first: "2026-08-14 09:00:00 KST",
+  early: "2026-08-14 09:05:00 KST",
+  late: "2026-08-14 09:20:00 KST",
+};
+
+function paneOf(n) {
+  const half = `0000000${n}-0000-4000-8000-000000000000`;
+  return `${half}:${half}`;
+}
+
+function withStaleWorld(fn, { pointer = true } = {}) {
+  withFixtureDir((dir) => {
+    const world = {
+      dir,
+      deliveries: 0,
+      ledger: join(dir, "dispatch-receipts.jsonl"),
+      admission: join(dir, "l.json"),
+      lock: join(dir, "l.lock"),
+      rejectLedger: join(dir, "reject-streak.json"),
+    };
+    world.env = {
+      ADMISSION_LEDGER_PATH: world.admission,
+      ADMISSION_LOCK_PATH: world.lock,
+      DISPATCH_RECEIPT_PATH: world.ledger,
+      RETIRE_AUTHOR_WRITE_FLAG_PATH: join(dir, "retire-author-write.flag"),
+    };
+    writeFileSync(world.env.RETIRE_AUTHOR_WRITE_FLAG_PATH, "on\n", "utf8");
+    writeFileSync(world.ledger, "", "utf8");
+    if (pointer) {
+      writeFileSync(
+        join(dir, "dispatch-receipt-path.txt"),
+        world.ledger,
+        "utf8",
+      );
+    }
+    writeLedger(world.rejectLedger, { schema_version: 1, issues: {} });
+    admissionCli(world, ["init-cutover", "--live-seats", "[]"]);
+    fn(world);
+  });
+}
+
+function admissionCli(world, [sub, ...args]) {
+  const code = runAdmissionCli([
+    sub,
+    "--ledger",
+    world.admission,
+    "--lock",
+    world.lock,
+    ...args,
+  ]);
+  assert.equal(code, 0, `admission ${sub} exit ${code}`);
+}
+
+function gateStale(world, { ledgerArg = true, dir = world.dir } = {}) {
+  const env = { ...process.env, ...world.env };
+  if (!ledgerArg) delete env.DISPATCH_RECEIPT_PATH;
+  const r = spawnSync(
+    "node",
+    [
+      SCRIPT_PATH,
+      join(dir, "coder-task.md"),
+      "--ledger",
+      world.rejectLedger,
+      ...(ledgerArg ? ["--dispatch-receipt-path", world.ledger] : []),
+      "--admission-ledger-path",
+      world.admission,
+    ],
+    { encoding: "utf8", env },
+  );
+  return { status: r.status, stdout: r.stdout, stderr: r.stderr };
+}
+
+// 게이트 -> 자리 -> 장부 한 줄 -> 사본 각인, 배달기의 차례 그대로.
+// stop: "gate" = 게이트만 지남.
+function deliverStale(
+  world,
+  { clock, droppedAt, goLabel = STALE_LABEL, stamp = true, stop, heading = "" },
+) {
+  writeFileSync(
+    join(world.dir, "coder-task.md"),
+    `task_id: ${STALE_LABEL}\ndropped_at: ${droppedAt}\n${ONE_B_BLOCK}${heading}`,
+    "utf8",
+  );
+  const gate = gateStale(world);
+  assert.equal(gate.status, 0, gate.stderr);
+  if (stop === "gate") return null;
+  world.deliveries += 1;
+  const n = world.deliveries;
+  admissionCli(world, [
+    "admit",
+    "--reservation-id",
+    goLabel,
+    "--cap",
+    "9",
+    "--role",
+    "CODER",
+    "--seat-key",
+    paneOf(n),
+  ]);
+  const row = {
+    recorded_at: new Date(`2026-08-14T${clock}+09:00`).toISOString(),
+    runtime_task_id: `task_00000000000${n}`,
+    dispatch_id: `ctx_stale_${n}`,
+    assignee_pane_key: paneOf(n),
+    role: "CODER",
+    harness_task_label: goLabel,
+  };
+  writeFileSync(
+    world.ledger,
+    readFileSync(world.ledger, "utf8") + JSON.stringify(row) + "\n",
+    "utf8",
+  );
+  if (stamp) {
+    const stamped = stampDispatchIdOnLatestArchivedTaskFile({
+      role: "CODER",
+      harnessDir: world.dir,
+      dispatchId: row.dispatch_id,
+    });
+    assert.equal(stamped.ok, true, stamped.reason);
+  }
+  return row;
+}
+
+function staleResultText(row, { done = "09:10:05", number } = {}) {
+  const head = row
+    ? `dispatch_verified: yes\ntask_id_from_dispatch: ${number ?? row.runtime_task_id}\npane_match: ${row.assignee_pane_key} == ${row.assignee_pane_key} ? 일치\n`
+    : "";
+  return `${head}role: CODER\ntask_id: ${STALE_LABEL}\n\n>>> DONE: CODER @ 2026-08-14 ${done} KST\ndone_stamped_by: finalize-done\n`;
+}
+
+function writeStaleResult(world, row, options) {
+  writeFileSync(
+    join(world.dir, "coder.md"),
+    staleResultText(row, options),
+    "utf8",
+  );
+}
+
+function consumeStale(world, clock = "09:40:00") {
+  return withEnv(world.env, () =>
+    checkRelayHandshake({
+      role: "CODER",
+      harnessDir: world.dir,
+      now: Date.parse(`2026-08-14T${clock}+09:00`),
+    }),
+  );
+}
+
+function nextStale(world, options) {
+  writeFileSync(
+    join(world.dir, "coder-task.md"),
+    `task_id: HYK-9532-stale-next\ndropped_at: 2026-08-14 10:00:00 KST\n${ONE_B_BLOCK}`,
+    "utf8",
+  );
+  return gateStale(world, options);
+}
+
+function finishedFirst(world) {
+  const row = deliverStale(world, {
+    clock: "09:00:30",
+    droppedAt: DROPPED.first,
+  });
+  writeStaleResult(world, row);
+  const consumed = consumeStale(world, "09:15:00");
+  assert.equal(consumed.ok, true, consumed.reason);
+  return row;
+}
+
+function seatOf(world, label = STALE_LABEL) {
+  return JSON.parse(readFileSync(world.admission, "utf8")).reservations[label];
+}
+
+function recordNames(world, sub) {
+  try {
+    return readdirSync(join(world.dir, sub));
+  } catch {
+    return [];
+  }
+}
+
+// 자리 회수 명령 두 번(SUSPECT -> SUSPECT_TIMEOUT_RECOVERED).
+function sweepSeats(world, live) {
+  for (let i = 0; i < 2; i += 1) {
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 10);
+    admissionCli(world, [
+      "sweep",
+      "--live-seats",
+      JSON.stringify(live),
+      "--stale-after-ms",
+      "0",
+      "--recovery-grace-ms",
+      "0",
+    ]);
+  }
+}
+
+test("HYK-532: finished, consumed, delivered again, second worker unfinished -> next delivery refused, no retirement record, its seat stays", () => {
+  const variants = {
+    "late dropped_at": { droppedAt: DROPPED.late },
+    "same text, not stamped": { droppedAt: DROPPED.first, stamp: false },
+    "early dropped_at, not stamped": { droppedAt: DROPPED.early, stamp: false },
+    "same text, stamped": { droppedAt: DROPPED.first },
+    "wrong label on the redelivery": {
+      droppedAt: DROPPED.late,
+      goLabel: STALE_OTHER,
+    },
+  };
+  for (const [name, options] of Object.entries(variants)) {
+    for (const consumedAgain of [false, true]) {
+      const cell = `${name} / consumed again=${consumedAgain}`;
+      withStaleWorld((world) => {
+        finishedFirst(world);
+        deliverStale(world, { clock: "09:30:00", ...options });
+        if (consumedAgain) consumeStale(world);
+        // 소비 도구가 옛 결과를 다시 받아 자리를 내는 것은 게이트 밖이다. 여기서
+        // 재는 것은 «게이트가 자리를 건드리지 않는다».
+        const before = seatOf(world, options.goLabel);
+        if (!consumedAgain) assert.equal(before.status, "ACTIVE", cell);
+        const next = nextStale(world);
+        assert.notEqual(next.status, 0, cell);
+        assert.match(next.stderr, STALE_RE, cell);
+        assert.deepEqual(recordNames(world, "retirements"), [], cell);
+        assert.deepEqual(seatOf(world, options.goLabel), before, cell);
+        assert.equal(before.seat_key, paneOf(2), cell);
+      });
+    }
+  }
+});
+
+test("HYK-532/530: delivered again before any result, the first worker finishes later -> next delivery refused (with and without the ledger pointer file)", () => {
+  for (const pointer of [true, false]) {
+    withStaleWorld(
+      (world) => {
+        const first = deliverStale(world, {
+          clock: "09:00:30",
+          droppedAt: DROPPED.first,
+        });
+        deliverStale(world, { clock: "09:05:00", droppedAt: DROPPED.first });
+        writeStaleResult(world, first);
+        consumeStale(world);
+        const before = seatOf(world);
+        const next = nextStale(world);
+        assert.notEqual(next.status, 0, `pointer=${pointer}`);
+        assert.match(next.stderr, STALE_RE, `pointer=${pointer}`);
+        assert.deepEqual(recordNames(world, "retirements"), []);
+        assert.deepEqual(seatOf(world), before, `pointer=${pointer}`);
+        if (pointer) assert.equal(before.status, "ACTIVE");
+      },
+      { pointer },
+    );
+  }
+});
+
+test("HYK-532: the normal shapes still pass -- second worker finished, redelivery that stopped at the gate, result with no header", () => {
+  const shapes = {
+    "second finished": (world) => {
+      finishedFirst(world);
+      const second = deliverStale(world, {
+        clock: "09:30:00",
+        droppedAt: DROPPED.late,
+      });
+      writeStaleResult(world, second, { done: "09:35:05" });
+      const consumed = consumeStale(world);
+      assert.equal(consumed.ok, true, consumed.reason);
+    },
+    "gate only, never delivered": (world) => {
+      finishedFirst(world);
+      deliverStale(world, { droppedAt: DROPPED.late, stop: "gate" });
+    },
+    "no header": (world) => {
+      deliverStale(world, { clock: "09:00:30", droppedAt: DROPPED.first });
+      writeStaleResult(world, null);
+      const consumed = consumeStale(world);
+      assert.equal(consumed.ok, true, consumed.reason);
+    },
+  };
+  for (const [name, shape] of Object.entries(shapes)) {
+    withStaleWorld(
+      (world) => {
+        shape(world);
+        const next = nextStale(world);
+        assert.equal(next.status, 0, `${name}: ${next.stderr}`);
+      },
+      { pointer: name !== "no header" },
+    );
+  }
+});
+
+test("HYK-532: without a dispatch ledger the check steps back", () => {
+  withStaleWorld((world) => {
+    finishedFirst(world);
+    deliverStale(world, { clock: "09:30:00", droppedAt: DROPPED.late });
+    assert.match(nextStale(world).stderr, STALE_RE);
+    assert.doesNotMatch(
+      nextStale(world, { ledgerArg: false }).stderr,
+      STALE_RE,
+    );
+  });
+});
+
+test("HYK-532: a mistyped number differs too -- refused with or without the ledger pointer file (without it the consume tool alone would accept it)", () => {
+  for (const pointer of [true, false]) {
+    withStaleWorld(
+      (world) => {
+        const row = deliverStale(world, {
+          clock: "09:00:30",
+          droppedAt: DROPPED.first,
+        });
+        writeStaleResult(world, row, { number: "task_mistyped" });
+        assert.equal(consumeStale(world).ok, !pointer);
+        assert.match(nextStale(world).stderr, STALE_RE, `pointer=${pointer}`);
+      },
+      { pointer },
+    );
+  }
+});
+
+test("HYK-532: a redelivered worker that died without a result -- a live seat stays refused, the seat sweep opens the next delivery", () => {
+  for (const droppedAt of [DROPPED.late, DROPPED.early]) {
+    withStaleWorld((world) => {
+      finishedFirst(world);
+      const second = deliverStale(world, {
+        clock: "09:30:00",
+        droppedAt,
+        stamp: false,
+      });
+      sweepSeats(world, [second.assignee_pane_key]);
+      assert.equal(seatOf(world).status, "ACTIVE");
+      assert.match(nextStale(world).stderr, STALE_RE);
+      sweepSeats(world, []);
+      assert.equal(
+        seatOf(world).completion_reason,
+        "SUSPECT_TIMEOUT_RECOVERED",
+      );
+      const next = nextStale(world);
+      assert.doesNotMatch(next.stderr, STALE_RE);
+      // 앞당긴 낙하 시각의 거부는 이 확인이 아니라 기존 결속 축의 것이다(전과 같음).
+      assert.equal(next.status === 0, droppedAt === DROPPED.late, next.stderr);
+    });
+  }
+});
+
+test("HYK-532: the sweep of an old seat does not speak for a newer delivery (first reservation still ACTIVE at redelivery)", () => {
+  withStaleWorld((world) => {
+    const first = deliverStale(world, {
+      clock: "09:00:30",
+      droppedAt: DROPPED.first,
+    });
+    const second = deliverStale(world, {
+      clock: "09:05:00",
+      droppedAt: DROPPED.first,
+    });
+    writeStaleResult(world, first);
+    sweepSeats(world, [second.assignee_pane_key]);
+    assert.equal(seatOf(world).seat_key, first.assignee_pane_key);
+    assert.equal(seatOf(world).completion_reason, "SUSPECT_TIMEOUT_RECOVERED");
+    assert.match(nextStale(world).stderr, STALE_RE);
+  });
+});
+
+test("HYK-532: a recovery written before the newest delivery does not speak for it (same seat delivered to again without a new reservation)", () => {
+  withStaleWorld((world) => {
+    finishedFirst(world);
+    const second = deliverStale(world, {
+      clock: "09:30:00",
+      droppedAt: DROPPED.late,
+      stamp: false,
+    });
+    sweepSeats(world, []);
+    const later = {
+      ...second,
+      recorded_at: "2099-01-01T00:00:00.000Z",
+      runtime_task_id: "task_000000000003",
+      dispatch_id: "ctx_stale_3",
+    };
+    writeFileSync(
+      world.ledger,
+      readFileSync(world.ledger, "utf8") + JSON.stringify(later) + "\n",
+      "utf8",
+    );
+    assert.match(nextStale(world).stderr, STALE_RE);
+  });
+});
+
+test("HYK-532: reservation already given back before the worker died -> re-admit the newest seat, then sweep", () => {
+  withStaleWorld((world) => {
+    finishedFirst(world);
+    const second = deliverStale(world, {
+      clock: "09:30:00",
+      droppedAt: DROPPED.late,
+      stamp: false,
+    });
+    admissionCli(world, ["complete", "--reservation-id", STALE_LABEL]);
+    sweepSeats(world, []);
+    assert.match(nextStale(world).stderr, STALE_RE);
+    admissionCli(world, [
+      "admit",
+      "--reservation-id",
+      STALE_LABEL,
+      "--cap",
+      "9",
+      "--role",
+      "CODER",
+      "--seat-key",
+      second.assignee_pane_key,
+    ]);
+    sweepSeats(world, []);
+    const next = nextStale(world);
+    assert.equal(next.status, 0, next.stderr);
+  });
+});
+
+test("HYK-532: the header reader answers like the consume tool's G1 reader", () => {
+  const pane = paneOf(1);
+  const inputs = [
+    "task_id_from_dispatch: task_a1",
+    "- task_id_from_dispatch: task_a2",
+    "1. task_id_from_dispatch: task_a3",
+    "**task_id_from_dispatch**: `task_a4`",
+    'TASK_ID_FROM_DISPATCH： "task_a5"',
+    "  task_id_from_dispatch:\ttask_a6  ",
+    "task_id_from_dispatch: task_a7 (note)",
+    "task_id_from_dispatch: task_a8\r",
+    "```\ntask_id_from_dispatch: task_fenced\n```",
+    "<!-- task_id_from_dispatch: task_commented -->",
+    "    task_id_from_dispatch: task_indented",
+    "task_id_from_dispatch: task_b1\ntask_id_from_dispatch: task_b2",
+    "note task_id_from_dispatch: task_midline",
+    "task_id_from_dispatch:\ntask_next_line",
+    "nothing here",
+    "```\ntask_id_from_dispatch: task_quoted\n```\ntask_id_from_dispatch: task_real",
+  ];
+  const answers = inputs.map((line) => {
+    const content = `dispatch_verified: yes\n\n${line}\npane_match: ${pane} == ${pane}\n`;
+    const verdict = resolveG1DispatchVerificationVerdict({
+      resultContent: content,
+      dispatchRecordVerdict: {
+        matchRecords: [
+          {
+            runtime_task_id: "task_never",
+            assignee_pane_key: pane,
+            recorded_at: "2026-08-14T00:00:00.000Z",
+          },
+        ],
+      },
+    });
+    const consumeSays = /found '([^']*)'$/.exec(verdict.reason)?.[1];
+    assert.equal(readResultRuntimeTaskId(content), consumeSays, line);
+    return consumeSays;
+  });
+  assert.ok(answers.filter(Boolean).length >= 7, String(answers));
+  assert.ok(answers.filter((a) => a === undefined).length >= 4);
+});
+
+function appendRow(world, row) {
+  writeFileSync(
+    world.ledger,
+    readFileSync(world.ledger, "utf8") + JSON.stringify(row) + "\n",
+    "utf8",
+  );
+}
+
+test("HYK-532: a later delivery of the same label to another role is not counted", () => {
+  withStaleWorld((world) => {
+    const row = finishedFirst(world);
+    appendRow(world, {
+      ...row,
+      role: "VERIFY",
+      runtime_task_id: "task_000000000009",
+      dispatch_id: "ctx_verify",
+      recorded_at: "2026-08-14T00:30:00.000Z",
+    });
+    const next = nextStale(world);
+    assert.equal(next.status, 0, next.stderr);
+  });
+});
+
+test("HYK-532: the header number is compared without letter case", () => {
+  withStaleWorld((world) => {
+    const row = deliverStale(world, {
+      clock: "09:00:30",
+      droppedAt: DROPPED.first,
+    });
+    writeStaleResult(world, row, {
+      number: row.runtime_task_id.toUpperCase(),
+    });
+    const consumed = consumeStale(world, "09:15:00");
+    assert.equal(consumed.ok, true, consumed.reason);
+    const next = nextStale(world);
+    assert.equal(next.status, 0, next.stderr);
+  });
+});
+
+// 알려진 한계: 이 라벨로 다른 워크트리의 일을 잘못 배달한 적이 있으면, 끝난 원래
+// 워크트리의 다음 배달이 거부된다. 거부 글에 적은 푸는 길을 함께 잇는다.
+test("HYK-532 known limit: another worktree's task was sent with this label -> refused here; a new worktree passes, and so does closing that seat plus two sweeps", () => {
+  withStaleWorld((world) => {
+    const row = finishedFirst(world);
+    admissionCli(world, [
+      "admit",
+      "--reservation-id",
+      STALE_LABEL,
+      "--cap",
+      "9",
+      "--role",
+      "CODER",
+      "--seat-key",
+      paneOf(2),
+    ]);
+    appendRow(world, {
+      ...row,
+      runtime_task_id: "task_000000000002",
+      dispatch_id: "ctx_elsewhere",
+      assignee_pane_key: paneOf(2),
+      recorded_at: "2026-08-14T00:30:00.000Z",
+    });
+
+    const refused = nextStale(world);
+    assert.notEqual(refused.status, 0);
+    assert.match(refused.stderr, STALE_RE);
+    assert.match(refused.stderr, /그 좌석을 닫고 .*sweep .*두 번/);
+    assert.match(refused.stderr, /새 워크트리로/);
+
+    const fresh = join(world.dir, "fresh", ".harness");
+    mkdirSync(fresh, { recursive: true });
+    writeFileSync(
+      join(fresh, "coder-task.md"),
+      `task_id: HYK-9532-stale-next\ndropped_at: 2026-08-14 10:00:00 KST\n${ONE_B_BLOCK}`,
+      "utf8",
+    );
+    const elsewhere = gateStale(world, { dir: fresh });
+    assert.equal(elsewhere.status, 0, elsewhere.stderr);
+
+    sweepSeats(world, [paneOf(2)]);
+    assert.match(nextStale(world).stderr, STALE_RE);
+    sweepSeats(world, []);
+    const next = nextStale(world);
+    assert.equal(next.status, 0, next.stderr);
+  });
+});
+
+test("HYK-532: a recovery stamped in the same millisecond as the delivery does not speak for it, one stamped a millisecond after does", () => {
+  withStaleWorld((world) => {
+    finishedFirst(world);
+    const second = deliverStale(world, {
+      clock: "09:30:00",
+      droppedAt: DROPPED.late,
+      stamp: false,
+    });
+    sweepSeats(world, []);
+    const recoveredAt = Date.parse(seatOf(world).completed_at);
+    const [firstLine] = readFileSync(world.ledger, "utf8").split("\n");
+    const deliveredAt = (ms) =>
+      writeFileSync(
+        world.ledger,
+        `${firstLine}\n${JSON.stringify({ ...second, recorded_at: new Date(ms).toISOString() })}\n`,
+        "utf8",
+      );
+    deliveredAt(recoveredAt);
+    assert.match(nextStale(world).stderr, STALE_RE);
+    deliveredAt(recoveredAt - 1);
+    const next = nextStale(world);
+    assert.equal(next.status, 0, next.stderr);
+  });
 });
