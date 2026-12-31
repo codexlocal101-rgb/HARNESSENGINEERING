@@ -93,11 +93,14 @@ import {
   readFileSync,
   lstatSync,
   mkdirSync,
+  mkdtempSync,
+  readdirSync,
   writeFileSync,
   unlinkSync,
   rmdirSync,
 } from "node:fs";
 import { execFileSync } from "node:child_process";
+import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const INVENTORY_PATH = fileURLToPath(
@@ -617,45 +620,115 @@ test("MUTATION (3R P1): non-확실 axis with a fabricated repo-relative evidence
 // any environment, local or CI, with no dependency on `.harness/` or any
 // other local-only path.
 //
-// It is written under `scripts/check/.tmp-fixtures/`, a directory this
-// round adds to `.gitignore` for exactly this purpose (NOT `.harness/` --
-// coder-task.md §0 forbids touching the live `.harness/` this round's own
-// task/result files live under). Being `.gitignore`d matters here for a
-// second, independent reason discovered while proving this fix against the
-// full CI-canonical sweep (scripts/check/hyk359-ambient-env-regression.test.mjs):
-// several other test files snapshot `git status --porcelain` of the whole
-// repo before/after their own run and assert it is unchanged. `git status
-// --porcelain` (no `--ignored`) never lists ignored paths, so a file
-// created and removed here mid-sweep is invisible to those unrelated
-// snapshots -- an earlier version of this fix wrote directly into
+// It must be somewhere `.gitignore`d (NOT `.harness/`, the live round
+// folder), for a second, independent reason discovered while proving that
+// fix against the full CI-canonical sweep
+// (scripts/check/hyk359-ambient-env-regression.test.mjs): several other test
+// files snapshot `git status --porcelain` of the whole repo before/after
+// their own run and assert it is unchanged. An earlier version wrote into
 // `scripts/check/` (untracked but NOT ignored) and transiently broke that
-// invariant for whichever other file's snapshot raced against this one's
-// create/remove window. It is removed again in the `after()` hook below.
+// invariant. `.omc/` is ignored, so those snapshots never see the sample.
+//
+// HYK-533: it must also be outside `scripts/`. It used to sit in an ignored
+// folder under `scripts/check/`, where a test that lists or recursively
+// copies that folder could hit the file as it was being removed. `.omc/`
+// keeps the sample inside the repository, untracked and ignored, and is
+// created here when a fresh clone does not have it.
+//
+// The path is spelled `scripts/../.omc/...` on purpose: a tracking check that
+// trusts anything starting with `scripts/` still has to fail on this sample.
+const OMC_DIR = resolveRepoRelativePath(".omc");
+const SAMPLE_HOME_NAME = "hyk271-untracked-sample";
+const SAMPLE_HOME = join(OMC_DIR, SAMPLE_HOME_NAME);
+// left in SAMPLE_HOME when a run had to create `.omc/`, so that whichever of
+// two overlapping runs finishes last removes it
+const MADE_OMC_MARK = "made-omc";
+
+function placeUntrackedSample() {
+  for (let attempt = 1; ; attempt += 1) {
+    const madeOmc = mkdirSync(OMC_DIR, { recursive: true }) !== undefined;
+    try {
+      mkdirSync(SAMPLE_HOME, { recursive: true });
+      if (madeOmc) writeFileSync(join(SAMPLE_HOME, MADE_OMC_MARK), "");
+      const dir = mkdtempSync(join(SAMPLE_HOME, "run-"));
+      const relPath = `scripts/../.omc/${SAMPLE_HOME_NAME}/${basename(dir)}/self-generated.tmp`;
+      const absPath = resolveRepoRelativePath(relPath);
+      writeFileSync(
+        absPath,
+        "self-generated antagonistic fixture for HYK-271-ci-fixture-5 -- exists on disk, never git-added, untracked by construction\n",
+      );
+      return { relPath, absPath, dir };
+    } catch (err) {
+      // a concurrent run removed an empty parent between two of these calls
+      if (err.code !== "ENOENT" || attempt >= 5) throw err;
+    }
+  }
+}
+
+function removeIfPossible(remove, path) {
+  try {
+    remove(path);
+  } catch {
+    // already removed, or a concurrent run still uses the folder
+  }
+}
+
+function onlyTheMarkIsLeft() {
+  try {
+    return readdirSync(SAMPLE_HOME).join() === MADE_OMC_MARK;
+  } catch {
+    return false;
+  }
+}
+
+function removeUntrackedSample({ absPath, dir }) {
+  removeIfPossible(unlinkSync, absPath);
+  removeIfPossible(rmdirSync, dir);
+  const removeOmc = onlyTheMarkIsLeft();
+  if (removeOmc) {
+    removeIfPossible(unlinkSync, join(SAMPLE_HOME, MADE_OMC_MARK));
+  }
+  removeIfPossible(rmdirSync, SAMPLE_HOME);
+  if (removeOmc) removeIfPossible(rmdirSync, OMC_DIR);
+}
+
+const SELF_GENERATED_UNTRACKED_FIXTURE = placeUntrackedSample();
 const SELF_GENERATED_UNTRACKED_FIXTURE_REL_PATH =
-  "scripts/check/.tmp-fixtures/hyk271-ci-fixture-5-self-generated.tmp";
-const SELF_GENERATED_UNTRACKED_FIXTURE_ABS_PATH = resolveRepoRelativePath(
-  SELF_GENERATED_UNTRACKED_FIXTURE_REL_PATH,
-);
-const SELF_GENERATED_UNTRACKED_FIXTURE_DIR_ABS_PATH = resolveRepoRelativePath(
-  "scripts/check/.tmp-fixtures",
-);
-mkdirSync(SELF_GENERATED_UNTRACKED_FIXTURE_DIR_ABS_PATH, { recursive: true });
-writeFileSync(
-  SELF_GENERATED_UNTRACKED_FIXTURE_ABS_PATH,
-  "self-generated antagonistic fixture for HYK-271-ci-fixture-5 -- exists on disk, never git-added, untracked by construction\n",
-);
-after(() => {
+  SELF_GENERATED_UNTRACKED_FIXTURE.relPath;
+const SELF_GENERATED_UNTRACKED_FIXTURE_ABS_PATH =
+  SELF_GENERATED_UNTRACKED_FIXTURE.absPath;
+after(() => removeUntrackedSample(SELF_GENERATED_UNTRACKED_FIXTURE));
+
+function listCheckDir() {
+  return readdirSync(resolveRepoRelativePath("scripts/check"), {
+    recursive: true,
+  })
+    .map(String)
+    .sort();
+}
+
+test("untracked sample: at the moment it is placed, scripts/check lists what it listed before, and git ignores the sample", () => {
+  const before = listCheckDir();
+  const sample = placeUntrackedSample();
   try {
-    unlinkSync(SELF_GENERATED_UNTRACKED_FIXTURE_ABS_PATH);
-  } catch {
-    // already removed -- nothing to clean up
+    assert.deepEqual(listCheckDir(), before);
+    assert.doesNotThrow(() => lstatSync(sample.absPath));
+    // exit status 0 only when the path is ignored
+    assert.doesNotThrow(() =>
+      execFileSync("git", ["check-ignore", "-q", "--", sample.relPath], {
+        cwd: REPO_ROOT,
+        stdio: "ignore",
+      }),
+    );
+  } finally {
+    removeUntrackedSample(sample);
   }
-  try {
-    rmdirSync(SELF_GENERATED_UNTRACKED_FIXTURE_DIR_ABS_PATH);
-  } catch {
-    // not empty (a concurrent run also using it) or already removed --
-    // leaving an empty, gitignored directory behind is harmless either way
-  }
+});
+
+test("checkGitTracked: a name under scripts/check that does not exist is not tracked", () => {
+  assert.deepEqual(checkGitTracked("scripts/check/hyk533-no-such-file.tmp"), {
+    tracked: false,
+  });
 });
 
 // HYK-271-tracked-4 (Q2, antagonistic sample -- the exact P1 this round
