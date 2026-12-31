@@ -265,7 +265,11 @@ function consumeBlockedAfterRedelivery(t, dir, resultNumber) {
   process.env.ADMISSION_LEDGER_PATH = ledgerPath;
   let result;
   try {
-    result = checkRelayHandshake({ role: "coder", harnessDir: dir });
+    result = checkRelayHandshake({
+      role: "coder",
+      harnessDir: dir,
+      now: Date.parse("2026-08-08T22:00:00+09:00"),
+    });
   } finally {
     if (prev === undefined) delete process.env.ADMISSION_LEDGER_PATH;
     else process.env.ADMISSION_LEDGER_PATH = prev;
