@@ -17,10 +17,11 @@ import {
   mkdirSync,
   writeFileSync,
   readFileSync,
+  readdirSync,
   rmSync,
 } from "node:fs";
 import { join, dirname } from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import { tmpdir } from "node:os";
 import {
   resolveDeliveredSeat,
@@ -542,9 +543,10 @@ test("resolveDeliveredSeat: infra-fallback spec matching TWO OR MORE candidates 
 // 증명한다. HYK-412-stuck-retire-2가 이미 굳힌 관례
 // (hyk412-never-consumed-retire-core.test.mjs)를 그대로 따른다: 실
 // 소스를 읽기 전용으로만 열어(readFileSync) 마커 한 줄을 잘라낸
-// 문자열을 **같은 디렉터리**(scripts/relay/adapters/ -- orca-adapter.mjs
-// 의 상대 import들이 그대로 풀리려면 같은 깊이여야 한다, 원본 파일의
-// import 목록 참조)의 새 파일에 써서(writeFileSync) 동적 import한다 --
+// 문자열을 **임시 폴더**의 새 파일에 써서(writeFileSync) 동적 import한다.
+// 사본은 저장소 밖이라 상대 import는 원본 파일의 file URL로 바꿔 둔다
+// (rewriteRelativeImports). 저장소의 scripts 아래에 사본을 두면 그 폴더를
+// 목록 뜬 뒤 읽는 시험이 삭제와 겹쳐 ENOENT로 빨개진다(HYK-533).
 // 실 파일은 이 시험 도중 단 한 번도 쓰기로 열리지 않으므로 원복은
 // "구성상" 보장된다(끝에서 재확인한다).
 //
@@ -555,6 +557,81 @@ test("resolveDeliveredSeat: infra-fallback spec matching TWO OR MORE candidates 
 const ADAPTER_PATH = join(HERE, "orca-adapter.mjs");
 const PRIMARY_AXIS_MARKER =
   "if (viaReceipt.ok || !viaReceipt.infra) return viaReceipt;";
+
+// 바꾸는 모양은 지금 원본이 쓰는 `import … from "./…"` 하나뿐이다. 그 밖의 상대
+// 경로가 남으면 사본이 엉뚱한 오류를 내기 전에 여기서 이름을 대고 멈춘다.
+const RELATIVE_FROM_IMPORT =
+  /^(import\s[^;"'`]*?\sfrom\s+)"(\.{1,2}\/[^"\n]*)"/gm;
+const LEFT_RELATIVE = /["'`]\.{1,2}\/[^"'`\n]*|import\.meta\.url/g;
+
+function rewriteRelativeImports(source) {
+  const base = pathToFileURL(ADAPTER_PATH);
+  const rewritten = source.replace(
+    RELATIVE_FROM_IMPORT,
+    (_, head, specifier) => `${head}"${new URL(specifier, base).href}"`,
+  );
+  const left = rewritten.match(LEFT_RELATIVE);
+  if (left) {
+    throw new Error(`못 바꾼 상대 경로: ${left.join(" | ")}`);
+  }
+  return rewritten;
+}
+
+function adapterCopyPath(copyDir) {
+  return join(copyDir, `orca-adapter.hyk413-2r-mutant-${process.pid}.mjs`);
+}
+
+async function importAdapterCopy(source, copyPath) {
+  writeFileSync(copyPath, rewriteRelativeImports(source), "utf8");
+  return import(pathToFileURL(copyPath).href);
+}
+
+// `hyk153c2-` 파일은 engine-adapter-registry.test.mjs가 자기 시험 동안 놓는 것이라
+// 동시 실행에서 이 비교에 끼지 않게 뺀다.
+function listAdapterDir() {
+  return readdirSync(HERE)
+    .filter((name) => !name.startsWith("hyk153c2-"))
+    .sort();
+}
+
+test("adapter copy: at the moment the copy is imported, scripts/relay/adapters lists exactly what it listed before", async () => {
+  const before = listAdapterDir();
+  const copyDir = mkdtempSync(join(SCRATCH_ROOT, "listing-"));
+  try {
+    const copy = await importAdapterCopy(
+      readFileSync(ADAPTER_PATH, "utf8"),
+      adapterCopyPath(copyDir),
+    );
+    assert.equal(typeof copy.resolveDeliveredSeat, "function");
+    assert.deepEqual(listAdapterDir(), before);
+  } finally {
+    rmSync(copyDir, { recursive: true, force: true });
+  }
+});
+
+test("adapter copy: a relative path the rewrite does not handle fails by naming it", () => {
+  const unhandled = [
+    ['import "./side-effect.mjs";', "./side-effect.mjs"],
+    ['export { a } from "./re-export.mjs";', "./re-export.mjs"],
+    ["import { b } from './single-quote.mjs';", "./single-quote.mjs"],
+    ["import { c }\n  from\n  `./multi-line.mjs`;", "./multi-line.mjs"],
+    ['const d = await import("../called.mjs");', "../called.mjs"],
+    ['const e = new URL("x", import.meta.url);', "import.meta.url"],
+  ];
+  for (const [source, named] of unhandled) {
+    assert.throws(
+      () => rewriteRelativeImports(source),
+      (err) =>
+        err.message.includes("못 바꾼 상대 경로") &&
+        err.message.includes(named),
+      source,
+    );
+  }
+  assert.equal(
+    rewriteRelativeImports('import {\n  f,\n} from "../handled.mjs";'),
+    `import {\n  f,\n} from "${new URL("../handled.mjs", pathToFileURL(ADAPTER_PATH)).href}";`,
+  );
+});
 
 test("★MUTATION: cutting the receipt-ledger-primary line makes the SAME no-worktree-line spec sample fail again (RED without the new axis) -- proves the axis is causally load-bearing, then byte-identical restore of the REAL source", async () => {
   const src = readFileSync(ADAPTER_PATH, "utf8");
@@ -570,14 +647,11 @@ test("★MUTATION: cutting the receipt-ledger-primary line makes the SAME no-wor
   const mutated = src.slice(0, markerStart) + src.slice(lineEnd + 1);
   assert.notEqual(mutated, src, "mutation must actually change the source");
 
-  const mutantPath = join(
-    HERE,
-    `orca-adapter.hyk413-2r-mutant-${process.pid}.mjs`,
-  );
+  const copyDir = mkdtempSync(join(SCRATCH_ROOT, "mutant-"));
   try {
-    writeFileSync(mutantPath, mutated, "utf8");
-    const mutantModule = await import(
-      `file://${mutantPath}?t=${Date.now()}-${Math.random()}`
+    const mutantModule = await importAdapterCopy(
+      mutated,
+      adapterCopyPath(copyDir),
     );
 
     // Same fixture shape as the "PRIMARY" test above (valid ledger receipt
@@ -628,7 +702,7 @@ test("★MUTATION: cutting the receipt-ledger-primary line makes the SAME no-wor
       );
     });
   } finally {
-    rmSync(mutantPath, { force: true });
+    rmSync(copyDir, { recursive: true, force: true });
   }
 
   // Restoration proof: the real source file was only ever opened for
