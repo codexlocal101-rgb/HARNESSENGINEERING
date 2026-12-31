@@ -223,19 +223,21 @@ function blankKeepingNewlines(text) {
   return text.replace(/[^\n]/g, " ");
 }
 
-function maskFencedBlocks(content) {
+function maskFencedBlocks(content, { wideIndent = false } = {}) {
+  const fenceOpenRe = wideIndent ? FENCE_OPEN_WIDE_RE : FENCE_OPEN_RE;
+  const closerIndentPart = wideIndent ? "[ \\t]*" : " {0,3}";
   let fence = null;
   return content
     .split("\n")
     .map((line) => {
       if (fence === null) {
-        const opened = FENCE_OPEN_RE.exec(line);
+        const opened = fenceOpenRe.exec(line);
         if (!opened) return line;
         fence = { char: opened[1][0], len: opened[1].length };
         return blankKeepingNewlines(line);
       }
       const closer = new RegExp(
-        `^ {0,3}\\${fence.char}{${fence.len},}[ \t\r]*$`,
+        `^${closerIndentPart}\\${fence.char}{${fence.len},}[ \t\r]*$`,
       );
       if (closer.test(line)) fence = null;
       return blankKeepingNewlines(line);
@@ -1187,6 +1189,131 @@ function verifyRetirementEvidence({
   return { ok: true };
 }
 
+// HYK-534: 예약은 라벨 하나에 하나라, 앞 배달의 결과를 다시 소비하면 지금 일하는
+// 배달의 자리가 반납된다. 그래서 반납 직전에 결과 머리의 배달 번호를 그 라벨 · 역할의
+// 가장 새 영수증 줄과 견준다. 머리 줄 읽는 규칙은 relay-handshake.mjs 의 G1 · dispatch-
+// gate-decision.mjs 의 readResultRuntimeTaskId 와 같아야 한다(들이면 이 파일을 낱개로
+// 복사해 돌리는 시험이 깨져 복제 · 세 답은 admission-completion-adapter.test.mjs 가 댄다).
+const RESULT_DISPATCH_TASK_ID_RE_G =
+  /^[ \t]*(?:[-*+][ \t]+|\d+\.[ \t]+)?\*{0,2}task_id_from_dispatch\*{0,2}[ \t]*[:：][ \t]*(\S.*?)[ \t]*$/gim;
+const FENCE_OPEN_WIDE_RE = /^[ \t]*(`{3,}|~{3,})/;
+const INDENTED_CODE_LINE_RE = /^(?: {4,}|\t)\S/;
+const RESULT_ROLES = ["coder", "review", "verify", "pm"];
+
+function maskIndentedCodeBlocks(content) {
+  const lines = content.split("\n");
+  let i = 0;
+  while (i < lines.length) {
+    const blankBefore = i === 0 || lines[i - 1].trim() === "";
+    if (blankBefore && INDENTED_CODE_LINE_RE.test(lines[i])) {
+      let j = i;
+      while (j < lines.length && INDENTED_CODE_LINE_RE.test(lines[j])) {
+        lines[j] = blankKeepingNewlines(lines[j]);
+        j += 1;
+      }
+      i = j;
+      continue;
+    }
+    i += 1;
+  }
+  return lines.join("\n");
+}
+
+function readResultDispatchTaskId(resultText) {
+  const scan = maskHtmlComments(
+    maskIndentedCodeBlocks(maskFencedBlocks(resultText, { wideIndent: true })),
+  );
+  const matches = [...scan.matchAll(RESULT_DISPATCH_TASK_ID_RE_G)];
+  if (matches.length !== 1) return undefined;
+  return matches[0][1]
+    .trim()
+    .replace(/^[`'"*]+/, "")
+    .replace(/[`'"*]+$/, "")
+    .trim();
+}
+export { readResultDispatchTaskId as __probeReadResultDispatchTaskId };
+
+// 정상 완료는 역할을 넘겨받지 않는다 -- 이 라벨을 되울리는 결과 파일이 하나일 때만
+// 그것을 «반납의 근거» 로 본다(0 · 2개 이상은 못 정함).
+function findResultForRelease(harnessDir, reservationId, role) {
+  const roles = isNonEmptyString(role) ? [role.toLowerCase()] : RESULT_ROLES;
+  const hits = [];
+  for (const name of roles) {
+    let text;
+    try {
+      text = readFileSync(join(harnessDir, `${name}.md`), "utf8");
+    } catch {
+      continue;
+    }
+    const echoed = resolveEchoedTaskId(text);
+    if (echoed.ok && echoed.id === reservationId) {
+      hits.push({ role: name.toUpperCase(), text });
+    }
+  }
+  return hits.length === 1 ? hits[0] : null;
+}
+
+function readReceiptPointer(harnessDir) {
+  try {
+    return readFileSync(
+      join(harnessDir, "dispatch-receipt-path.txt"),
+      "utf8",
+    ).trim();
+  } catch {
+    return "";
+  }
+}
+
+function findNewestDelivery(receiptPath, role, label) {
+  let raw;
+  try {
+    raw = readFileSync(receiptPath, "utf8");
+  } catch {
+    return null;
+  }
+  let newest = null;
+  for (const line of raw.split("\n")) {
+    let rec;
+    try {
+      rec = JSON.parse(line);
+    } catch {
+      continue;
+    }
+    if (String(rec?.role).toUpperCase() !== role) continue;
+    if (rec.harness_task_label === label) newest = rec;
+  }
+  return isNonEmptyString(newest?.runtime_task_id) ? newest : null;
+}
+
+// 앞 배달의 결과면 거부 하나, 아니거나 견줄 수 없으면 null(옛 답 그대로). 은퇴 반납은
+// 자기 증거 축이 따로라 견주지 않는다.
+function checkStaleResultRelease({
+  reason,
+  harnessDir,
+  role,
+  reservationId,
+  receiptPath,
+}) {
+  if (reason === COMPLETION_REASON.RETIREMENT_RELEASED) return null;
+  if (!isNonEmptyString(harnessDir)) return null;
+  const result = findResultForRelease(harnessDir, reservationId, role);
+  const ledgerPath = [
+    receiptPath,
+    readReceiptPointer(harnessDir),
+    process.env.DISPATCH_RECEIPT_PATH,
+  ].find(isNonEmptyString);
+  if (!result || !ledgerPath) return null;
+  const found = readResultDispatchTaskId(result.text);
+  const newest = findNewestDelivery(ledgerPath, result.role, reservationId);
+  if (!found || !newest) return null;
+  if (newest.runtime_task_id.toLowerCase() === found.toLowerCase()) return null;
+  return {
+    ok: false,
+    reasonCode: "STALE_DISPATCH_RESULT",
+    reason: `admission-completion-adapter: STALE_DISPATCH_RESULT (HYK-534) -- label='${reservationId}' role=${result.role} 결과 파일의 task_id_from_dispatch '${found}' 는 가장 새 배달의 번호 '${newest.runtime_task_id}' 와 다르다(앞 배달의 결과). 가장 새 배달의 자리 = ${newest.assignee_pane_key ?? "(영수증에 없음)"} -- 그 배달의 워커가 끝나면 그 결과를 소비하고, 결과 없이 죽었으면 그 좌석을 닫고 admission-cli sweep 을 두 번 한다 -- reservation '${reservationId}' NOT released`,
+  };
+}
+
 // HYK-342/HYK-249: `reason` is a NEW, optional field threaded straight
 // through to completeReservation's own `args.reason` (admission-ledger-
 // core.mjs) -- see that function's header for the stamping contract. Every
@@ -1283,6 +1410,14 @@ export function completeAdmissionReservation({
     ledgerPath,
   });
   if (evidenceFailure) return evidenceFailure;
+  const staleFailure = checkStaleResultRelease({
+    reason,
+    harnessDir,
+    role,
+    reservationId,
+    receiptPath,
+  });
+  if (staleFailure) return staleFailure;
   const outcome = withLedgerLock(ledgerPath, lockPath, (readResult) => {
     if (!readResult.ok) {
       return {

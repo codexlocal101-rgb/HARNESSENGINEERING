@@ -22,6 +22,10 @@ import {
   admitReservation,
   sweepAndRecover,
 } from "../supervisor/admission-ledger-core.mjs";
+import { __probeReadResultDispatchTaskId } from "./admission-completion-adapter.mjs";
+import { withIsolatedAmbientLedgerEnv } from "./admission-ledger-env-isolation.mjs";
+import { readResultRuntimeTaskId } from "./dispatch-gate-decision.mjs";
+import { resolveG1DispatchVerificationVerdict } from "./relay-handshake.mjs";
 
 function tmpPaths() {
   const dir = mkdtempSync(join(tmpdir(), "admission-completion-adapter-test-"));
@@ -1307,4 +1311,215 @@ test("HYK-224-3R §3: a SUCCESSFUL completion does NOT write an audit-failure re
     else delete process.env.ADMISSION_LOCK_PATH;
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+// HYK-534: 앞 배달의 결과를 다시 소비해도 지금 배달의 자리는 반납되지 않는다.
+const S_LABEL = "HYK-9534-a-1";
+const S_SEAT = "seat-second";
+const S_NOW = "2026-08-08T00:00:00.000Z";
+const sRow = (runtimeTaskId, extra = {}) =>
+  JSON.stringify({
+    role: "CODER",
+    harness_task_label: S_LABEL,
+    runtime_task_id: runtimeTaskId,
+    assignee_pane_key: S_SEAT,
+    ...extra,
+  });
+const sResult = (head, tail = "") =>
+  `${head}role: CODER\ntask_id: ${S_LABEL}\n${tail}`;
+const sHead = (id) => `task_id_from_dispatch: ${id}\n`;
+
+// rows=null 은 «영수증 파일이 없음», where 는 영수증 자리를 알리는 길이다.
+function releaseCell({
+  result = sResult(sHead("task_first")),
+  rows = [sRow("task_first"), sRow("task_second")],
+  where = "arg",
+  extraFiles = {},
+  reason,
+  role,
+}) {
+  const { dir, ledger, lock } = tmpPaths();
+  try {
+    const admitted = admitReservation(createEmptyLedger(S_NOW), {
+      reservationId: S_LABEL,
+      cap: 1,
+      now: S_NOW,
+      role: "CODER",
+      seatKey: S_SEAT,
+    });
+    writeFileSync(ledger, JSON.stringify(admitted.ledger), "utf8");
+    const receipts = join(dir, "dispatch-receipts.jsonl");
+    if (rows) writeFileSync(receipts, `${rows.join("\n")}\n`, "utf8");
+    writeFileSync(join(dir, "coder.md"), result, "utf8");
+    for (const [name, content] of Object.entries(extraFiles)) {
+      writeFileSync(join(dir, name), content, "utf8");
+    }
+    if (where === "pointer") {
+      writeFileSync(join(dir, "dispatch-receipt-path.txt"), `${receipts}\n`);
+    }
+    const outcome = withIsolatedAmbientLedgerEnv(() => {
+      if (where === "env") process.env.DISPATCH_RECEIPT_PATH = receipts;
+      return completeAdmissionReservation({
+        reservationId: S_LABEL,
+        ledgerPath: ledger,
+        lockPath: lock,
+        harnessDir: dir,
+        reason,
+        role,
+        receiptPath: where === "arg" ? receipts : undefined,
+      });
+    });
+    const status = JSON.parse(readFileSync(ledger, "utf8")).reservations[
+      S_LABEL
+    ].status;
+    return { outcome, status };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
+function assertRefused(cell) {
+  const { outcome, status } = releaseCell(cell);
+  assert.equal(outcome.ok, false);
+  assert.equal(outcome.reasonCode, "STALE_DISPATCH_RESULT");
+  assert.equal(status, "ACTIVE");
+  return outcome.reason;
+}
+
+function assertReleased(cell) {
+  const { outcome, status } = releaseCell(cell);
+  assert.equal(outcome.ok, true, outcome.reason);
+  assert.equal(status, "COMPLETED");
+}
+
+const S_BLOCKED = {
+  reason: "BLOCKED_TERMINATION_RELEASED",
+  role: "coder",
+};
+const sBlockedResult = (id) =>
+  sResult(sHead(id), "\n>>> BLOCKED: synthetic stop\n");
+
+test("HYK-534: 앞 배달의 완료 결과는 둘째 자리를 반납하지 않고, 라벨 · 두 번호 · 새 배달의 자리를 적어 거부한다", () => {
+  for (const where of ["arg", "pointer", "env"]) {
+    const reason = assertRefused({ where });
+    assert.ok(reason.startsWith("admission-completion-adapter: "));
+    for (const word of [S_LABEL, "'task_first'", "'task_second'", S_SEAT]) {
+      assert.ok(reason.includes(word), `${where}: ${word} 없음: ${reason}`);
+    }
+  }
+});
+
+test("HYK-534: 앞 배달의 정지 결과도 같은 거부다", () => {
+  const reason = assertRefused({
+    ...S_BLOCKED,
+    result: sBlockedResult("task_first"),
+  });
+  assert.match(reason, /'task_first'[\s\S]*'task_second'/);
+});
+
+test("HYK-534: 가장 새 배달의 완료 · 정지 결과는 반납된다(번호 대소문자 · 값 장식 무관)", () => {
+  for (const id of ["task_second", "TASK_SECOND", "`task_second`"]) {
+    assertReleased({ result: sResult(sHead(id)) });
+  }
+  assertReleased({ ...S_BLOCKED, result: sBlockedResult("task_second") });
+});
+
+test("HYK-534: 견줄 수 없으면 옛 답 -- 머리 번호 없음 · 여럿", () => {
+  assertReleased({ result: sResult("") });
+  assertReleased({
+    result: sResult(`${sHead("task_first")}${sHead("task_second")}`),
+  });
+});
+
+test("HYK-534: 견줄 수 없으면 옛 답 -- 장부 자리 모름 · 장부 못 읽음", () => {
+  assertReleased({ where: "none" });
+  assertReleased({ rows: null });
+});
+
+test("HYK-534: 견줄 수 없으면 옛 답 -- 그 라벨의 줄 없음 · 가장 새 줄에 번호 없음", () => {
+  assertReleased({
+    rows: [sRow("task_second", { harness_task_label: "HYK-9534-z-1" })],
+  });
+  assertReleased({ rows: [sRow("task_first"), sRow(undefined)] });
+});
+
+test("HYK-534: 견줄 수 없으면 옛 답 -- 정상 완료에서 같은 라벨의 결과 파일이 역할 둘", () => {
+  assertReleased({
+    extraFiles: {
+      "review.md": `role: REVIEW\ntask_id: ${S_LABEL}\n${sHead("task_first")}`,
+    },
+  });
+});
+
+test("HYK-534: 다른 라벨을 되울리는 다른 역할의 결과 파일은 판정을 흐리지 않는다", () => {
+  assertRefused({
+    extraFiles: { "review.md": "role: REVIEW\ntask_id: HYK-9534-z-1\n" },
+  });
+});
+
+test("HYK-534: 다른 역할의 같은 라벨 줄은 세지 않는다", () => {
+  assertReleased({
+    result: sResult(sHead("task_second")),
+    rows: [sRow("task_second"), sRow("task_review", { role: "REVIEW" })],
+  });
+});
+
+test("HYK-534: 영수증의 깨진 줄 · 빈 값 줄은 건너뛰고 견준다", () => {
+  assertRefused({
+    rows: [sRow("task_first"), "{broken", "null", sRow("task_second")],
+  });
+});
+
+test("HYK-534: 들여쓴 코드 · 울타리 안의 번호 줄은 머리 번호로 세지 않는다", () => {
+  const quoted = `\n    ${sHead("task_second")}\n\`\`\`\n${sHead("task_second")}\`\`\`\n`;
+  assertRefused({ result: sResult(sHead("task_first"), quoted) });
+});
+
+test("HYK-534: 머리 번호 읽기는 소비 도구(G1) · 배달 게이트와 같은 답이다", () => {
+  const v = "task_abc";
+  const k = "task_id_from_dispatch";
+  const shapes = [
+    `${k}: ${v}`,
+    `- **${k}**: \`${v}\``,
+    `1. ${k.toUpperCase()}： "${v}"`,
+    `**${k}: ${v}**`,
+    `${k}:`,
+    `${k}: ${v}\n${k}: task_other`,
+    `\`\`\`\n${k}: ${v}\n\`\`\``,
+    `- item\n\n      ~~~\n      ${k}: q\n      ~~~\n${k}: ${v}`,
+    `text\n        ~~~\n${k}: q\n        ~~~\n${k}: ${v}`,
+    `<!--\n${k}: ${v}\n-->`,
+    `a \`<!--\` b\n${k}: ${v}`,
+    `para\n\n    ${k}: ${v}`,
+    `para\n    ${k}: ${v}`,
+    `    ${k}: ${v}`,
+    `> ${k}: ${v}`,
+    `a\r\n${k}: ${v}\r\nb`,
+    `\`\`\`\n${k}: ${v}`,
+  ];
+  const sentinel = {
+    ok: true,
+    matchRecords: [
+      {
+        recorded_at: S_NOW,
+        runtime_task_id: "__none__",
+        assignee_pane_key: "x",
+      },
+    ],
+  };
+  const consumeToolValue = (text) => {
+    const { reason } = resolveG1DispatchVerificationVerdict({
+      resultContent: `dispatch_verified: yes\n\n${text}`,
+      dispatchRecordVerdict: sentinel,
+    });
+    return /expected '__none__'[\s\S]*found '([\s\S]*)'$/.exec(reason)?.[1];
+  };
+  let read = 0;
+  for (const text of shapes) {
+    const mine = __probeReadResultDispatchTaskId(text);
+    assert.equal(mine, readResultRuntimeTaskId(text), JSON.stringify(text));
+    assert.equal(mine, consumeToolValue(text), JSON.stringify(text));
+    if (mine) read += 1;
+  }
+  assert.ok(read >= 7, `값이 읽힌 모양이 너무 적다: ${read}`);
 });
