@@ -1219,10 +1219,14 @@ function maskIndentedCodeBlocks(content) {
   return lines.join("\n");
 }
 
-function readResultDispatchTaskId(resultText) {
-  const scan = maskHtmlComments(
+function maskResultHeader(resultText) {
+  return maskHtmlComments(
     maskIndentedCodeBlocks(maskFencedBlocks(resultText, { wideIndent: true })),
   );
+}
+
+function readResultDispatchTaskId(resultText) {
+  const scan = maskResultHeader(resultText);
   const matches = [...scan.matchAll(RESULT_DISPATCH_TASK_ID_RE_G)];
   if (matches.length !== 1) return undefined;
   return matches[0][1]
@@ -1232,6 +1236,48 @@ function readResultDispatchTaskId(resultText) {
     .trim();
 }
 export { readResultDispatchTaskId as __probeReadResultDispatchTaskId };
+
+// HYK-535: 같은 Orca 번호가 좌석 둘에 배달되면 번호로는 못 갈라, 결과 머리의 좌석도 본다.
+// 줄과 토큰을 읽는 규칙은 relay-handshake.mjs 의 G1(pane_match)과 같아야 한다(복제 ·
+// 두 답은 admission-completion-adapter.test.mjs 가 댄다).
+const RESULT_PANE_MATCH_RE_G =
+  /^[ \t]*(?:[-*+][ \t]+|\d+\.[ \t]+)?\*{0,2}pane_match\*{0,2}[ \t]*[:：][ \t]*\*{0,2}[ \t]*(\S.*?)[ \t]*$/gim;
+const RESULT_PANE_TOKEN_RE_G =
+  /(?<![0-9A-Za-z_:-])[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}(?![0-9A-Za-z_:-])/gi;
+
+// 줄이 하나이고 그 안의 pane key 가 모두 같은 값일 때만 좌석을 안다.
+function readResultPaneSeat(resultText) {
+  const scan = maskResultHeader(resultText);
+  const matches = [...scan.matchAll(RESULT_PANE_MATCH_RE_G)];
+  if (matches.length !== 1) return undefined;
+  const seats = matches[0][1].match(RESULT_PANE_TOKEN_RE_G) ?? [];
+  const first = seats[0]?.toLowerCase();
+  return seats.every((s) => s.toLowerCase() === first) ? seats[0] : undefined;
+}
+export { readResultPaneSeat as __probeReadResultPaneSeat };
+
+// 결과가 적은 좌석이 가장 새 줄의 좌석과 다르면 그 좌석, 같거나 못 견주면 undefined.
+function findOtherSeat(resultText, newest) {
+  const seat = readResultPaneSeat(resultText);
+  if (!seat || !isNonEmptyString(newest.assignee_pane_key)) return undefined;
+  const same = seat.toLowerCase() === newest.assignee_pane_key.toLowerCase();
+  return same ? undefined : seat;
+}
+
+// 무엇이 다른지와 푸는 길 셋. 새 워크트리의 조건은 배달 게이트 거부 글 ⑶ 과 같다.
+function buildStaleReleaseReason({
+  reservationId,
+  role,
+  found,
+  newest,
+  otherSeat,
+}) {
+  const what = otherSeat
+    ? `번호 '${newest.runtime_task_id}' 는 가장 새 배달의 것과 같고 좌석이 다르다 -- 결과 파일의 pane_match 좌석 '${otherSeat}' (task_id_from_dispatch '${found}' · 같은 번호가 좌석 둘에 배달됐다: 앞 좌석의 결과이거나 좌석을 잘못 적었다)`
+    : `결과 파일의 task_id_from_dispatch '${found}' 는 가장 새 배달의 번호 '${newest.runtime_task_id}' 와 다르다(앞 배달의 결과이거나 번호를 잘못 적었다)`;
+  const typo = otherSeat ? "좌석(pane_match)을" : "번호를";
+  return `admission-completion-adapter: STALE_DISPATCH_RESULT (HYK-534) -- label='${reservationId}' role=${role} ${what}. 가장 새 배달의 자리 = ${newest.assignee_pane_key ?? "(영수증에 없음)"} -- 푸는 길: 그 배달의 작업자가 끝나면 그 결과를 소비한다. ${typo} 잘못 적었으면 바로 적고 다시 소비한다. 결과 없이 죽었으면 그 좌석을 닫고 admission-cli sweep 을 두 번 한 뒤, 아직 배달한 적 없는 라벨의 다음 배달이면 결과 파일이 없는 새 워크트리로 한다 -- reservation '${reservationId}' NOT released`;
+}
 
 // 정상 완료는 역할을 넘겨받지 않는다 -- 이 라벨을 되울리는 결과 파일이 하나일 때만
 // 그것을 «반납의 근거» 로 본다(0 · 2개 이상은 못 정함).
@@ -1306,11 +1352,20 @@ function checkStaleResultRelease({
   const found = readResultDispatchTaskId(result.text);
   const newest = findNewestDelivery(ledgerPath, result.role, reservationId);
   if (!found || !newest) return null;
-  if (newest.runtime_task_id.toLowerCase() === found.toLowerCase()) return null;
+  const sameNumber =
+    newest.runtime_task_id.toLowerCase() === found.toLowerCase();
+  const otherSeat = sameNumber ? findOtherSeat(result.text, newest) : undefined;
+  if (sameNumber && !otherSeat) return null;
   return {
     ok: false,
     reasonCode: "STALE_DISPATCH_RESULT",
-    reason: `admission-completion-adapter: STALE_DISPATCH_RESULT (HYK-534) -- label='${reservationId}' role=${result.role} 결과 파일의 task_id_from_dispatch '${found}' 는 가장 새 배달의 번호 '${newest.runtime_task_id}' 와 다르다(앞 배달의 결과). 가장 새 배달의 자리 = ${newest.assignee_pane_key ?? "(영수증에 없음)"} -- 그 배달의 워커가 끝나면 그 결과를 소비하고, 결과 없이 죽었으면 그 좌석을 닫고 admission-cli sweep 을 두 번 한다 -- reservation '${reservationId}' NOT released`,
+    reason: buildStaleReleaseReason({
+      reservationId,
+      role: result.role,
+      found,
+      newest,
+      otherSeat,
+    }),
   };
 }
 

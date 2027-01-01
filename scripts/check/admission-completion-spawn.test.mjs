@@ -345,7 +345,11 @@ const PANE_FIRST =
 const PANE_SECOND =
   "bbbbbbbb-0000-4000-8000-000000000001:bbbbbbbb-0000-4000-8000-000000000002";
 
-function consumeAfterRedelivery({ resultNumber, resultPane }) {
+function consumeAfterRedelivery({
+  resultNumber,
+  resultPane,
+  numbers = ["task_first", "task_second"],
+}) {
   const harnessDir = mkdtempSync(join(tmpdir(), "admission-spawn-stale-"));
   const ledger = join(harnessDir, "l.json");
   const lock = join(harnessDir, "l.lock");
@@ -369,12 +373,12 @@ function consumeAfterRedelivery({ resultNumber, resultPane }) {
     // 둘째 줄은 첫 결과의 완료(06:10) «뒤» 에 적혔다 -- 소비 도구의 G1 은 완료
     // 앞 줄만 견주므로 통과시키고, 막는 것은 반납 직전의 견주기뿐이다.
     const secondAt =
-      resultNumber === "task_first"
+      resultPane === PANE_FIRST
         ? "2026-08-11T06:30:00+09:00"
         : "2026-08-11T06:05:00+09:00";
     writeFileSync(
       receipts,
-      `${row("task_first", PANE_FIRST, "2026-08-11T05:30:00+09:00")}\n${row("task_second", PANE_SECOND, secondAt)}\n`,
+      `${row(numbers[0], PANE_FIRST, "2026-08-11T05:30:00+09:00")}\n${row(numbers[1], PANE_SECOND, secondAt)}\n`,
       "utf8",
     );
     writeFileSync(join(harnessDir, "dispatch-receipt-path.txt"), receipts);
@@ -427,6 +431,34 @@ test("HYK-534: 소비 명령 -- 가장 새 배달의 완료 결과는 반납되�
   const r = consumeAfterRedelivery({
     resultNumber: "task_second",
     resultPane: PANE_SECOND,
+  });
+  assert.equal(r.exit, 0, r.stderr);
+  assert.equal(r.status, "COMPLETED");
+});
+
+test("HYK-535: 소비 명령 -- 같은 번호의 앞 좌석 결과는 자리를 남기고 종료 값 3 으로 좌석이 다르다고 거부한다", () => {
+  const r = consumeAfterRedelivery({
+    resultNumber: "task_dup",
+    resultPane: PANE_FIRST,
+    numbers: ["task_dup", "task_dup"],
+  });
+  assert.equal(r.exit, 3, r.stderr);
+  assert.equal(r.status, "ACTIVE");
+  for (const word of [
+    "STALE_DISPATCH_RESULT",
+    "좌석이 다르다",
+    PANE_FIRST,
+    PANE_SECOND,
+  ]) {
+    assert.ok(r.stderr.includes(word), `${word} 없음: ${r.stderr}`);
+  }
+});
+
+test("HYK-535: 소비 명령 -- 같은 번호의 가장 새 좌석 결과는 반납되고 종료 값 0 이다", () => {
+  const r = consumeAfterRedelivery({
+    resultNumber: "task_dup",
+    resultPane: PANE_SECOND,
+    numbers: ["task_dup", "task_dup"],
   });
   assert.equal(r.exit, 0, r.stderr);
   assert.equal(r.status, "COMPLETED");
