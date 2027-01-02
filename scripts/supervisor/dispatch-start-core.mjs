@@ -49,8 +49,10 @@
 // - `dispatch.dispatchedAtMs` -- 같은 raw 응답의 `dispatched_at`(string,
 //   ISO)을 호출자가 epoch ms로 파싱해 넘긴 값(이 코어는 날짜 문자열을
 //   파싱하지 않는다 -- 파싱은 I/O 인접 어댑터 몫, S6 경계).
-// - `observations[].observedAtMs` -- 그 관측을 호출자가 수행한 시각
+// - `observations[].observedAtMs` -- 그 관측이 속한 회차의 시각
 //   (observer-store.mjs의 `observedAtMs` 관례 재사용, epoch ms).
+// - `observations[].readAtMs` -- `lastOutputAt`을 실제로 읽은 시각(epoch
+//   ms, 선택). 순서 검사는 `isWellFormedObservation` 참조.
 // - `observations[].lastOutputAt` -- `orca terminal show --json`
 //   `result.terminal.lastOutputAt`(number, epoch ms -- seat-proof-
 //   contract-v1.mjs TERMINAL_SHOW_RAW_FIELD_TYPES.lastOutputAt 실측)을
@@ -137,6 +139,16 @@ function isWellFormedObservation(entry) {
   return entry.lastOutputAt <= entry.observedAtMs;
 }
 
+// `readAtMs`(출력 시각을 실제로 읽은 시각)가 있으면 위 순서 검사를 그 시각에
+// 대고 한다. 없는 옛 줄은 그대로다. 수가 아니거나 회차 시각보다 이른
+// `readAtMs`는 NaN이 되어 위 검사에서 떨어진다.
+function atReadTime(entry) {
+  if (!isPlainObject(entry) || entry.readAtMs === undefined) return entry;
+  const usable =
+    isFiniteNumber(entry.observedAtMs) && entry.readAtMs >= entry.observedAtMs;
+  return { ...entry, observedAtMs: usable ? entry.readAtMs : Number.NaN };
+}
+
 // 관측 배열 자체 + 각 항목의 구조·순서·미래시각을 검사한다. 문제가
 // 있으면 그 사유 코드를, 전부 온전하면 `null`을 돌려준다(§3-e fail-closed
 // -- 하나라도 어긋나면 전체 판정이 UNDECIDABLE로 닫힌다, 부분 필터링
@@ -146,7 +158,7 @@ function firstObservationProblem(observations, dispatchedAtMs, now) {
     return DISPATCH_START_REASON.OBSERVATIONS_INVALID;
   }
   for (const entry of observations) {
-    if (!isWellFormedObservation(entry)) {
+    if (!isWellFormedObservation(atReadTime(entry))) {
       return DISPATCH_START_REASON.OBSERVATION_MALFORMED;
     }
     if (entry.observedAtMs > now) {

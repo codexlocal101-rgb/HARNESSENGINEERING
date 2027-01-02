@@ -2401,7 +2401,7 @@ function combineDispatchStartWithSizeEvidence(screenJudged, sizeJudged) {
 // HYK-464-watch-collection-1 ⓒ: 같은 store에 `totalBytes`도 함께 쌓고(위
 // 헤더 참조), screen 판정과 size 판정을 합친 값을 돌려준다.
 function persistAndJudgeDispatchStart(
-  { repoRoot, dispatch, observation, now, correlation },
+  { repoRoot, dispatch, observation, readAt, now, correlation },
   opts,
 ) {
   const storePath =
@@ -2418,6 +2418,7 @@ function persistAndJudgeDispatchStart(
   const currentObservation = {
     observedAtMs: now,
     lastOutputAt: observation.lastOutputAt,
+    ...readAt,
     ...(sizeCollected.ok === true
       ? { totalBytes: sizeCollected.totalBytes }
       : {}),
@@ -2485,6 +2486,12 @@ function persistAndJudgeDispatchStart(
   };
 }
 
+// Orca 답을 받은 직후에 부른다. 흐른 시간 함수가 없으면 칸을 만들지 않는다.
+function readAtField(now, opts) {
+  if (typeof opts.tickElapsedMsFn !== "function") return {};
+  return { readAtMs: now + Math.ceil(opts.tickElapsedMsFn()) };
+}
+
 export function judgeDispatchStartForRepo(
   { repoRoot, droppedTaskFiles, now },
   opts = {},
@@ -2545,8 +2552,10 @@ export function judgeDispatchStartForRepo(
   if (observed.seatCount === 0) {
     return { status: DISPATCH_START_WIRE_STATUS.NO_SEAT, dispatch };
   }
+  const readAt = readAtField(now, opts);
+  const { observation } = observed;
   return persistAndJudgeDispatchStart(
-    { repoRoot, dispatch, observation: observed.observation, now, correlation },
+    { repoRoot, dispatch, observation, readAt, now, correlation },
     opts,
   );
 }
@@ -4929,6 +4938,12 @@ function judgeUnconsumedWithMemory({ repoRoot, now, cli, opts }) {
   return unconsumed;
 }
 
+// 되돌아가지 않는 시계로 잰다(`--now`를 준 회차와 어긋나지 않게 벽시계는 안 읽는다).
+function createTickElapsedMsFn() {
+  const startNs = process.hrtime.bigint();
+  return () => Number(process.hrtime.bigint() - startNs) / 1e6;
+}
+
 export function runOrchStallDetect(argv, opts = {}) {
   const cli = parseArgs(argv);
   const declaredResult = resolveDeclaredPledges(cli);
@@ -4936,6 +4951,7 @@ export function runOrchStallDetect(argv, opts = {}) {
   const declaredPledges = declaredResult.pledges;
   const repoRoot = cli.repoRoot ?? resolveRepoRoot();
   const now = cli.nowIso ? Date.parse(cli.nowIso) : Date.now();
+  const tickElapsedMsFn = createTickElapsedMsFn();
   if (Number.isNaN(now)) {
     return {
       result: {
@@ -4987,7 +5003,7 @@ export function runOrchStallDetect(argv, opts = {}) {
   const { seatLiveness, seatIdle, dispatchStart } = computeSeatAxes(
     repoRoot,
     now,
-    resolveSeatAxesOpts(opts, cli),
+    { tickElapsedMsFn, ...resolveSeatAxesOpts(opts, cli) },
   );
   // HYK-185-unconsumed-1: «워커 결과가 갱신됐는데 소비되지 않았다» 판정도
   // 같은 워크트리 전부에 걸쳐 부른다. ★이 축은 좌석 관측이 아니라 파일/

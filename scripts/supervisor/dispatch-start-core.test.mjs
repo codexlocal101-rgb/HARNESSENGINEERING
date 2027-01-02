@@ -718,6 +718,113 @@ test(
 );
 
 // ---------------------------------------------------------------------------
+// HYK-537: `readAtMs`(출력 시각을 실제로 읽은 시각)와 순서 검사. 시각은 전부
+// 주입한다(실제 시계 0).
+// ---------------------------------------------------------------------------
+const TICK1 = DISPATCHED_AT_MS + 60_000;
+const TICK2 = DISPATCHED_AT_MS + 960_000;
+
+function judgeTicks(observations) {
+  return judgeDispatchStart({
+    dispatch: dispatch(),
+    observations,
+    now: TICK2,
+    thresholds: { minNoProgressSeconds: THRESHOLD_S },
+  });
+}
+
+// 두 회차 다 출력이 회차 시각보다 `lateMs` 늦고, 읽기는 `readMs` 늦다.
+function busyRows(lateMs, readMs) {
+  return [TICK1, TICK2].map((tick) => ({
+    observedAtMs: tick,
+    lastOutputAt: tick + lateMs,
+    readAtMs: tick + readMs,
+  }));
+}
+
+test("HYK-537: 출력이 회차 시각보다 늦어도 읽은 시각 안이면 STARTED, 읽은 시각과 같아도 통과 (2/2)", () => {
+  for (const rows of [busyRows(900, 1200), busyRows(1200, 1200)]) {
+    assert.equal(judgeTicks(rows).verdict, DISPATCH_START_VERDICT.STARTED);
+  }
+});
+
+test("HYK-537: 출력이 읽은 시각보다 1밀리초라도 늦으면 OBSERVATION_MALFORMED (1/1)", () => {
+  assert.equal(
+    judgeTicks(busyRows(1201, 1200)).reasonCode,
+    DISPATCH_START_REASON.OBSERVATION_MALFORMED,
+  );
+});
+
+test("HYK-537: 읽은 시각이 회차 시각보다 이르면 버리고, 같으면 통과 (2/2)", () => {
+  assert.equal(
+    judgeTicks(busyRows(-500, -1)).reasonCode,
+    DISPATCH_START_REASON.OBSERVATION_MALFORMED,
+  );
+  assert.equal(
+    judgeTicks(busyRows(0, 0)).verdict,
+    DISPATCH_START_VERDICT.STARTED,
+  );
+});
+
+test("HYK-537: 읽은 시각이 수가 아니면 옛 규칙으로 새지 않고 버린다 (5/5)", () => {
+  for (const bad of [null, Number.NaN, Infinity, "9999999999999", {}]) {
+    const rows = [TICK1, TICK2].map((tick) => ({
+      observedAtMs: tick,
+      lastOutputAt: tick - 1,
+      readAtMs: bad,
+    }));
+    assert.equal(
+      judgeTicks(rows).reasonCode,
+      DISPATCH_START_REASON.OBSERVATION_MALFORMED,
+      `readAtMs=${String(bad)}`,
+    );
+  }
+});
+
+test("HYK-537: 회차 시각이 수가 아니면 읽은 시각이 멀쩡해도 버린다 (3/3)", () => {
+  for (const bad of [null, undefined, String(TICK1)]) {
+    const rows = busyRows(900, 1200);
+    rows[0].observedAtMs = bad;
+    assert.equal(
+      judgeTicks(rows).reasonCode,
+      DISPATCH_START_REASON.OBSERVATION_MALFORMED,
+      `observedAtMs=${String(bad)}`,
+    );
+  }
+});
+
+test("HYK-537: 읽은 시각 없는 옛 줄은 옛 규칙 그대로 -- 같으면 통과, 1밀리초 늦으면 버림 (2/2)", () => {
+  const rows = (lateMs) =>
+    [TICK1, TICK2].map((tick) => ({
+      observedAtMs: tick,
+      lastOutputAt: tick + lateMs,
+    }));
+  assert.equal(judgeTicks(rows(0)).verdict, DISPATCH_START_VERDICT.STARTED);
+  assert.equal(
+    judgeTicks(rows(1)).reasonCode,
+    DISPATCH_START_REASON.OBSERVATION_MALFORMED,
+  );
+});
+
+test("HYK-537: 옛 줄과 새 줄이 섞인 배달 -- 예외 없이, 일하면 STARTED, 멈춰 있으면 NOT_STARTED (2/2)", () => {
+  const frozenAt = DISPATCHED_AT_MS + 1000;
+  const oldRow = { observedAtMs: TICK1, lastOutputAt: frozenAt };
+  const newRow = (lastOutputAt) => ({
+    observedAtMs: TICK2,
+    lastOutputAt,
+    readAtMs: TICK2 + 1200,
+  });
+  assert.equal(
+    judgeTicks([oldRow, newRow(TICK2 + 900)]).verdict,
+    DISPATCH_START_VERDICT.STARTED,
+  );
+  assert.equal(
+    judgeTicks([oldRow, newRow(frozenAt)]).verdict,
+    DISPATCH_START_VERDICT.NOT_STARTED,
+  );
+});
+
+// ---------------------------------------------------------------------------
 // 원상복구 단언(coder-task.md §2 비타협 #7).
 // ---------------------------------------------------------------------------
 after(() => {

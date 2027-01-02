@@ -1160,6 +1160,141 @@ test("HYK-510 2R a: runOrchStallDetect -- `--dispatch-start-store` 의 값이 �
 });
 
 // ---------------------------------------------------------------------------
+// HYK-537: 관측에 «읽은 시각»(`readAtMs`)을 함께 남긴다.
+// ---------------------------------------------------------------------------
+const HYK537_DROPPED = Date.parse("2026-08-05T05:41:00+09:00");
+const HYK537_TICKS = [HYK537_DROPPED + 60_000, HYK537_DROPPED + 960_000];
+
+// 진입점 두 회차. 좌석 조회(`terminal show`) 때마다 `outputAt(i)`를 답한다.
+function hyk537EntrypointTicks(outputAt, { showDelayMs = 0, opts = {} } = {}) {
+  return withTempDir("hyk537-read-at-", (dir) => {
+    initPlainGitRepo(dir);
+    writeTaskFile(dir, {
+      taskId: "HYK-537-syn-1",
+      droppedAt: "2026-08-05 05:41",
+    });
+    const worktreePath = gitWorktreeSelfPath(dir);
+    const store = fakeDispatchStartStore();
+    const results = HYK537_TICKS.map((now, i) => {
+      const execFn = fakeOrcaExecFn({
+        terminals: [{ handle: "term_537", worktreePath }],
+        showsByHandle: {
+          term_537: () => {
+            Atomics.wait(
+              new Int32Array(new SharedArrayBuffer(4)),
+              0,
+              0,
+              showDelayMs,
+            );
+            return {
+              ok: true,
+              result: {
+                terminal: { lastOutputAt: outputAt(i), title: "CODER" },
+              },
+            };
+          },
+        },
+      });
+      return runOrchStallDetect(
+        ["--repo-root", dir, "--now", new Date(now).toISOString()],
+        {
+          execFn,
+          collectSessionSizeFn: () => ({ ok: false }),
+          ...store,
+          ...opts,
+        },
+      ).result.dispatchStart;
+    });
+    return { results, rows: store.peek()[worktreePath].observations };
+  });
+}
+
+test("HYK-537: 진입점 두 회차 -- 읽는 동안 나온 출력(회차 시각보다 늦음)은 저장된 읽은 시각 안이라 STARTED", () => {
+  const { results, rows } = hyk537EntrypointTicks((i) => HYK537_TICKS[i] + 20, {
+    showDelayMs: 60,
+  });
+  assert.equal(results[1].verdict, DISPATCH_START_VERDICT.STARTED);
+  assert.deepEqual(
+    rows.map((r) => r.observedAtMs),
+    HYK537_TICKS,
+    "observedAtMs 는 회차 시각 그대로",
+  );
+  for (const r of rows) {
+    assert.ok(Number.isInteger(r.readAtMs), `readAtMs=${r.readAtMs}`);
+    assert.ok(r.readAtMs >= r.lastOutputAt, "읽은 시각은 출력 시각 이후");
+  }
+});
+
+test("HYK-537: 주입한 흐른 시간이 진입점의 시계를 이기고, 읽은 시각보다 늦은 출력은 여전히 버린다", () => {
+  const { results, rows } = hyk537EntrypointTicks(
+    (i) => HYK537_TICKS[i] + 5001,
+    { opts: { tickElapsedMsFn: () => 5000 } },
+  );
+  assert.deepEqual(
+    rows.map((r) => r.readAtMs - r.observedAtMs),
+    [5000, 5000],
+  );
+  assert.equal(results[1].verdict, DISPATCH_START_VERDICT.UNDECIDABLE);
+  assert.equal(results[1].reasonCode, "OBSERVATION_MALFORMED");
+});
+
+test("HYK-537: 진입점에서 시작 안 한 좌석(출력 멈춤)은 여전히 NOT_STARTED", () => {
+  const { results } = hyk537EntrypointTicks(() => HYK537_DROPPED + 1000);
+  assert.equal(results[1].verdict, DISPATCH_START_VERDICT.NOT_STARTED);
+});
+
+// 좌석 조회가 흐른 시간을 밀어 올리는 가짜 시계 -- 조회 «뒤»에 재야 통과한다.
+function hyk537DirectTick(extraOpts) {
+  const now = HYK537_TICKS[0];
+  let elapsed = 0;
+  const store = fakeDispatchStartStore();
+  judgeDispatchStartForRepo(
+    {
+      repoRoot: "C:/wt-537",
+      droppedTaskFiles: [
+        {
+          path: ".harness/coder-task.md",
+          droppedAtMs: HYK537_DROPPED,
+          resultFile: { exists: false },
+        },
+      ],
+      now,
+    },
+    {
+      execFn: fakeOrcaExecFn({
+        terminals: [{ handle: "term_537", worktreePath: "C:/wt-537" }],
+        showsByHandle: {
+          term_537: () => {
+            elapsed += 500.5;
+            return {
+              ok: true,
+              result: {
+                terminal: { lastOutputAt: now + 500, title: "CODER" },
+              },
+            };
+          },
+        },
+      }),
+      collectSessionSizeFn: () => ({ ok: false }),
+      ...store,
+      ...extraOpts(() => elapsed),
+    },
+  );
+  return { now, row: store.peek()["C:/wt-537"].observations[0] };
+}
+
+test("HYK-537: 읽은 시각은 좌석 조회 «뒤»에 재고 올림한다", () => {
+  const { now, row } = hyk537DirectTick((read) => ({ tickElapsedMsFn: read }));
+  assert.equal(row.observedAtMs, now);
+  assert.equal(row.readAtMs, now + 501);
+});
+
+test("HYK-537: 흐른 시간 함수 없이 직접 부르면 읽은 시각 칸을 만들지 않는다", () => {
+  const { row } = hyk537DirectTick(() => ({}));
+  assert.equal(Object.hasOwn(row, "readAtMs"), false);
+});
+
+// ---------------------------------------------------------------------------
 // 원상복구 단언(coder-task.md §2 비타협 #5와 동형).
 // ---------------------------------------------------------------------------
 after(() => {
