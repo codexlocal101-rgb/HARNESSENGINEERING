@@ -23,6 +23,7 @@ import {
   sweepAndRecover,
 } from "../supervisor/admission-ledger-core.mjs";
 import { __probeReadResultDispatchTaskId } from "./admission-completion-adapter.mjs";
+import { __probeReadResultPaneSeat } from "./admission-completion-adapter.mjs";
 import { withIsolatedAmbientLedgerEnv } from "./admission-ledger-env-isolation.mjs";
 import { readResultRuntimeTaskId } from "./dispatch-gate-decision.mjs";
 import { resolveG1DispatchVerificationVerdict } from "./relay-handshake.mjs";
@@ -421,15 +422,14 @@ function fingerprintOf(content) {
   return createHash("sha256").update(content, "utf8").digest("hex");
 }
 
-function seedRetirementFixture(dir, { blockReasonCode, successorLabel } = {}) {
+function seedRetirementFixture(
+  dir,
+  { blockReasonCode, successorLabel, result = RETIREMENT_STALE_RESULT } = {},
+) {
   writeFileSync(join(dir, "coder-task.md"), RETIREMENT_TASK_HEADER, "utf8");
-  writeFileSync(join(dir, "coder.md"), RETIREMENT_STALE_RESULT, "utf8");
+  writeFileSync(join(dir, "coder.md"), result, "utf8");
   mkdirSync(join(dir, "rounds"), { recursive: true });
-  writeFileSync(
-    join(dir, "rounds", "coder-r1.md"),
-    RETIREMENT_STALE_RESULT,
-    "utf8",
-  );
+  writeFileSync(join(dir, "rounds", "coder-r1.md"), result, "utf8");
   mkdirSync(join(dir, "retirements"), { recursive: true });
   writeFileSync(
     join(dir, "retirements", "coder-retire-r1.json"),
@@ -437,7 +437,7 @@ function seedRetirementFixture(dir, { blockReasonCode, successorLabel } = {}) {
       role: "CODER",
       harnessTaskLabel: "HYK-398-r-1",
       archivePath: "rounds/coder-r1.md",
-      archiveFingerprintClaimed: fingerprintOf(RETIREMENT_STALE_RESULT),
+      archiveFingerprintClaimed: fingerprintOf(result),
       blockReasonCode: blockReasonCode ?? "DONE_PREDATES_DROPPED_AT",
       successorLabel: successorLabel ?? "HYK-398-r-2",
       recordedAt: "2026-08-08 22:00:00 KST",
@@ -1337,6 +1337,8 @@ function releaseCell({
   extraFiles = {},
   reason,
   role,
+  seat = S_SEAT,
+  envRows,
 }) {
   const { dir, ledger, lock } = tmpPaths();
   try {
@@ -1345,7 +1347,7 @@ function releaseCell({
       cap: 1,
       now: S_NOW,
       role: "CODER",
-      seatKey: S_SEAT,
+      seatKey: seat,
     });
     writeFileSync(ledger, JSON.stringify(admitted.ledger), "utf8");
     const receipts = join(dir, "dispatch-receipts.jsonl");
@@ -1359,6 +1361,11 @@ function releaseCell({
     }
     const outcome = withIsolatedAmbientLedgerEnv(() => {
       if (where === "env") process.env.DISPATCH_RECEIPT_PATH = receipts;
+      if (envRows) {
+        const envReceipts = join(dir, "env-receipts.jsonl");
+        writeFileSync(envReceipts, `${envRows.join("\n")}\n`, "utf8");
+        process.env.DISPATCH_RECEIPT_PATH = envReceipts;
+      }
       return completeAdmissionReservation({
         reservationId: S_LABEL,
         ledgerPath: ledger,
@@ -1522,4 +1529,226 @@ test("HYK-534: 머리 번호 읽기는 소비 도구(G1) · 배달 게이트와 
     if (mine) read += 1;
   }
   assert.ok(read >= 7, `값이 읽힌 모양이 너무 적다: ${read}`);
+});
+
+// HYK-535: 같은 번호가 좌석 둘에 배달되면 번호로는 못 갈라, 좌석도 견준다.
+const SEAT_A =
+  "aaaaaaaa-0000-4000-8000-000000000001:aaaaaaaa-0000-4000-8000-000000000002";
+const SEAT_B =
+  "bbbbbbbb-0000-4000-8000-000000000001:bbbbbbbb-0000-4000-8000-000000000002";
+const dupRows = (newestExtra = {}) => [
+  sRow("task_dup", { assignee_pane_key: SEAT_A }),
+  sRow("task_dup", { assignee_pane_key: SEAT_B, ...newestExtra }),
+];
+const paneLine = (a, b = a) => `pane_match: ${a} == ${b} ? 일치\n`;
+const dupCell = (paneLines, { blocked = false, ...cell } = {}) => ({
+  seat: SEAT_B,
+  rows: dupRows(),
+  ...(blocked ? S_BLOCKED : {}),
+  result: sResult(
+    `${sHead("task_dup")}${paneLines}`,
+    blocked ? "\n>>> BLOCKED: synthetic stop\n" : "",
+  ),
+  ...cell,
+});
+
+test("HYK-535: 같은 번호라도 좌석이 다르면 완료 · 정지 모두 거부하고 자리를 ACTIVE 로 둔다", () => {
+  for (const blocked of [false, true]) {
+    // 정지의 좌석 증거 확인은 위치 파일을 읽지 않는다(인자 · 환경 값만).
+    for (const where of blocked ? ["arg", "env"] : ["arg", "pointer", "env"]) {
+      const reason = assertRefused(
+        dupCell(paneLine(SEAT_A), { blocked, where }),
+      );
+      for (const word of [S_LABEL, "'task_dup'", SEAT_A, SEAT_B]) {
+        assert.ok(reason.includes(word), `${where}: ${word} 없음: ${reason}`);
+      }
+    }
+  }
+});
+
+test("HYK-535: 번호와 좌석이 모두 같으면 완료 · 정지 모두 반납한다(좌석 대소문자 무관)", () => {
+  for (const blocked of [false, true]) {
+    assertReleased(dupCell(paneLine(SEAT_B), { blocked }));
+    assertReleased(dupCell(paneLine(SEAT_B.toUpperCase()), { blocked }));
+  }
+});
+
+test("HYK-535: 좌석을 못 견주면 옛 답 -- 줄 없음 · 여럿 · 앞뒤가 다름 · 모양 깨짐 · 가장 새 줄에 좌석 없음", () => {
+  const cannot = [
+    ["줄 없음", ""],
+    ["여럿", `${paneLine(SEAT_A)}${paneLine(SEAT_A)}`],
+    ["앞이 옛 좌석", paneLine(SEAT_A, SEAT_B)],
+    ["앞이 새 좌석", paneLine(SEAT_B, SEAT_A)],
+    ["모양 깨짐", paneLine("seat-a", "seat-a")],
+  ];
+  for (const blocked of [false, true]) {
+    for (const [name, lines] of cannot) {
+      const { outcome, status } = releaseCell(dupCell(lines, { blocked }));
+      assert.equal(outcome.ok, true, `${name}: ${outcome.reason}`);
+      assert.equal(status, "COMPLETED", name);
+    }
+    assertReleased(
+      dupCell(paneLine(SEAT_A), {
+        blocked,
+        rows: [
+          sRow("task_dup", { assignee_pane_key: SEAT_B }),
+          sRow("task_dup", { assignee_pane_key: undefined }),
+        ],
+      }),
+    );
+  }
+});
+
+test("HYK-535: 거부 글은 무엇이 다른지(번호 · 좌석)와 푸는 길 셋, 새 워크트리의 조건을 말한다", () => {
+  const shared = [
+    "그 배달의 작업자가 끝나면 그 결과를 소비한다",
+    "잘못 적었으면 바로 적고 다시 소비한다",
+    "sweep 을 두 번",
+    "아직 배달한 적 없는 라벨의 다음 배달이면",
+    "새 워크트리",
+    "NOT released",
+  ];
+  const number = assertRefused({});
+  const seat = assertRefused(dupCell(paneLine(SEAT_A)));
+  for (const reason of [number, seat]) {
+    assert.ok(reason.startsWith("admission-completion-adapter: "), reason);
+    for (const word of shared) {
+      assert.ok(reason.includes(word), `${word} 없음: ${reason}`);
+    }
+  }
+  assert.match(number, /와 다르다\(앞 배달의 결과이거나 번호를 잘못 적었다\)/);
+  assert.match(number, /번호를 잘못 적었으면/);
+  assert.doesNotMatch(number, /좌석이 다르다/);
+  assert.match(seat, /가장 새 배달의 것과 같고 좌석이 다르다/);
+  assert.match(seat, /좌석\(pane_match\)을 잘못 적었으면/);
+  assert.doesNotMatch(seat, /번호를 잘못 적었으면/);
+});
+
+test("HYK-535: 위치 파일의 장부가 환경 값의 장부보다 먼저다", () => {
+  assertRefused({ where: "pointer", envRows: [sRow("task_first")] });
+});
+
+test("HYK-535: 은퇴 반납은 번호를 견주지 않는다", () => {
+  const { dir, ledger, lock } = tmpPaths();
+  try {
+    runAdmissionCli([
+      "init-cutover",
+      "--ledger",
+      ledger,
+      "--lock",
+      lock,
+      "--live-seats",
+      "[]",
+    ]);
+    runAdmissionCli([
+      "admit",
+      "--ledger",
+      ledger,
+      "--lock",
+      lock,
+      "--reservation-id",
+      "HYK-398-r-1",
+      "--cap",
+      "1",
+    ]);
+    seedRetirementFixture(dir, {
+      result: `task_id_from_dispatch: task_first\n${RETIREMENT_STALE_RESULT}`,
+    });
+    const receipts = join(dir, "dispatch-receipts.jsonl");
+    writeFileSync(
+      receipts,
+      `${sRow("task_second", { harness_task_label: "HYK-398-r-1" })}\n`,
+      "utf8",
+    );
+    const outcome = withIsolatedAmbientLedgerEnv(() =>
+      completeAdmissionReservation({
+        reservationId: "HYK-398-r-1",
+        ledgerPath: ledger,
+        lockPath: lock,
+        harnessDir: dir,
+        reason: "RETIREMENT_RELEASED",
+        role: "CODER",
+        receiptPath: receipts,
+      }),
+    );
+    assert.equal(outcome.ok, true, outcome.reason);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("HYK-535: 정지도 역할의 결과 파일과 줄만 본다", () => {
+  assertRefused({
+    ...S_BLOCKED,
+    result: sBlockedResult("task_first"),
+    rows: [
+      sRow("task_first"),
+      sRow("task_second"),
+      sRow("task_first", { role: "REVIEW" }),
+    ],
+    extraFiles: { "review.md": `role: REVIEW\ntask_id: ${S_LABEL}\n` },
+  });
+});
+
+test("HYK-535: 번호 없는 가장 새 줄을 건너뛰어 앞 줄과 견주지 않는다", () => {
+  assertReleased({ rows: [sRow("task_zero"), sRow(undefined)] });
+});
+
+test("HYK-535: pane_match 읽기는 소비 도구(G1)와 같은 답이다", () => {
+  const k = "pane_match";
+  const one = `${k}: ${SEAT_A} == ${SEAT_A} ? 일치`;
+  const shapes = [
+    one,
+    `- **${k}**: \`${SEAT_A} == ${SEAT_A}\``,
+    `1. ${k.toUpperCase()}： ${SEAT_A}`,
+    `**${one}**`,
+    `${k}: ${SEAT_A} → ${SEAT_A}`,
+    `${k}: ${SEAT_A} == ${SEAT_A.toUpperCase()}`,
+    `${k}: ${SEAT_A} == ${SEAT_B} ? 불일치`,
+    `${k}: ${SEAT_B} == ${SEAT_A}`,
+    `${k}: ${SEAT_A}x == ${SEAT_B}`,
+    `${k}: ${SEAT_A} ? 불일치`,
+    `${k}: abc == abc`,
+    `${k}:`,
+    `${one}\n${one}`,
+    `\`\`\`\n${one}\n\`\`\``,
+    `- item\n\n      ~~~\n      ${k}: q\n      ~~~\n${one}`,
+    `text\n        ~~~\n${k}: q\n        ~~~\n${one}`,
+    `<!--\n${one}\n-->`,
+    `a \`<!--\` b\n${one}`,
+    `para\n\n    ${one}`,
+    `para\n    ${one}`,
+    `    ${one}`,
+    `> ${one}`,
+    `a\r\n${one}\r\nb`,
+    `\`\`\`\n${one}`,
+  ];
+  const sentinel = {
+    ok: true,
+    matchRecords: [
+      {
+        recorded_at: S_NOW,
+        runtime_task_id: "__none__",
+        assignee_pane_key: "x",
+      },
+    ],
+  };
+  const consumeToolSeat = (text) => {
+    const { reason } = resolveG1DispatchVerificationVerdict({
+      resultContent: `dispatch_verified: yes\ntask_id_from_dispatch: __none__\n\n${text}`,
+      dispatchRecordVerdict: sentinel,
+    });
+    const found = /expected 'x'[\s\S]*?found '([\s\S]*)'$/.exec(reason)?.[1];
+    const seats = found?.split("', '") ?? [];
+    return new Set(seats.map((s) => s.toLowerCase())).size === 1
+      ? seats[0]
+      : undefined;
+  };
+  let read = 0;
+  for (const text of shapes) {
+    const mine = __probeReadResultPaneSeat(text);
+    assert.equal(mine, consumeToolSeat(text), JSON.stringify(text));
+    if (mine) read += 1;
+  }
+  assert.ok(read >= 10, `좌석이 읽힌 모양이 너무 적다: ${read}`);
 });

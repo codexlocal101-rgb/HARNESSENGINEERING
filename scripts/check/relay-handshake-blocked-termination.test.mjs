@@ -226,13 +226,22 @@ test("HYK-342/HYK-249 (5) ADMISSION_LEDGER_PATH가 설정돼 있으면 BLOCKED �
 // HYK-534: 같은 라벨을 다시 배달한 뒤 앞 배달의 정지 결과를 다시 소비하면, 지금
 // 일하는 둘째의 자리는 남는다. 좌석 증거(HYK-443 5R)는 둘째의 영수증 줄로
 // 통과하므로 막는 것은 배달 번호 견주기뿐이다.
-function consumeBlockedAfterRedelivery(t, dir, resultNumber) {
-  const secondSeat = "tab-second:leaf-second";
+function consumeBlockedAfterRedelivery(
+  t,
+  dir,
+  resultNumber,
+  {
+    numbers = ["task_first", "task_second"],
+    seats = ["tab-first:leaf-first", "tab-second:leaf-second"],
+    paneLine = "",
+  } = {},
+) {
+  const [firstSeat, secondSeat] = seats;
   writeTask(dir, "coder", TASK_HEADER);
   writeResult(
     dir,
     "coder",
-    `task_id_from_dispatch: ${resultNumber}\ntask_id: HYK-1\n\n>>> BLOCKED: 원장 반납 시험\n`,
+    `task_id_from_dispatch: ${resultNumber}\n${paneLine}task_id: HYK-1\n\n>>> BLOCKED: 원장 반납 시험\n`,
   );
   const admit = admitReservation(
     createEmptyLedger("2026-08-08T00:00:00.000Z"),
@@ -256,7 +265,7 @@ function consumeBlockedAfterRedelivery(t, dir, resultNumber) {
     });
   writeFileSync(
     receiptPath,
-    `${row("task_first", "tab-first:leaf-first")}\n${row("task_second", secondSeat)}\n`,
+    `${row(numbers[0], firstSeat)}\n${row(numbers[1], secondSeat)}\n`,
     "utf8",
   );
   writeFileSync(join(dir, "dispatch-receipt-path.txt"), receiptPath, "utf8");
@@ -298,6 +307,37 @@ test("HYK-534: 앞 배달의 정지 결과는 둘째 자리를 ACTIVE 로 남기
     ]) {
       assert.ok(r.printed.includes(word), `${word} 없음: ${r.printed}`);
     }
+  });
+});
+
+// HYK-535: 번호가 같으면 결과 머리의 좌석을 가장 새 줄의 좌석과 견준다.
+function consumeBlockedSameNumber(t, dir, resultSeat) {
+  const seats = [
+    "aaaaaaaa-0000-4000-8000-000000000001:aaaaaaaa-0000-4000-8000-000000000002",
+    "bbbbbbbb-0000-4000-8000-000000000001:bbbbbbbb-0000-4000-8000-000000000002",
+  ];
+  const seat = seats[resultSeat];
+  return consumeBlockedAfterRedelivery(t, dir, "task_dup", {
+    numbers: ["task_dup", "task_dup"],
+    seats,
+    paneLine: `pane_match: ${seat} == ${seat} ? 일치\n`,
+  });
+}
+
+test("HYK-535: 같은 번호의 앞 좌석 정지 결과는 둘째 자리를 ACTIVE 로 남기고 좌석이 다르다고 거부한다", (t) => {
+  withFixtureDir((dir) => {
+    const r = consumeBlockedSameNumber(t, dir, 0);
+    assert.equal(r.reservation.status, "ACTIVE");
+    assert.equal(r.abort.evidence.abortReleased, false);
+    assert.ok(r.printed.includes("좌석이 다르다"), r.printed);
+  });
+});
+
+test("HYK-535: 같은 번호의 가장 새 좌석 정지 결과는 전처럼 반납된다", (t) => {
+  withFixtureDir((dir) => {
+    const r = consumeBlockedSameNumber(t, dir, 1);
+    assert.equal(r.reservation.status, "COMPLETED");
+    assert.equal(r.abort.evidence.abortReleased, true);
   });
 });
 
